@@ -1,0 +1,197 @@
+name: Build personal MiMo release APK
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: personal-mimo-build
+  cancel-in-progress: false
+
+env:
+  APPLICATION_ID: io.github.gkeyes.localainotif
+  BUILD_TOOLS_VERSION: '35.0.0'
+  PLATFORM_API: '36'
+  NDK_VERSION: '28.2.13676358'
+  MNN_COMMIT: b0239771b07b317a258fbc384683bbd540741406
+  RELEASE_CERT_SHA256: 9132f5fa3c222c8dfddd3298e4e472c00bd8f83de45b146a46ce3a7e1857f12e
+
+jobs:
+  build:
+    if: github.repository == 'gkeyes/LocalAiNotif-For-HyperOS' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.name }}
+      code: ${{ steps.version.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Read release version from the manifest
+        id: version
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, xml.etree.ElementTree as ET
+          root = ET.parse('AndroidManifest.xml').getroot()
+          ns = '{http://schemas.android.com/apk/res/android}'
+          name, code = (root.attrib[ns + k] for k in ('versionName', 'versionCode'))
+          if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+-mimo', name) or not re.fullmatch(r'[1-9][0-9]*', code):
+              raise SystemExit('Expected a -mimo versionName and a positive versionCode')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f'name={name}\ncode={code}\n')
+          PY
+      - name: Install the Android toolchain
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:?}"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$manager" ] || manager=$(command -v sdkmanager)
+          yes | "$manager" --sdk_root="$sdk" --licenses >/dev/null || true
+          "$manager" --sdk_root="$sdk" "platforms;android-$PLATFORM_API" \
+            "build-tools;$BUILD_TOOLS_VERSION" "ndk;$NDK_VERSION"
+          printf 'ANDROID_SDK_ROOT=%s\nANDROID_JAR=%s\n' "$sdk" "$sdk/platforms/android-$PLATFORM_API/android.jar" >> "$GITHUB_ENV"
+      - name: Check Java and Python contracts
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_17_X64:?}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          python3 -B -m unittest discover -s tests -p 'test_*.py'
+          bash tests/run_inference_provider_contract_test.sh
+      - name: Restore the original MNN runtime build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/mnn-hexagon/libMNN.so
+          key: mnn-arm64-${{ env.MNN_COMMIT }}-${{ env.NDK_VERSION }}-${{ hashFiles('jni/MnnHexagon.cmake', 'jni/HexagonProjectionFactory.cpp', 'build.sh') }}
+      - name: Checkout the upstream pinned MNN revision
+        run: |
+          set -euo pipefail
+          mnn="${RUNNER_TEMP:?}/MNN"
+          git init -q "$mnn"
+          git -C "$mnn" fetch --depth 1 https://github.com/alibaba/MNN.git "$MNN_COMMIT"
+          git -C "$mnn" checkout --detach -q FETCH_HEAD
+          test "$(git -C "$mnn" rev-parse HEAD)" = "$MNN_COMMIT"
+          printf 'MNN_DIR=%s\n' "$mnn" >> "$GITHUB_ENV"
+      - name: Build the aligned unsigned dual-backend APK
+        env:
+          BUILD_TYPE: release
+          UNSIGNED_ONLY: '1'
+          APK_NAME: LocalAiNotif-v${{ steps.version.outputs.name }}
+          DIST_DIR: ${{ runner.temp }}/unsigned
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_17_X64:?}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          export BUILD_JOBS=$(nproc)
+          if [ -f "$GITHUB_WORKSPACE/build/mnn-hexagon/libMNN.so" ]; then
+            export MNN_LIB="$GITHUB_WORKSPACE/build/mnn-hexagon/libMNN.so"
+            # Use a distinct physical path to distinguish a cached file from a source build.
+            cp "$MNN_LIB" "$RUNNER_TEMP/libMNN.so"
+            export MNN_LIB="$RUNNER_TEMP/libMNN.so"
+          fi
+          bash build.sh
+          test -s "$DIST_DIR/$APK_NAME-unsigned.apk"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-release
+          path: ${{ runner.temp }}/unsigned/LocalAiNotif-v${{ steps.version.outputs.name }}-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      VERSION_NAME: ${{ needs.build.outputs.version }}
+      VERSION_CODE: ${{ needs.build.outputs.code }}
+      APK_NAME: LocalAiNotif-v${{ needs.build.outputs.version }}.apk
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/release/verify_release.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-release
+          path: ${{ runner.temp }}/unsigned
+      - name: Ensure APK signing tools
+        run: |
+          set -euo pipefail
+          tools="${ANDROID_HOME:?}/build-tools/$BUILD_TOOLS_VERSION"
+          if [ ! -x "$tools/apksigner" ]; then
+            manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            [ -x "$manager" ] || manager=$(command -v sdkmanager)
+            "$manager" --sdk_root="$ANDROID_HOME" "build-tools;$BUILD_TOOLS_VERSION"
+          fi
+          printf 'ANDROID_BUILD_TOOLS=%s\n' "$tools" >> "$GITHUB_ENV"
+      - name: Sign only with the personal release key
+        env:
+          MIMO_KEYSTORE_BASE64: ${{ secrets.MIMO_KEYSTORE_BASE64 }}
+          MIMO_STORE_PASSWORD: ${{ secrets.MIMO_STORE_PASSWORD }}
+          MIMO_KEY_ALIAS: ${{ secrets.MIMO_KEY_ALIAS }}
+          MIMO_KEY_PASSWORD: ${{ secrets.MIMO_KEY_PASSWORD }}
+          CONFIGURED_CERT_SHA256: ${{ vars.MIMO_SIGNER_SHA256 }}
+        run: |
+          set -euo pipefail
+          test "${CONFIGURED_CERT_SHA256,,}" = "$RELEASE_CERT_SHA256"
+          : "${MIMO_KEYSTORE_BASE64:?}" "${MIMO_STORE_PASSWORD:?}" "${MIMO_KEY_ALIAS:?}" "${MIMO_KEY_PASSWORD:?}"
+          export JAVA_HOME="${JAVA_HOME_17_X64:?}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          umask 077
+          key=$(mktemp "${RUNNER_TEMP:?}/mimo-signer.XXXXXXXX.p12")
+          test -f "$key" && [[ "$key" == "$RUNNER_TEMP"/mimo-signer.*.p12 ]]
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$MIMO_KEYSTORE_BASE64" | base64 --decode > "$key"
+          unset MIMO_KEYSTORE_BASE64
+          test -s "$key"
+          mkdir -p "$RUNNER_TEMP/signed"
+          "$ANDROID_BUILD_TOOLS/apksigner" sign --ks "$key" --ks-type PKCS12 \
+            --ks-key-alias "$MIMO_KEY_ALIAS" --ks-pass env:MIMO_STORE_PASSWORD \
+            --key-pass env:MIMO_KEY_PASSWORD --v3-signing-enabled true --v4-signing-enabled false \
+            --out "$RUNNER_TEMP/signed/$APK_NAME" \
+            "$RUNNER_TEMP/unsigned/${APK_NAME%.apk}-unsigned.apk"
+      - name: Verify certificate, package, APK alignment and entries
+        run: |
+          set -euo pipefail
+          apk="$RUNNER_TEMP/signed/$APK_NAME"
+          "$ANDROID_BUILD_TOOLS/apksigner" verify --verbose --print-certs "$apk" > "$RUNNER_TEMP/signer.txt"
+          "$ANDROID_BUILD_TOOLS/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          "$ANDROID_BUILD_TOOLS/zipalign" -c -P 16 4 "$apk"
+          python3 -B tools/release/verify_release.py --badging-file "$RUNNER_TEMP/badging.txt" \
+            --signer-output-file "$RUNNER_TEMP/signer.txt" --expected-package "$APPLICATION_ID" \
+            --expected-version-name "$VERSION_NAME" --expected-version-code "$VERSION_CODE" \
+            --debuggable no --personal-signer --expected-cert-sha256 "$RELEASE_CERT_SHA256"
+          grep -Fx 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RUNNER_TEMP/signer.txt"
+          python3 - "$apk" <<'PY'
+          import re, sys, zipfile
+          expected = {'libMNN.so', 'liblocalai_llm.so', 'libc++_shared.so', 'libMNN_htpops.so'}
+          expected.update(f'libMNN_htpops_skelV{v}.so' for v in ('73', '75', '79', '81', '83', '85'))
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names = z.namelist()
+              if len(set(names)) != len(names) or z.testzip():
+                  raise SystemExit('APK has duplicate or damaged entries')
+              if {n for n in names if n.startswith('lib/')} != {'lib/arm64-v8a/' + f for f in expected}:
+                  raise SystemExit('Unexpected APK native files')
+              if any(n.startswith('assets/') or re.search(r'\.(p12|jks|keystore|safetensors|gguf|mnn|weight)$', n, re.I) for n in names):
+                  raise SystemExit('Unexpected model or build assets in APK')
+          PY
+          cd "$RUNNER_TEMP/signed"
+          sha256sum -- "$APK_NAME" > SHA256SUMS.txt
+          printf 'Source commit: `%s`\n\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          printf '```text\n' >> "$GITHUB_STEP_SUMMARY"
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          printf '```\n' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: LocalAiNotif-v${{ needs.build.outputs.version }}-signed
+          path: ${{ runner.temp }}/signed/
+          if-no-files-found: error
+          retention-days: 7

@@ -2,6 +2,7 @@
 # LocalAiNotif build (no Gradle; aapt2 + javac + d8 + apksigner)
 # Supports Windows Git Bash and Linux (GitHub Actions ubuntu-latest).
 # Signs via SIGNING_CONFIG (or SIGNING_DIR/signing-backup.json).
+# MIMO_ONLY=1 omits optional MNN/JNI assets; APPLICATION_ID builds an isolated dev variant.
 set -euo pipefail
 
 IS_WINDOWS=0
@@ -50,19 +51,47 @@ BUILD_TOOLS_VERSION="${BUILD_TOOLS_VERSION:-35.0.0}"
 BUILD_TOOLS="$SDK_DIR/build-tools/$BUILD_TOOLS_VERSION"
 PLATFORM_API="${PLATFORM_API:-36}"
 ANDROID_JAR="$(norm_path "${ANDROID_JAR:-$SDK_DIR/platforms/android-$PLATFORM_API/android.jar}")"
+AAPT_ANDROID_JAR="$(norm_path "${AAPT_ANDROID_JAR:-$ANDROID_JAR}")"
 LIBXPOSED_JAR="$PROJECT_DIR/libs/libxposed-api-102.jar"
 DIST_DIR="$(norm_path "${DIST_DIR:-$PROJECT_DIR/dist}")"
+PY="${PYTHON:-$PY_DEFAULT}"
+BASE_APPLICATION_ID="io.github.internetbugs.localainotif"
+PERSONAL_APPLICATION_ID="io.github.gkeyes.localainotif"
+APPLICATION_ID="${APPLICATION_ID:-$BASE_APPLICATION_ID}"
+case "$APPLICATION_ID" in
+    "$BASE_APPLICATION_ID") IDENTITY_SUFFIX="" ;;
+    "$PERSONAL_APPLICATION_ID") IDENTITY_SUFFIX="-gkeyes" ;;
+    *)
+        echo "Unsupported APPLICATION_ID: $APPLICATION_ID" >&2
+        echo "Supported values: $BASE_APPLICATION_ID, $PERSONAL_APPLICATION_ID" >&2
+        exit 2
+        ;;
+esac
+MIMO_ONLY="${MIMO_ONLY:-0}"
+UNSIGNED_ONLY="${UNSIGNED_ONLY:-0}"
+case "$MIMO_ONLY" in
+    0|1) ;;
+    *) echo "MIMO_ONLY must be 0 or 1" >&2; exit 2 ;;
+esac
+case "$UNSIGNED_ONLY" in
+    0|1) ;;
+    *) echo "UNSIGNED_ONLY must be 0 or 1" >&2; exit 2 ;;
+esac
+BUILD_TYPE="${BUILD_TYPE:-debug}"
 VERSION="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' "$PROJECT_DIR/AndroidManifest.xml")"
-APK_NAME="LocalAiNotif-v${VERSION}"
+DEFAULT_APK_NAME="LocalAiNotif${IDENTITY_SUFFIX}-v${VERSION}"
+if [ "$MIMO_ONLY" -eq 1 ]; then
+    DEFAULT_APK_NAME+="-mimo-only"
+fi
 LINK_FLAGS=()
-case "${BUILD_TYPE:-debug}" in
-    debug) LINK_FLAGS+=(--debug-mode); APK_NAME+="-debug" ;;
+case "$BUILD_TYPE" in
+    debug) LINK_FLAGS+=(--debug-mode); DEFAULT_APK_NAME+="-debug" ;;
     release) ;;
     *) echo "BUILD_TYPE must be debug or release" >&2; exit 2 ;;
 esac
-BUILD_SUBDIR="build/${BUILD_TYPE:-debug}"
+APK_NAME="${APK_NAME:-$DEFAULT_APK_NAME}"
+BUILD_SUBDIR="build/$BUILD_TYPE"
 BUILD_DIR="$PROJECT_DIR/$BUILD_SUBDIR"
-PY="${PYTHON:-$PY_DEFAULT}"
 USERHOME="${HOME:-${USERPROFILE:-$PROJECT_DIR}}"
 MNN_DIR="$(norm_path "${MNN_DIR:-$USERHOME/tmp/MNN}")"
 NDK_VERSION="${NDK_VERSION:-28.2.13676358}"
@@ -74,9 +103,17 @@ MNN_LIB="$(norm_path "${MNN_LIB:-$MNN_NATIVE_BUILD/libMNN.so}")"
 MNN_LIB_DIR="$(dirname "$MNN_LIB")"
 HEXAGON_OPS_DIR="$(norm_path "${HEXAGON_OPS_DIR:-$PROJECT_DIR/libs/hexagon}")"
 JNI_OUT="$BUILD_DIR/jniLibs/arm64-v8a"
+SOURCE_ROOT="$BUILD_DIR/variant-src"
+MANIFEST_INPUT="$BUILD_DIR/AndroidManifest.xml"
+XPOSED_META_DIR="$BUILD_DIR/META-INF/xposed"
 
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR/gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$DIST_DIR"
+"$PY" "$PROJECT_DIR/tools/build/flavor_policy.py" prepare \
+    --project-dir "$PROJECT_DIR" \
+    --build-dir "$BUILD_DIR" \
+    --application-id "$APPLICATION_ID" \
+    --mimo-only "$MIMO_ONLY"
 
 echo "[1/6] aapt2: compiling resources..."
 "$BUILD_TOOLS/$AAPT2_BIN" compile --dir "$PROJECT_DIR/res" -o "$BUILD_DIR/res.zip"
@@ -84,14 +121,14 @@ echo "[1/6] aapt2: compiling resources..."
 echo "[2/6] aapt2: linking manifest..."
 "$BUILD_TOOLS/$AAPT2_BIN" link \
     "${LINK_FLAGS[@]}" \
-    -I "$ANDROID_JAR" \
-    --manifest "$PROJECT_DIR/AndroidManifest.xml" \
+    -I "$AAPT_ANDROID_JAR" \
+    --manifest "$MANIFEST_INPUT" \
     --java "$BUILD_DIR/gen" \
     -o "$BUILD_DIR/unsigned.unaligned.apk" \
     "$BUILD_DIR/res.zip"
 
 echo "[3/6] javac: compiling sources..."
-find src -name "*.java" | LC_ALL=C sort > "$BUILD_DIR/sources.txt"
+find "$SOURCE_ROOT" -name "*.java" | LC_ALL=C sort > "$BUILD_DIR/sources.txt"
 javac --release 17 \
     -encoding UTF-8 \
     -cp "$ANDROID_JAR${CP_SEP}$LIBXPOSED_JAR" \
@@ -110,6 +147,9 @@ find "$BUILD_SUBDIR/classes" -name "*.class" | LC_ALL=C sort > "$BUILD_DIR/class
     @"$BUILD_DIR/classes.txt"
 
 echo "[4b/6] native: MNN + JNI wrapper..."
+if [ "$MIMO_ONLY" -eq 1 ]; then
+    echo "MIMO_ONLY=1: skipping bundled MNN/JNI libraries; Xiaomi MiMo remains the only usable backend."
+else
 if [ "$MNN_LIB" = "$MNN_NATIVE_BUILD/libMNN.so" ]; then
     CMAKE_ARGS=()
     CMAKE=cmake
@@ -144,8 +184,9 @@ cp "$HEXAGON_OPS_DIR/libMNN_htpops.so" "$HEXAGON_OPS_DIR"/libMNN_htpops_skelV[0-
     -I "$MNN_DIR/include" -I "$MNN_DIR/source" -I "$MNN_DIR/express" \
     -I "$MNN_DIR/schema/current" -I "$MNN_DIR/3rd_party/flatbuffers/include" \
     -I "$MNN_DIR/3rd_party/half" -I "$MNN_DIR/transformers/llm/engine/include" \
+    -I "$BUILD_DIR/generated-native" \
     "$PROJECT_DIR/jni/localai_llm_jni.cpp" \
-    -L "$MNN_LIB_DIR" -lMNN \
+    -L "$MNN_LIB_DIR" -lMNN -ldl \
     "-Wl,-z,max-page-size=16384" \
     -o "$JNI_OUT/liblocalai_llm.so" || exit 1
 cp "$MNN_LIB" "$JNI_OUT/libMNN.so"
@@ -154,11 +195,13 @@ CXX_SHARED="$(find "$NDK_POSIX/toolchains/llvm/prebuilt/$HOST_TAG/sysroot/usr/li
 [ -n "$CXX_SHARED" ] || { echo "libc++_shared.so not found in NDK" >&2; exit 1; }
 cp "$CXX_SHARED" "$JNI_OUT/"
 ls -la "$JNI_OUT"
+fi
 
 echo "[5/6] packaging APK..."
-"$PY" - "$BUILD_DIR" <<'EOF'
+"$PY" - "$BUILD_DIR" "$XPOSED_META_DIR" <<'EOF'
 import sys, zipfile, os
 bd = sys.argv[1]
+xposed_dir = sys.argv[2]
 apk = os.path.join(bd, 'unsigned.unaligned.apk')
 dex_dir = os.path.join(bd, 'dex')
 dex_files = sorted(f for f in os.listdir(dex_dir) if f.endswith('.dex'))
@@ -173,23 +216,45 @@ with zipfile.ZipFile(apk, 'a') as z:
             for f in sorted(fs):
                 full = os.path.join(root, f)
                 z.write(full, 'lib/arm64-v8a/' + f, compress_type=zipfile.ZIP_STORED)
-    for root, _, files in os.walk(os.path.join(os.getcwd(), 'META-INF', 'xposed')):
+    for root, _, files in os.walk(xposed_dir):
         for f in sorted(files):
             full = os.path.join(root, f)
-            z.write(full, os.path.relpath(full, os.getcwd()).replace('\\', '/'))
+            rel = os.path.relpath(full, xposed_dir).replace('\\', '/')
+            z.write(full, 'META-INF/xposed/' + rel)
 print('apk entries:', [i.filename for i in zipfile.ZipFile(apk).infolist()])
 EOF
 
 echo "[6/6] zipalign + sign..."
-"$BUILD_TOOLS/$ZIPALIGN_BIN" -f -P 16 4 "$BUILD_DIR/unsigned.unaligned.apk" "$BUILD_DIR/aligned.apk"
+if [ "$MIMO_ONLY" -eq 1 ]; then
+    "$BUILD_TOOLS/$ZIPALIGN_BIN" -f 4 \
+        "$BUILD_DIR/unsigned.unaligned.apk" "$BUILD_DIR/aligned.apk"
+else
+    "$BUILD_TOOLS/$ZIPALIGN_BIN" -f -P 16 4 \
+        "$BUILD_DIR/unsigned.unaligned.apk" "$BUILD_DIR/aligned.apk"
+fi
+if [ "$UNSIGNED_ONLY" -eq 1 ]; then
+    CANDIDATE_APK="$DIST_DIR/$APK_NAME-unsigned.apk"
+    cp -f "$BUILD_DIR/aligned.apk" "$CANDIDATE_APK"
+    echo "Unsigned aligned candidate complete: $CANDIDATE_APK"
+    exit 0
+fi
+
 APK="$DIST_DIR/$APK_NAME.apk"
 SIGNING_DIR_INPUT="${SIGNING_DIR:-$SIGNING_DIR_DEFAULT}"
 SIGNING_CONFIG_INPUT="${SIGNING_CONFIG:-${SIGNING_DIR_INPUT:+$SIGNING_DIR_INPUT/signing-backup.json}}"
-APKSIGNER_JAR="$BUILD_TOOLS/lib/apksigner.jar"
-"$PY" - "$APKSIGNER_JAR" "$SIGNING_CONFIG_INPUT" "$BUILD_DIR/aligned.apk" "$APK" <<'EOF'
+APKSIGNER_JAR="${APKSIGNER_JAR:-$BUILD_TOOLS/lib/apksigner.jar}"
+"$PY" - "$PROJECT_DIR" "$APPLICATION_ID" "$APKSIGNER_JAR" "$SIGNING_CONFIG_INPUT" \
+    "$BUILD_DIR/aligned.apk" "$APK" <<'EOF'
 import json, os, subprocess, sys
 
-apksigner_jar, config_path, aligned_apk, out_apk = sys.argv[1:5]
+project_dir, application_id, apksigner_jar, config_path, aligned_apk, out_apk = sys.argv[1:7]
+sys.path.insert(0, project_dir)
+from tools.build.flavor_policy import (
+    BASE_APPLICATION_ID,
+    PolicyError,
+    validate_rotation_config,
+    verify_personal_signer_output,
+)
 if not os.path.isfile(apksigner_jar):
     sys.exit(f"ERROR: apksigner.jar not found at {apksigner_jar}")
 if not os.path.isfile(config_path):
@@ -211,11 +276,15 @@ env["LOCALAI_KS_PASS"] = cfg["store_password"]
 env["LOCALAI_KEY_PASS"] = cfg.get("key_password", cfg["store_password"])
 
 cmd = ["java", "-jar", apksigner_jar, "sign"]
-lineage_rel = cfg.get("lineage")
-legacy_rel = cfg.get("legacy_keystore")
-if lineage_rel and legacy_rel:
-    lineage_path = os.path.join(sdir, lineage_rel)
-    legacy_path = os.path.join(sdir, legacy_rel)
+try:
+    has_rotation = validate_rotation_config(
+        cfg, canonical=application_id == BASE_APPLICATION_ID
+    )
+except PolicyError as error:
+    sys.exit(f"ERROR: {error}")
+if has_rotation:
+    lineage_path = os.path.join(sdir, cfg["lineage"])
+    legacy_path = os.path.join(sdir, cfg["legacy_keystore"])
     if not os.path.isfile(lineage_path):
         sys.exit(f"ERROR: v3 signing lineage missing: {lineage_path}")
     if not os.path.isfile(legacy_path):
@@ -244,9 +313,17 @@ if res.returncode != 0:
     sys.exit(res.returncode)
 
 ver = subprocess.run(
-    ["java", "-jar", apksigner_jar, "verify", "-v", "--print-certs", out_apk]
+    ["java", "-jar", apksigner_jar, "verify", "-v", "--print-certs", out_apk],
+    text=True,
+    capture_output=True,
 )
+sys.stdout.write(ver.stdout)
+sys.stderr.write(ver.stderr)
 if ver.returncode != 0:
     sys.exit(ver.returncode)
+try:
+    verify_personal_signer_output(application_id, ver.stdout + "\n" + ver.stderr)
+except PolicyError as error:
+    sys.exit(f"ERROR: {error}")
 EOF
 echo "Build complete: $APK"

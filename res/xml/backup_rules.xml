@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Broker databases contain notification prompts/results; never back them up or migrate them. -->
+    <exclude domain="database" path="." />
+</full-backup-content>

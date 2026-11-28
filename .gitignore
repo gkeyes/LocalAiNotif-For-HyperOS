@@ -1,5 +1,9 @@
 # Build outputs & release artifacts
 build/
+# This single build-time source is imported by build.sh in a clean checkout.
+!/tools/build/
+/tools/build/*
+!/tools/build/flavor_policy.py
 dist/
 dist_backup*/
 *.apk

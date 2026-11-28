@@ -195,7 +195,7 @@ public final class AboutActivity extends Activity {
 
         HyperSettingsUi.NavRowParts repoRow = HyperSettingsUi.createNavRow(
                 this, mPalette, "GitHub 仓库", null, null, false, false, false);
-        HyperSettingsUi.setWrappingPathValue(this, repoRow, "InternetBugs/LocalAiNotif-For-HyperOS");
+        HyperSettingsUi.setWrappingPathValue(this, repoRow, ReleaseUpdate.REPOSITORY);
         repoRow.row.setOnClickListener(v -> openExternalUrl(REPO_URL));
         projectCard.addView(repoRow.row);
         projectCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.internetbugs.localainotif"
-    android:versionCode="26"
-    android:versionName="2.1.2">
+    android:versionCode="27"
+    android:versionName="2.1.2-mimo">
 
     <uses-sdk
         android:minSdkVersion="34"
@@ -13,10 +13,12 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="com.xiaomi.aiservice.permission.AI_ABILITY" />
 
     <queries>
         <package android:name="com.android.systemui" />
         <package android:name="com.android.settings" />
+        <package android:name="com.xiaomi.aiservice" />
     </queries>
 
     <application
@@ -26,6 +28,8 @@
         android:description="@string/description"
         android:theme="@android:style/Theme.DeviceDefault.Light"
         android:allowBackup="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:extractNativeLibs="true">
 
         <uses-native-library android:name="libcdsprpc.so" android:required="false" />
@@ -93,6 +97,10 @@
             android:name=".InferenceProvider"
             android:authorities="io.github.internetbugs.localainotif.provider"
             android:exported="true"
-            android:process=":inference" />
+            android:grantUriPermissions="false"
+            android:multiprocess="false"
+            android:process=":inference">
+            <grant-uri-permission android:path="/_mimo_visibility" />
+        </provider>
     </application>
 </manifest>

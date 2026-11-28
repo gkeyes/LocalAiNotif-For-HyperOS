@@ -1,6 +1,9 @@
 package io.github.internetbugs.localainotif;
 
 public final class Config {
+    /** Rewritten to true only in an explicit MIMO_ONLY build variant. */
+    public static final boolean MIMO_ONLY = false;
+
     public static final String AUTHORITY = "io.github.internetbugs.localainotif.provider";
     public static final String PREFS_NAME = "localai_notif_prefs";
 
@@ -13,6 +16,10 @@ public final class Config {
     public static final String KEY_MODEL_PATH = "model_path";
     public static final String DEFAULT_MODEL_PATH =
             "/data/user/0/io.github.internetbugs.localainotif/files/models/qwen3.5-0.8b-mnn";
+    public static final String KEY_INFERENCE_BACKEND = "inference_backend";
+    public static final String INFERENCE_BACKEND_MIMO = "mimo";
+    public static final String INFERENCE_BACKEND_MNN = "mnn";
+    public static final String DEFAULT_INFERENCE_BACKEND = INFERENCE_BACKEND_MIMO;
     public static final String KEY_CLASSIFY_ENABLED = "classify_enabled";
     public static final boolean DEFAULT_CLASSIFY_ENABLED = true;
     public static final String KEY_PRIORITY_ENABLED = "priority_enabled";
@@ -66,8 +73,8 @@ public final class Config {
     public static final String ACTION_GLOW_STYLE_CHANGED = "io.github.internetbugs.localainotif.GLOW_STYLE_CHANGED";
     public static final String EXTRA_FROM_SYSTEM_SETTINGS = "localai_from_system_settings";
     public static final String LAUNCHER_ALIAS_CLASS = "io.github.internetbugs.localainotif.MainActivityLauncher";
-    static final int MODULE_VERSION_CODE = 26;
-    static final String MODULE_VERSION_NAME = "2.1.2";
+    static final int MODULE_VERSION_CODE = 27;
+    static final String MODULE_VERSION_NAME = "2.1.2-mimo";
     static final String KEY_MODEL_READY = "model_ready";
     static final String KEY_ENGINE_LOADED = "engine_loaded";
     static final String KEY_ENGINE_LOADING = "engine_loading";
@@ -81,6 +88,15 @@ public final class Config {
     static final String ACTION_ENGINE_STATE_CHANGED = "io.github.internetbugs.localainotif.ENGINE_STATE_CHANGED";
 
     public static final int DEFAULT_MIN_LENGTH = 15;
+
+    static String sanitizeInferenceBackend(String raw) {
+        if (MIMO_ONLY) return INFERENCE_BACKEND_MIMO;
+        return INFERENCE_BACKEND_MNN.equals(raw) ? INFERENCE_BACKEND_MNN : INFERENCE_BACKEND_MIMO;
+    }
+
+    static boolean isMimoBackend(String raw) {
+        return !INFERENCE_BACKEND_MNN.equals(sanitizeInferenceBackend(raw));
+    }
 
     static String sanitizeGlowStyle(String raw) {
         return GLOW_STYLE_NEBULA.equals(raw) ? GLOW_STYLE_NEBULA : GLOW_STYLE_XIAOAI;

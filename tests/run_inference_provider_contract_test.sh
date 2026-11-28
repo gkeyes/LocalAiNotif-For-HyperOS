@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ANDROID_JAR=${ANDROID_JAR:-/root/workspace/framefit/local-sdk/android.jar}
+LIBXPOSED="$ROOT/libs/libxposed-api-102.jar"
+OUT=$(mktemp -d /tmp/localainotif-contract-test.XXXXXX)
+trap 'rm -rf "$OUT"' EXIT
+
+python3 - "$ROOT" "$OUT/sources.txt" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+out = Path(sys.argv[2])
+sources = sorted(str(p) for p in (root / "src").rglob("*.java"))
+sources.extend([
+    str(root / "tests" / "InferenceProviderContractTest.java"),
+    str(root / "tests" / "MiMoWorkerContractTest.java"),
+    str(root / "tests" / "ReleaseVersionContractTest.java"),
+])
+out.write_text("\n".join(sources) + "\n", encoding="utf-8")
+PY
+
+javac --release 17 \
+  -proc:none -encoding UTF-8 \
+  -cp "$ANDROID_JAR:$LIBXPOSED" \
+  -d "$OUT/classes" \
+  @"$OUT/sources.txt"
+
+java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
+  io.github.internetbugs.localainotif.InferenceProviderContractTest
+java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
+  io.github.internetbugs.localainotif.MiMoWorkerContractTest
+java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
+  io.github.internetbugs.localainotif.ReleaseVersionContractTest "$ROOT/AndroidManifest.xml"

@@ -48,7 +48,7 @@ final class Classifier {
     /**
      * 按输入顺序返回 [n][2](class/vip)，缺失或无效的结果不填充。
      */
-    static String[][] llm(LlmEngine engine, List<String> titles, List<String> messages,
+    static String[][] llm(TextGenerator engine, List<String> titles, List<String> messages,
             List<String> packages, List<String> channels) {
         int n = messages.size();
         String[][] result = new String[n][2];
@@ -62,7 +62,7 @@ final class Classifier {
                     maxTokens,
                     n);
         } catch (Throwable t) {
-            Log.e(TAG, "classify generate: " + t);
+            Log.e(TAG, "Classification generation failed");
             return result;
         }
         parseJson(raw, result);
@@ -113,7 +113,7 @@ final class Classifier {
             items = salvageItems(body);
             if (items.length() < result.length) {
                 Log.w(TAG, "classify JSON truncated, salvaged " + items.length()
-                        + "/" + result.length + " items: " + t);
+                        + "/" + result.length + " items");
             }
         }
         if (items == null) return;

@@ -15,7 +15,7 @@ import java.util.Locale;
  * Thin Java face of jni/localai_llm_jni.cpp (MNN-LLM).
  * create() returns null when the model cannot be loaded; callers fall back to heuristics.
  */
-public final class LlmEngine implements AutoCloseable {
+public final class LlmEngine implements AutoCloseable, TextGenerator {
 
     private static volatile boolean sNativesLoaded;
 
@@ -125,6 +125,7 @@ public final class LlmEngine implements AutoCloseable {
     }
 
     /** Blocking generation. Returns "" on any internal failure (caller decides fallback). */
+    @Override
     public synchronized String generate(String systemPrompt, String userPrompt, int maxNewTokens) {
         return generateJsonItems(systemPrompt, userPrompt, maxNewTokens, 0);
     }
@@ -135,7 +136,8 @@ public final class LlmEngine implements AutoCloseable {
      * object closes or {@code expectedJsonItems} item objects have finished and a trailing comma
      * starts an extra hallucinated item.
      */
-    synchronized String generateJsonItems(String systemPrompt, String userPrompt, int maxNewTokens,
+    @Override
+    public synchronized String generateJsonItems(String systemPrompt, String userPrompt, int maxNewTokens,
             int expectedJsonItems) {
         if (mPtr == 0) return "";
         byte[] system = utf8(systemPrompt);

@@ -1,6 +1,7 @@
 // JNI face of MNN-LLM for LocalAiNotif.
 // Links against libMNN.so built with -DMNN_BUILD_LLM -DMNN_SUPPORT_TRANSFORMER_FUSE.
 #include <jni.h>
+#include <dlfcn.h>
 #include <cctype>
 #include <limits>
 #include <memory>
@@ -9,6 +10,13 @@
 #include <string>
 #include <MNN/expr/ExecutorScope.hpp>
 #include "llm/llm.hpp"
+
+#if __has_include("localai_variant.h")
+#include "localai_variant.h"
+#endif
+#ifndef LOCALAI_JNI_CLASS_NAME
+#define LOCALAI_JNI_CLASS_NAME "io/github/internetbugs/localainotif/LlmEngine"
+#endif
 
 using MNN::Transformer::ChatMessages;
 using MNN::Transformer::Llm;
@@ -198,9 +206,20 @@ private:
 
 }  // namespace
 
-extern "C" JNIEXPORT jlong JNICALL
-Java_io_github_internetbugs_localainotif_LlmEngine_nativeCreate(JNIEnv* env, jclass, jbyteArray configPath,
-                                                                jbyteArray backend, jbyteArray optionsJson) {
+static jint JNICALL nativeHexagonArch(JNIEnv* env, jclass type) {
+    using HexagonArchFn = jint (JNICALL*)(JNIEnv*, jclass);
+    void* handle = dlopen("libMNN_htpops.so", RTLD_NOW | RTLD_LOCAL);
+    if (handle == nullptr) return 0;
+    void* symbol = dlsym(
+            handle,
+            "Java_io_github_internetbugs_localainotif_LlmEngine_nativeHexagonArch");
+    jint arch = symbol == nullptr ? 0 : reinterpret_cast<HexagonArchFn>(symbol)(env, type);
+    dlclose(handle);
+    return arch;
+}
+
+static jlong JNICALL nativeCreate(JNIEnv* env, jclass, jbyteArray configPath,
+                                  jbyteArray backend, jbyteArray optionsJson) {
     try {
         std::string path = readBytes(env, configPath);
         if (env->ExceptionCheck() || path.empty()) return 0;
@@ -239,10 +258,9 @@ Java_io_github_internetbugs_localainotif_LlmEngine_nativeCreate(JNIEnv* env, jcl
     }
 }
 
-extern "C" JNIEXPORT jbyteArray JNICALL
-Java_io_github_internetbugs_localainotif_LlmEngine_nativeGenerate(JNIEnv* env, jclass, jlong ptr,
-                                                                  jbyteArray systemPrompt, jbyteArray userPrompt,
-                                                                  jint maxNewTokens, jint expectedJsonItems) {
+static jbyteArray JNICALL nativeGenerate(JNIEnv* env, jclass, jlong ptr,
+                                          jbyteArray systemPrompt, jbyteArray userPrompt,
+                                          jint maxNewTokens, jint expectedJsonItems) {
     Llm* llm = reinterpret_cast<Llm*>(ptr);
     if (llm == nullptr) return nullptr;
     try {
@@ -281,8 +299,7 @@ Java_io_github_internetbugs_localainotif_LlmEngine_nativeGenerate(JNIEnv* env, j
     }
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_io_github_internetbugs_localainotif_LlmEngine_nativeDestroy(JNIEnv*, jclass, jlong ptr) {
+static void JNICALL nativeDestroy(JNIEnv*, jclass, jlong ptr) {
     Llm* llm = reinterpret_cast<Llm*>(ptr);
     if (llm != nullptr) {
         try {
@@ -290,4 +307,23 @@ Java_io_github_internetbugs_localainotif_LlmEngine_nativeDestroy(JNIEnv*, jclass
         } catch (...) {
         }
     }
+}
+
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+    JNIEnv* env = nullptr;
+    if (vm == nullptr || vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+        return JNI_ERR;
+    }
+    jclass engine = env->FindClass(LOCALAI_JNI_CLASS_NAME);
+    if (engine == nullptr) return JNI_ERR;
+    const JNINativeMethod methods[] = {
+            {"nativeHexagonArch", "()I", reinterpret_cast<void*>(nativeHexagonArch)},
+            {"nativeCreate", "([B[B[B)J", reinterpret_cast<void*>(nativeCreate)},
+            {"nativeGenerate", "(J[B[BII)[B", reinterpret_cast<void*>(nativeGenerate)},
+            {"nativeDestroy", "(J)V", reinterpret_cast<void*>(nativeDestroy)},
+    };
+    const jint result = env->RegisterNatives(
+            engine, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));
+    env->DeleteLocalRef(engine);
+    return result == JNI_OK ? JNI_VERSION_1_6 : JNI_ERR;
 }

@@ -22,10 +22,11 @@ import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 
 final class ReleaseUpdate {
-    private static final String REPOSITORY = "InternetBugs/LocalAiNotif-For-HyperOS";
+    static final String REPOSITORY = "gkeyes/LocalAiNotif-For-HyperOS";
     static final String REPO_URL = "https://github.com/" + REPOSITORY;
     private static final String LATEST_URL = "https://api.github.com/repos/" + REPOSITORY + "/releases/latest";
-    private static final Pattern VERSION = Pattern.compile("v?(\\d+)\\.(\\d+)\\.(\\d+)");
+    // Personal release channel. Never offer an APK from the upstream signing lineage.
+    private static final Pattern VERSION = Pattern.compile("v?([0-9]{1,9})\\.([0-9]{1,9})\\.([0-9]{1,9})-mimo");
 
     final String tag;
     final String apkName;
@@ -60,16 +61,8 @@ final class ReleaseUpdate {
         if (release.getBoolean("draft") || release.getBoolean("prerelease")) {
             throw new JSONException("Expected a published stable release");
         }
-        Matcher latest = VERSION.matcher(tag);
-        Matcher installed = VERSION.matcher(installedVersion);
-        if (!latest.matches() || !installed.matches()) {
-            throw new JSONException("Unrecognized release version");
-        }
-        int difference = 0;
-        for (int part = 1; part <= 3 && difference == 0; part++) {
-            difference = Integer.compare(Integer.parseInt(latest.group(part)), Integer.parseInt(installed.group(part)));
-        }
-        if (difference <= 0) return null;
+        // A release on another channel must not be offered as an update for a personal signer.
+        if (!isNewerOnThisChannel(tag, installedVersion)) return null;
 
         String version = tag.startsWith("v") ? tag.substring(1) : tag;
         String apkName = "LocalAiNotif-v" + version + ".apk";
@@ -83,6 +76,19 @@ final class ReleaseUpdate {
             }
         }
         return new ReleaseUpdate(tag, apkName, null, 0);
+    }
+
+    static boolean isNewerOnThisChannel(String tag, String installedVersion) {
+        if (tag == null || installedVersion == null) return false;
+        Matcher latest = VERSION.matcher(tag);
+        Matcher installed = VERSION.matcher(installedVersion);
+        if (!latest.matches() || !installed.matches()) return false;
+        for (int part = 1; part <= 3; part++) {
+            int delta = Integer.compare(Integer.parseInt(latest.group(part)),
+                    Integer.parseInt(installed.group(part)));
+            if (delta != 0) return delta > 0;
+        }
+        return false;
     }
 
     enum DownloadState { QUEUED, IN_PROGRESS, ALREADY_DOWNLOADED }
