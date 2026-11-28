@@ -24,6 +24,10 @@ signing/
 *.p12
 *.pk8
 *.pem
+signing-backup.json
+*.pfx
+*.b64
+mimo_broker*.db*
 
 # IDE & OS metadata
 .idea/

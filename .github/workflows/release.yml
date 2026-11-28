@@ -29,10 +29,10 @@ on:
         type: boolean
         default: false
       sync_xposed_repo:
-        description: "Sync stable release to Xposed-Modules-Repo (skipped for drafts/prereleases; requires XPOSED_REPO_TOKEN secret)"
+        description: "Sync stable release to Xposed-Modules-Repo (explicit opt-in; skipped for drafts/prereleases; requires XPOSED_REPO_TOKEN secret)"
         required: false
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
@@ -46,6 +46,8 @@ env:
   ANDROID_PLATFORM: android-36
   BUILD_TOOLS_VERSION: 35.0.0
   NDK_VERSION: 28.2.13676358
+  CANONICAL_REPOSITORY: InternetBugs/LocalAiNotif-For-HyperOS
+  CANONICAL_PACKAGE: io.github.internetbugs.localainotif
   EXPECTED_CERT_SHA256: 89034f48bdf131455ede17c3608729367295d3533a73fa23181585143081cecc
   XPOSED_REPO: Xposed-Modules-Repo/io.github.internetbugs.localainotif
 
@@ -65,6 +67,10 @@ jobs:
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
+          if [ "${GITHUB_REPOSITORY,,}" != "${CANONICAL_REPOSITORY,,}" ]; then
+            echo "::error::This workflow is reserved for the canonical repository and its protected signing identity. Forks must use their own signing certificate and release checks."
+            exit 1
+          fi
           VERSION="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' AndroidManifest.xml)"
           VERSION_CODE="$(sed -n 's/.*android:versionCode="\([^"]*\)".*/\1/p' AndroidManifest.xml)"
           if [ -z "$VERSION" ]; then
@@ -228,45 +234,52 @@ jobs:
               "RELEASE_STORE_PASSWORD",
               "RELEASE_KEY_ALIAS",
               "RELEASE_KEY_PASSWORD",
+              "SIGNING_LINEAGE_BASE64",
+              "LEGACY_KEYSTORE_BASE64",
+              "LEGACY_KEY_ALIAS",
+              "LEGACY_KEY_PASSWORD",
           ]
           missing = [k for k in required if not os.environ.get(k)]
           if missing:
-              sys.exit(f"ERROR: Missing required GitHub Actions secrets: {', '.join(missing)}")
+              sys.exit(
+                  "ERROR: Canonical release signing requires the complete protected "
+                  f"certificate and v3 rotation secret set; missing: {', '.join(missing)}"
+              )
 
           sdir = os.path.join(os.environ["RUNNER_TEMP"], "signing")
           os.makedirs(sdir, mode=0o700, exist_ok=True)
 
           def write_b64(env_key, filename):
-              raw = base64.b64decode("".join(os.environ[env_key].split()))
+              try:
+                  raw = base64.b64decode(
+                      "".join(os.environ[env_key].split()), validate=True
+                  )
+              except (ValueError, base64.binascii.Error) as error:
+                  raise SystemExit(
+                      f"ERROR: Invalid base64 in protected secret {env_key}"
+                  ) from error
+              if not raw:
+                  raise SystemExit(
+                      f"ERROR: Protected secret {env_key} decoded to an empty file"
+                  )
               out = os.path.join(sdir, filename)
               with open(out, "wb") as f:
                   f.write(raw)
               os.chmod(out, 0o600)
 
           write_b64("RELEASE_KEYSTORE_BASE64", "localai-notif-release.p12")
+          write_b64("SIGNING_LINEAGE_BASE64", "localai-notif-v3.lineage")
+          write_b64("LEGACY_KEYSTORE_BASE64", "localai-debug-legacy.keystore")
           cfg = {
               "keystore": "localai-notif-release.p12",
               "store_password": os.environ["RELEASE_STORE_PASSWORD"],
               "key_alias": os.environ["RELEASE_KEY_ALIAS"],
               "key_password": os.environ["RELEASE_KEY_PASSWORD"],
+              "lineage": "localai-notif-v3.lineage",
+              "legacy_keystore": "localai-debug-legacy.keystore",
+              "legacy_alias": os.environ["LEGACY_KEY_ALIAS"],
+              "legacy_password": os.environ["LEGACY_KEY_PASSWORD"],
           }
-
-          has_rotation = all(
-              os.environ.get(k)
-              for k in (
-                  "SIGNING_LINEAGE_BASE64",
-                  "LEGACY_KEYSTORE_BASE64",
-                  "LEGACY_KEY_ALIAS",
-                  "LEGACY_KEY_PASSWORD",
-              )
-          )
-          if has_rotation:
-              write_b64("SIGNING_LINEAGE_BASE64", "localai-notif-v3.lineage")
-              write_b64("LEGACY_KEYSTORE_BASE64", "localai-debug-legacy.keystore")
-              cfg["lineage"] = "localai-notif-v3.lineage"
-              cfg["legacy_keystore"] = "localai-debug-legacy.keystore"
-              cfg["legacy_alias"] = os.environ["LEGACY_KEY_ALIAS"]
-              cfg["legacy_password"] = os.environ["LEGACY_KEY_PASSWORD"]
 
           cfg_path = os.path.join(sdir, "signing-backup.json")
           with open(cfg_path, "w", encoding="utf-8") as f:
@@ -275,8 +288,7 @@ jobs:
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"config_path={cfg_path}\n")
-              out.write(f"has_rotation={'true' if has_rotation else 'false'}\n")
-          print(f"Prepared signing config (v3 rotation enabled: {has_rotation})")
+          print("Prepared canonical signing config with the required v3 rotation chain.")
           EOF
 
       - name: Build and sign APK
@@ -303,22 +315,35 @@ jobs:
           BUILD_TOOLS="${{ steps.sdk.outputs.build_tools }}"
           APKSIGNER_JAR="$BUILD_TOOLS/lib/apksigner.jar"
 
+          VERIFY_TMP="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_TMP"' EXIT
+
           verify_apk() {
-          local APK="$1"
-          local badging
-          badging="$("$BUILD_TOOLS/aapt2" dump badging "$APK")"
-          if [[ "$APK" == *-debug.apk ]]; then
-            grep -qx 'application-debuggable' <<< "$badging"
-          elif grep -qx 'application-debuggable' <<< "$badging"; then
-            echo "::error::Release APK is debuggable"
-            exit 1
-          fi
+            local APK="$1"
+            local EXPECTED_DEBUGGABLE="$2"
+            local LABEL="$3"
+            local BADGING_FILE="$VERIFY_TMP/${LABEL}-badging.txt"
+            local SIGNER_FILE="$VERIFY_TMP/${LABEL}-signer.txt"
 
-          echo "=== Verifying 16KB page alignment ==="
-          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
+            echo "=== Verifying manifest and signer identity: $APK ==="
+            "$BUILD_TOOLS/aapt2" dump badging "$APK" > "$BADGING_FILE"
+            java -jar "$APKSIGNER_JAR" verify -v --print-certs "$APK" > "$SIGNER_FILE"
+            cat "$BADGING_FILE"
+            cat "$SIGNER_FILE"
+            python3 tools/release/verify_release.py \
+              --badging-file "$BADGING_FILE" \
+              --signer-output-file "$SIGNER_FILE" \
+              --expected-package "$CANONICAL_PACKAGE" \
+              --expected-version-code "${{ steps.meta.outputs.version_code }}" \
+              --expected-version-name "${{ steps.meta.outputs.version }}" \
+              --debuggable "$EXPECTED_DEBUGGABLE" \
+              --expected-cert-sha256 "$EXPECTED_CERT_SHA256"
 
-          echo "=== Verifying native libraries ==="
-          python3 - "$APK" <<'EOF'
+            echo "=== Verifying 16KB page alignment ==="
+            "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
+
+            echo "=== Verifying native libraries ==="
+            python3 - "$APK" <<'EOF'
           import sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as z:
               names = set(z.namelist())
@@ -327,24 +352,13 @@ jobs:
                   sys.exit(f"ERROR: Missing required native library in APK: {req}")
           print("All required arm64-v8a libraries present.")
           EOF
-          python3 tools/hexagon/verify.py "$APK"
+            python3 tools/hexagon/verify.py "$APK"
 
-          echo "=== Verifying signature digest ==="
-          VERIFY_OUT="$(java -jar "$APKSIGNER_JAR" verify -v --print-certs "$APK")"
-          echo "$VERIFY_OUT"
-          if ! grep -qi "${EXPECTED_CERT_SHA256}" <<< "$VERIFY_OUT"; then
-            echo "::error::APK certificate SHA-256 does not match expected ${EXPECTED_CERT_SHA256}"
-            exit 1
-          fi
-
-          if [ "${{ steps.signing.outputs.has_rotation }}" = "true" ]; then
-            echo "=== Verifying embedded v3 signing lineage ==="
+            echo "=== Verifying required embedded v3 signing lineage ==="
             java -jar "$APKSIGNER_JAR" lineage --in "$APK" --print-certs
-          fi
-
           }
-          verify_apk "$APK"
-          verify_apk "${APK%.apk}-debug.apk"
+          verify_apk "$APK" no release
+          verify_apk "${APK%.apk}-debug.apk" yes debug
           (cd dist && sha256sum "$(basename "$APK")" "$(basename "${APK%.apk}-debug.apk")" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 

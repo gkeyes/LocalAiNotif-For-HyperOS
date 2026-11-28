@@ -70,13 +70,9 @@ public final class ModuleMain extends XposedModule {
             Class<?> sysUtilsClass = cl.loadClass("miui.notification.common.util.SystemUtils");
 
             // getModelStatus("llmtask", context) -> TRUE: 设置页开关点亮,不被重置;
-            // isMiAccountLogin(context) -> true: 免账号门槛;
             // checkAndDownloadModel(...) -> null: 禁走小米云端下载。
             Method getModelStatus = sysUtilsClass.getDeclaredMethod("getModelStatus", String.class, Context.class);
             hook(getModelStatus).intercept(chain -> Boolean.TRUE);
-
-            Method isMiAccountLogin = sysUtilsClass.getDeclaredMethod("isMiAccountLogin", Context.class);
-            hook(isMiAccountLogin).intercept(chain -> Boolean.TRUE);
 
             Method checkAndDownloadModel = sysUtilsClass.getDeclaredMethod(
                     "checkAndDownloadModel",
