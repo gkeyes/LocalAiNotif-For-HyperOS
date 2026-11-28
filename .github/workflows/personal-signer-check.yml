@@ -1,0 +1,68 @@
+name: Verify personal Android signer
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.repository == 'gkeyes/LocalAiNotif-For-HyperOS' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # No checkout, dependencies, artifact upload or app code in the process with signing material.
+      - name: Verify the certificate pin and prove possession of its private key
+        shell: bash
+        env:
+          MIMO_KEYSTORE_BASE64: ${{ secrets.MIMO_KEYSTORE_BASE64 }}
+          MIMO_STORE_PASSWORD: ${{ secrets.MIMO_STORE_PASSWORD }}
+          MIMO_KEY_ALIAS: ${{ secrets.MIMO_KEY_ALIAS }}
+          MIMO_KEY_PASSWORD: ${{ secrets.MIMO_KEY_PASSWORD }}
+          MIMO_SIGNER_SHA256: ${{ vars.MIMO_SIGNER_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          source_file="${RUNNER_TEMP:?}/PersonalSignerCheck.java"
+          cat > "$source_file" <<'JAVA'
+          import java.io.ByteArrayInputStream;
+          import java.security.*;
+          import java.security.cert.X509Certificate;
+          import java.util.*;
+
+          class PersonalSignerCheck {
+              // Public certificate hash, NOT key material. Rotation requires explicit review.
+              static final String PIN = "9132f5fa3c222c8dfddd3298e4e472c00bd8f83de45b146a46ce3a7e1857f12e";
+              static String required(String name) {
+                  String value = System.getenv(name);
+                  if (value == null || value.isEmpty()) throw new IllegalStateException("Missing " + name);
+                  return value;
+              }
+              public static void main(String[] args) throws Exception {
+                  if (!PIN.equalsIgnoreCase(required("MIMO_SIGNER_SHA256")))
+                      throw new GeneralSecurityException("Configured certificate pin does not match this fork.");
+                  KeyStore store = KeyStore.getInstance("PKCS12");
+                  byte[] data = Base64.getDecoder().decode(required("MIMO_KEYSTORE_BASE64"));
+                  try (var input = new ByteArrayInputStream(data)) {
+                      store.load(input, required("MIMO_STORE_PASSWORD").toCharArray());
+                  } finally { Arrays.fill(data, (byte) 0); }
+                  String alias = required("MIMO_KEY_ALIAS");
+                  if (!store.isKeyEntry(alias)) throw new GeneralSecurityException("Signing key is missing.");
+                  X509Certificate cert = (X509Certificate) store.getCertificate(alias);
+                  cert.checkValidity();
+                  String actual = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(cert.getEncoded()));
+                  if (!PIN.equals(actual)) throw new GeneralSecurityException("Wrong signing certificate.");
+                  Signature probe = Signature.getInstance("SHA256withRSA");
+                  byte[] nonce = new byte[32];
+                  new SecureRandom().nextBytes(nonce);
+                  probe.initSign((PrivateKey) store.getKey(alias, required("MIMO_KEY_PASSWORD").toCharArray()));
+                  probe.update(nonce);
+                  byte[] proof = probe.sign();
+                  probe.initVerify(cert.getPublicKey());
+                  probe.update(nonce);
+                  if (!probe.verify(proof)) throw new GeneralSecurityException("Private key proof failed.");
+                  System.out.println("Confirmed personal release signer (SHA-256): " + actual);
+              }
+          }
+          JAVA
+          "${JAVA_HOME_17_X64:?}/bin/java" "$source_file"
