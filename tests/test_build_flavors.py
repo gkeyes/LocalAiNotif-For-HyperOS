@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -129,12 +130,16 @@ class BuildFlavorTest(unittest.TestCase):
         for signature in ('"()I"', '"([B[B[B)J"', '"(J[B[BII)[B"', '"(J)V"'):
             self.assertIn(signature, source)
 
-    def test_config_version_constants_are_unchanged(self) -> None:
+    def test_config_version_constants_match_the_manifest(self) -> None:
         config = (ROOT / "src/io/github/internetbugs/localainotif/Config.java").read_text(
             encoding="utf-8"
         )
-        self.assertIn("MODULE_VERSION_CODE = 27", config)
-        self.assertIn('MODULE_VERSION_NAME = "2.1.2-mimo"', config)
+        manifest = ET.parse(ROOT / "AndroidManifest.xml").getroot()
+        ns = "{http://schemas.android.com/apk/res/android}"
+        code = int(manifest.attrib[ns + "versionCode"])
+        version = manifest.attrib[ns + "versionName"]
+        self.assertIn(f"MODULE_VERSION_CODE = {code};", config)
+        self.assertIn(f'MODULE_VERSION_NAME = "{version}";', config)
 
 
 if __name__ == "__main__":

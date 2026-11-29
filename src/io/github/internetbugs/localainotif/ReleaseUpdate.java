@@ -26,7 +26,8 @@ final class ReleaseUpdate {
     static final String REPO_URL = "https://github.com/" + REPOSITORY;
     private static final String LATEST_URL = "https://api.github.com/repos/" + REPOSITORY + "/releases/latest";
     // Personal release channel. Never offer an APK from the upstream signing lineage.
-    private static final Pattern VERSION = Pattern.compile("v?([0-9]{1,9})\\.([0-9]{1,9})\\.([0-9]{1,9})-mimo");
+    private static final Pattern VERSION = Pattern.compile(
+            "v?([0-9]{1,9})\\.([0-9]{1,9})\\.([0-9]{1,9})-mimo(?:-fix([1-9][0-9]{0,8}))?");
 
     final String tag;
     final String apkName;
@@ -88,7 +89,9 @@ final class ReleaseUpdate {
                     Integer.parseInt(installed.group(part)));
             if (delta != 0) return delta > 0;
         }
-        return false;
+        int latestFix = latest.group(4) == null ? 0 : Integer.parseInt(latest.group(4));
+        int installedFix = installed.group(4) == null ? 0 : Integer.parseInt(installed.group(4));
+        return latestFix > installedFix;
     }
 
     enum DownloadState { QUEUED, IN_PROGRESS, ALREADY_DOWNLOADED }

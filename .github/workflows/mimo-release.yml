@@ -19,7 +19,9 @@ env:
 
 jobs:
   build:
-    if: github.repository == 'gkeyes/LocalAiNotif-For-HyperOS' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'gkeyes/LocalAiNotif-For-HyperOS' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/fix-mixed-notification-groups')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -40,8 +42,9 @@ jobs:
           root = ET.parse('AndroidManifest.xml').getroot()
           ns = '{http://schemas.android.com/apk/res/android}'
           name, code = (root.attrib[ns + k] for k in ('versionName', 'versionCode'))
-          if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+-mimo', name) or not re.fullmatch(r'[1-9][0-9]*', code):
-              raise SystemExit('Expected a -mimo versionName and a positive versionCode')
+          version_pattern = r'[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}-mimo(?:-fix[1-9][0-9]{0,8})?'
+          if not re.fullmatch(version_pattern, name) or not re.fullmatch(r'[1-9][0-9]*', code):
+              raise SystemExit('Expected a MiMo versionName (optional -fixN) and a positive versionCode')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               out.write(f'name={name}\ncode={code}\n')
           PY

@@ -15,11 +15,12 @@ class PersonalWorkflowTest(unittest.TestCase):
         cls.workflow = (ROOT / '.github/workflows/mimo-release.yml').read_text(encoding='utf-8')
         cls.build, cls.sign = cls.workflow.split('\n  sign:\n', 1)
 
-    def test_fork_main_only_and_manual(self):
+    def test_only_named_fork_branches_can_build_manually(self):
         self.assertRegex(self.workflow, r'(?m)^  workflow_dispatch:$')
         self.assertNotRegex(self.workflow, r'(?m)^  (push|pull_request|schedule):')
-        self.assertIn("github.repository == 'gkeyes/LocalAiNotif-For-HyperOS'", self.build)
-        self.assertIn("github.ref == 'refs/heads/main'", self.build)
+        self.assertIn("github.repository == 'gkeyes/LocalAiNotif-For-HyperOS' &&", self.build)
+        self.assertEqual({'refs/heads/main', 'refs/heads/fix-mixed-notification-groups'},
+                         set(re.findall(r"github\.ref == '([^']+)'", self.build)))
 
     def test_build_has_no_signer_secrets(self):
         self.assertNotIn('secrets.', self.build)
