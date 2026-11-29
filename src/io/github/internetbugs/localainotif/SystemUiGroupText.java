@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 import static io.github.internetbugs.localainotif.SystemUiPrioritySection.requireField;
@@ -933,10 +934,11 @@ final class SystemUiGroupText {
         if (hybrid0 == null) return;
 
         int maxVisible = maxCollapsedSlots(container);
-        int[] lr = resolveHorizontalBounds(container, hybrid0, children, containerWidth, maxVisible);
-        if (lr == null) return;
-        int left = lr[0];
-        int right = lr[1];
+        if (!resolveHorizontalBounds(container, hybrid0, children, containerWidth, maxVisible, state.horizBounds)) {
+            return;
+        }
+        int left = state.horizBounds[0];
+        int right = state.horizBounds[1];
         int w = right - left;
 
         float density = container.getResources().getDisplayMetrics().density;
@@ -1085,8 +1087,8 @@ final class SystemUiGroupText {
         view.setPivotY(h * 0.5f);
     }
 
-    private int[] resolveHorizontalBounds(ViewGroup container, View hybrid0, List<?> children,
-            int containerWidth, int maxVisible) throws Exception {
+    private boolean resolveHorizontalBounds(ViewGroup container, View hybrid0, List<?> children,
+            int containerWidth, int maxVisible, int[] out) throws Exception {
         boolean rtl = container.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
         int startPad = hybrid0.getPaddingStart();
         int endPad = hybrid0.getPaddingEnd();
@@ -1105,7 +1107,9 @@ final class SystemUiGroupText {
             if (rtl) left += indent;
             else right -= indent;
         }
-        return right > left ? new int[]{left, right} : null;
+        out[0] = left;
+        out[1] = right;
+        return right > left;
     }
 
     private Rect bounds(ViewGroup container, OverlayState state, int containerWidth) throws Exception {
@@ -1118,10 +1122,11 @@ final class SystemUiGroupText {
 
         int maxVisible = maxCollapsedSlots(container);
         int slots = Math.min(children.size(), maxVisible);
-        int[] lr = resolveHorizontalBounds(container, hybrid0, children, containerWidth, maxVisible);
-        if (lr == null) return null;
-        int left = lr[0];
-        int right = lr[1];
+        if (!resolveHorizontalBounds(container, hybrid0, children, containerWidth, maxVisible, state.horizBounds)) {
+            return null;
+        }
+        int left = state.horizBounds[0];
+        int right = state.horizBounds[1];
 
         boolean expanded = childrenExpandedField != null && childrenExpandedField.getBoolean(container);
         boolean changing = isGroupExpansionChanging != null
@@ -1304,7 +1309,7 @@ final class SystemUiGroupText {
     private static final class OverlayState {
         final NebulaSummaryView view;
         final Rect bounds = new Rect();
-        final int[] location = new int[2];
+        final int[] horizBounds = new int[2];
         final ArrayList<StatusBarNotification> versionChildren = new ArrayList<>();
         String versionFingerprint;
         Mode mode = Mode.NONE;
@@ -1359,6 +1364,7 @@ final class SystemUiGroupText {
         private final NebulaSummaryVisuals.InlineBadgeSpan badgeSpan;
         private final NebulaSummaryVisuals.WaveWashRenderer washRenderer =
                 new NebulaSummaryVisuals.WaveWashRenderer();
+        private final Consumer<Canvas> superDrawer = c -> super.onDraw(c);
 
         private boolean thinkingMode;
         private boolean darkSurface = true;
@@ -1395,7 +1401,7 @@ final class SystemUiGroupText {
         void setDarkSurface(boolean dark) {
             if (darkSurface != dark) {
                 darkSurface = dark;
-                badgeSpan.invalidateShaders();
+                badgeSpan.setDarkSurface(dark);
                 washRenderer.invalidateStyle();
                 invalidate();
             }
@@ -1707,7 +1713,7 @@ final class SystemUiGroupText {
             }
 
             washRenderer.drawWashReveal(canvas, w, h, getLayout(), density, rtl, washProgress,
-                    darkSurface, xiaoAiStyle, 1f, () -> super.onDraw(canvas));
+                    darkSurface, xiaoAiStyle, 1f, superDrawer);
         }
     }
 }

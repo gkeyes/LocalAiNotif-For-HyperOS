@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.WeakHashMap;
+import java.util.function.Consumer;
 
 import static io.github.internetbugs.localainotif.SystemUiPrioritySection.requireField;
 import static io.github.internetbugs.localainotif.SystemUiPrioritySection.requireMethod;
@@ -1049,6 +1050,7 @@ final class SystemUiNotificationRecap {
         private final Paint oldPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final NebulaSummaryVisuals.WaveWashRenderer renderer =
                 new NebulaSummaryVisuals.WaveWashRenderer();
+        private final Consumer<Canvas> bodyDrawer;
         private float progress;
 
         WashOverlayDrawable(TextView body, Bitmap oldBitmap, float savedAlpha,
@@ -1059,6 +1061,10 @@ final class SystemUiNotificationRecap {
             this.density = density;
             this.darkSurface = darkSurface;
             this.xiaoAiStyle = xiaoAiStyle;
+            this.bodyDrawer = c -> {
+                TextView b = bodyRef.get();
+                if (b != null) b.draw(c);
+            };
         }
 
         void setProgress(float progress) {
@@ -1094,7 +1100,7 @@ final class SystemUiNotificationRecap {
 
             // 2. Uncover new recap text with soft feathered mask, trail highlight & tilted wavefront
             renderer.drawWashReveal(canvas, w, h, body.getLayout(), density, rtl, progress,
-                    darkSurface, xiaoAiStyle, savedAlpha, () -> body.draw(canvas));
+                    darkSurface, xiaoAiStyle, savedAlpha, bodyDrawer);
 
             canvas.restoreToCount(outerSave);
         }

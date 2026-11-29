@@ -17,6 +17,8 @@ import android.text.style.ReplacementSpan;
 import android.view.View;
 import android.widget.TextView;
 
+import java.util.function.Consumer;
+
 /**
  * Shared AI notification summary visual primitives supporting both:
  * <ul>
@@ -429,6 +431,8 @@ final class NebulaSummaryVisuals {
         private final Matrix shaderMatrix = new Matrix();
 
         private Shader scanWaveShader;
+        private boolean cachedWaveDark;
+        private boolean cachedWaveXiaoAi;
         private LinearGradient revealMaskShader;
         private float cachedMaskFeather;
         private boolean cachedMaskRtl;
@@ -451,9 +455,13 @@ final class NebulaSummaryVisuals {
         }
 
         private void ensureWaveShader(boolean darkSurface, boolean xiaoAiStyle) {
-            if (scanWaveShader == null) {
-                scanWaveShader = createFeatheredWaveShader(1f, 0f, 1f, darkSurface, xiaoAiStyle);
+            if (scanWaveShader != null && cachedWaveDark == darkSurface
+                    && cachedWaveXiaoAi == xiaoAiStyle) {
+                return;
             }
+            cachedWaveDark = darkSurface;
+            cachedWaveXiaoAi = xiaoAiStyle;
+            scanWaveShader = createFeatheredWaveShader(1f, 0f, 1f, darkSurface, xiaoAiStyle);
         }
 
         private void ensureMaskShader(float feather, boolean rtl) {
@@ -491,7 +499,7 @@ final class NebulaSummaryVisuals {
 
         void drawWashReveal(Canvas canvas, float w, float h, Layout layout, float density,
                 boolean rtl, float progress, boolean darkSurface, boolean xiaoAiStyle,
-                float alphaScale, Runnable drawContent) {
+                float alphaScale, Consumer<Canvas> drawContent) {
             float contentSpan = w;
             if (layout != null && layout.getLineCount() > 0) {
                 float maxLineW = 0f;
@@ -511,7 +519,7 @@ final class NebulaSummaryVisuals {
             int layer = alphaScale >= 0.999f
                     ? canvas.saveLayer(0f, 0f, w, h, null)
                     : canvas.saveLayerAlpha(0f, 0f, w, h, clamp255(Math.round(255f * alphaScale)));
-            drawContent.run();
+            drawContent.accept(canvas);
 
             if (waveEnvelope > 0.01f) {
                 float trailW = Math.max(58f * density, contentSpan * 0.38f);
@@ -611,6 +619,13 @@ final class NebulaSummaryVisuals {
             hairlinePaint.setStyle(Paint.Style.STROKE);
             hairlinePaint.setStrokeCap(Paint.Cap.ROUND);
             hairlinePaint.setStrokeWidth(Math.max(1f, 0.80f * density));
+        }
+
+        void setDarkSurface(boolean dark) {
+            if (darkSurface != dark) {
+                darkSurface = dark;
+                invalidateShaders();
+            }
         }
 
         void setXiaoAiStyle(boolean xiaoAi) {

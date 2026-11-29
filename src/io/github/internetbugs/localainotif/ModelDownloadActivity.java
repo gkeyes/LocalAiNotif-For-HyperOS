@@ -30,7 +30,6 @@ import java.util.Map;
  * on-device MNN-LLM models.
  */
 public final class ModelDownloadActivity extends Activity implements ModelDownloadManager.Listener {
-    private static final Uri PROVIDER = Uri.parse("content://" + Config.AUTHORITY);
     private static final int REQ_POST_NOTIFICATIONS = 1001;
     private static final int REQ_MODEL_FOLDER = 1002;
 
@@ -847,13 +846,13 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
         new Thread(() -> {
             String message;
             try {
-                Bundle config = getContentResolver().call(PROVIDER, "get_config", null, null);
+                Bundle config = getContentResolver().call(HyperSettingsUi.PROVIDER, "get_config", null, null);
                 if (config == null) throw new java.io.IOException("无法读取当前模型");
                 File current = new File(config.getString(Config.KEY_MODEL_PATH, Config.DEFAULT_MODEL_PATH));
                 boolean active = ModelCatalog.canonicalOrAbsolute(current).equals(ModelCatalog.canonicalOrAbsolute(dir));
                 if (active) {
                     try {
-                        getContentResolver().call(PROVIDER, Config.METHOD_RESET_ENGINE, null, null);
+                        getContentResolver().call(HyperSettingsUi.PROVIDER, Config.METHOD_RESET_ENGINE, null, null);
                     } catch (RuntimeException ignored) {
                     }
                 }
@@ -861,7 +860,7 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
                 if (active) {
                     Bundle input = new Bundle();
                     input.putString(Config.KEY_MODEL_PATH, Config.DEFAULT_MODEL_PATH);
-                    Bundle result = getContentResolver().call(PROVIDER, Config.METHOD_SET_MODEL_PATH, null, input);
+                    Bundle result = getContentResolver().call(HyperSettingsUi.PROVIDER, Config.METHOD_SET_MODEL_PATH, null, input);
                     if (result == null || !"0".equals(result.getString("status")))
                         throw new java.io.IOException("副本已移除，重置引擎失败");
                 }
@@ -896,7 +895,7 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
                 Bundle input = new Bundle();
                 input.putString(Config.KEY_MODEL_PATH, dir.getAbsolutePath());
                 if (ModelCatalog.isModelDirValid(dir)) {
-                    res = getContentResolver().call(PROVIDER, Config.METHOD_SET_MODEL_PATH, null, input);
+                    res = getContentResolver().call(HyperSettingsUi.PROVIDER, Config.METHOD_SET_MODEL_PATH, null, input);
                 }
                 if (res != null && !"0".equals(res.getString("status"))) {
                     res = null;
@@ -925,7 +924,7 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
             try {
                 Bundle input = new Bundle();
                 input.putBoolean(Config.KEY_RESET_PRELOAD, shouldPreload);
-                Bundle res = getContentResolver().call(PROVIDER, Config.METHOD_RESET_ENGINE, null, input);
+                Bundle res = getContentResolver().call(HyperSettingsUi.PROVIDER, Config.METHOD_RESET_ENGINE, null, input);
                 ok = res != null && "0".equals(res.getString("status"));
             } catch (RuntimeException ignored) {
             }
@@ -975,7 +974,7 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
             Bundle result = null;
             List<File> localModels = LocalModels.list(this);
             try {
-                result = getContentResolver().call(PROVIDER, "get_config", null, null);
+                result = getContentResolver().call(HyperSettingsUi.PROVIDER, "get_config", null, null);
             } catch (RuntimeException ignored) {
             }
             Bundle finalResult = result;
