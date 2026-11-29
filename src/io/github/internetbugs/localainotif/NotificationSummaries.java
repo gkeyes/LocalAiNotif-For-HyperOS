@@ -77,6 +77,7 @@ final class NotificationSummaries {
     private final AtomicBoolean refreshPending = new AtomicBoolean();
     private final AtomicLong listRevision = new AtomicLong();
     private volatile boolean priorityEnabled = Config.DEFAULT_PRIORITY_ENABLED;
+    private volatile Boolean smsRecapCompatibility;
     private boolean configReady;
     private boolean keepAliveBound;
     private final Runnable retryKeepAlive = () -> {
@@ -270,7 +271,13 @@ final class NotificationSummaries {
         }
     }
 
+    Boolean smsRecapCompatibility() {
+        return smsRecapCompatibility;
+    }
+
     private void onAsyncConfigUpdated() {
+        smsRecapCompatibility = settings().getBoolean(
+                Config.KEY_SMS_RECAP_COMPAT, Config.DEFAULT_SMS_RECAP_COMPAT);
         configReady = true;
         if (reduceController != null) {
             reduceController.onConfigUpdated(settings());
@@ -576,6 +583,13 @@ final class NotificationSummaries {
             return listRevision.get() == revision ? batches : List.of();
     }
 
+    private static boolean allowRecap(StatusBarNotification sbn, Object record, Bundle settings) {
+        String pkg = sbn.getPackageName();
+        boolean compat = settings.getBoolean(Config.KEY_SMS_RECAP_COMPAT, Config.DEFAULT_SMS_RECAP_COMPAT);
+        return SmsRecapPolicy.allowModuleRecap(pkg, sbn.getNotification().flags, compat,
+                SmsRecapPolicy.SMS_PACKAGE.equals(pkg) && ModuleMain.usesNativeSmsSummary(record));
+    }
+
     private void reconcileRecaps(List<Entry> snapshot, Bundle settings, long revision, boolean interactive)
             throws ReflectiveOperationException {
         boolean recapEnabled = settings.getBoolean(Config.KEY_NOTIFICATION_RECAP, Config.DEFAULT_NOTIFICATION_RECAP);
@@ -603,7 +617,8 @@ final class NotificationSummaries {
                 String key = entry.sbn.getKey();
                 if (recordsByKey.get(key) != entry.record) continue;
                 Notification notification = entry.sbn.getNotification();
-                boolean baseEligible = modelPath != null && entry.eligible && !(promotionEnabled && entry.promotion);
+                boolean baseEligible = modelPath != null && allowRecap(entry.sbn, entry.record, settings)
+                        && !(promotionEnabled && entry.promotion);
                 String entryBody = NotificationRecap.body(notification);
                 boolean qualifies = baseEligible && NotificationRecap.isLong(entryBody, recapMinLength);
                 if (!qualifies) recapAttempts.remove(key);
@@ -690,10 +705,10 @@ final class NotificationSummaries {
                 if (!body.equals(latestBody)
                         || !requested.title.equals(GroupSummaryData.title(notification))) {
                     recapAttempts.remove(key, requested.record);
-                } else if (!NotificationRecap.isLong(latestBody, currentMinLength)) {
+                } else if (!NotificationRecap.isLong(latestBody, currentMinLength)
+                        || !allowRecap(sbn, requested.record, currentSettings)) {
                     recapAttempts.remove(key, requested.record);
-                } else if (canApply && PriorityNotification.isEligible(notification)
-                        && !(promotionEnabled && PromotionNotification.isMarked(sbn))
+                } else if (canApply && !(promotionEnabled && PromotionNotification.isMarked(sbn))
                         && notification.extras != null) {
                     notification.extras.putString(NotificationRecap.EXTRA, recap);
                     changed = true;

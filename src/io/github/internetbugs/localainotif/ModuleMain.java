@@ -5,11 +5,16 @@ import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Message;
+import android.service.notification.StatusBarNotification;
 import android.util.Log;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.WeakHashMap;
 
 import io.github.libxposed.api.XposedModule;
 
@@ -18,6 +23,7 @@ public final class ModuleMain extends XposedModule {
     private static volatile Object sHyperNotifService;
     private static volatile Object sNotificationService;
     private static volatile NotificationSummaries sSummaries;
+    private static volatile NativeSmsQueue sNativeSmsQueue;
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
@@ -137,10 +143,20 @@ public final class ModuleMain extends XposedModule {
                 startSummaries(cl);
                 return result;
             });
-            // The controller reads the committed NMS list, including already summarized children.
-            // Keep the native AI queue idle; native writeback is reused by the controller.
-            hook(findMethod(hyper, "updateNotificationInternal", record, boolean.class)).intercept(chain -> null);
-            hook(findMethod(impl, "replaceNotification", record, boolean.class)).intercept(chain -> null);
+            // Keep the original native queue blocked except for SMS that the ROM opted in to.
+            hook(findMethod(hyper, "updateNotificationInternal", record, boolean.class)).intercept(chain ->
+                    usesNativeSmsSummary(chain.getArg(0)) ? chain.proceed() : null);
+            hook(findMethod(impl, "replaceNotification", record, boolean.class)).intercept(chain -> {
+                Object item = chain.getArg(0);
+                if (!(Boolean) chain.getArg(1)) {
+                    return usesNativeSmsSummary(item) ? chain.proceed() : null;
+                }
+                NativeSmsQueue queue = sNativeSmsQueue;
+                NotificationSummaries summaries = sSummaries;
+                return queue != null && summaries != null && !PriorityNotification.isPublishing(item)
+                        && queue.select(sHyperNotifService, item, summaries.smsRecapCompatibility())
+                        ? chain.proceed() : null;
+            });
             for (Method method : listeners.getDeclaredMethods()) {
                 if (!method.getName().equals("notifyPostedLocked")
                         && !method.getName().equals("prepareNotifyPostedLocked")
@@ -163,7 +179,7 @@ public final class ModuleMain extends XposedModule {
                 if (Intent.ACTION_SCREEN_OFF.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)
                         || "ai.HyperNotification.alarm.TIMER".equals(action)) {
                     refreshSummaries();
-                    return null;
+                    return hasNativeSmsWork() ? chain.proceed() : null;
                 }
                 return chain.proceed();
             });
@@ -171,13 +187,94 @@ public final class ModuleMain extends XposedModule {
             hook(findMethod(worker, "handleMessage", Message.class)).intercept(chain -> {
                 if (((Message) chain.getArg(0)).what == 1) {
                     refreshSummaries();
-                    return null;
+                    return hasNativeSmsWork() ? chain.proceed() : null;
                 }
                 return chain.proceed();
             });
+            sNativeSmsQueue = NativeSmsQueue.bind(hyper, record);
             log(Log.INFO, TAG, "Hooked live notification grouping and native summary writeback");
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Failed to hook system_server", t);
+        }
+    }
+
+    static boolean usesNativeSmsSummary(Object record) {
+        NativeSmsQueue queue = sNativeSmsQueue;
+        return queue != null && queue.wasSelected(record);
+    }
+
+    private static boolean hasNativeSmsWork() {
+        NativeSmsQueue queue = sNativeSmsQueue;
+        return queue != null && queue.hasWork(sHyperNotifService);
+    }
+
+    private static final class NativeSmsQueue {
+        private final Method getSbn;
+        private final Field enabled;
+        private final Field allowList;
+        private final Field pending;
+        private final Field lock;
+        private final Map<Object, Boolean> selections = Collections.synchronizedMap(new WeakHashMap<>());
+
+        private NativeSmsQueue(Method getSbn, Field enabled, Field allowList, Field pending, Field lock) {
+            this.getSbn = getSbn;
+            this.enabled = enabled;
+            this.allowList = allowList;
+            this.pending = pending;
+            this.lock = lock;
+        }
+
+        static NativeSmsQueue bind(Class<?> hyper, Class<?> record) {
+            try {
+                Method getSbn = findMethod(record, "getSbn");
+                Field enabled = findField(hyper, "mMessageEnabled");
+                Field allowList = findField(hyper, "mAllowAINotificaitonPackagers");
+                Field pending = findField(hyper, "mEnqueuedNotifications");
+                Field lock = findField(hyper, "mNotificationLock");
+                if (getSbn != null && enabled != null && allowList != null && pending != null && lock != null) {
+                    return new NativeSmsQueue(getSbn, enabled, allowList, pending, lock);
+                }
+            } catch (RuntimeException ignored) {
+                // Unknown ROM shape: keep the original module's native queue suppression.
+            }
+            return null;
+        }
+
+        boolean select(Object service, Object record, Boolean compat) {
+            if (service == null || record == null) return false;
+            try {
+                StatusBarNotification sbn = (StatusBarNotification) getSbn.invoke(record);
+                if (!SmsRecapPolicy.isNativeRequest(sbn)) return false;
+                synchronized (selections) {
+                    if (selections.containsKey(record)) return false;
+                    boolean nativeSummary = SmsRecapPolicy.preferNative(compat, enabled.getBoolean(service),
+                            allowList.get(null) instanceof Map<?, ?> apps
+                                    && apps.containsKey(SmsRecapPolicy.SMS_PACKAGE));
+                    // Pin the route for this posting. A setting change applies to the next SMS,
+                    // not to a notification already submitted to either backend.
+                    selections.put(record, nativeSummary);
+                    return nativeSummary;
+                }
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                return false;
+            }
+        }
+
+        boolean wasSelected(Object record) {
+            return Boolean.TRUE.equals(selections.get(record));
+        }
+
+        boolean hasWork(Object service) {
+            if (service == null) return false;
+            try {
+                Object nativeLock = lock.get(service);
+                if (nativeLock == null) return false;
+                synchronized (nativeLock) {
+                    return pending.get(service) instanceof List<?> queued && !queued.isEmpty();
+                }
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                return false;
+            }
         }
     }
 

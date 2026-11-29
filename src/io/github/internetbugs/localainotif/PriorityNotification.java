@@ -7,6 +7,8 @@ import android.service.notification.StatusBarNotification;
 import java.lang.reflect.Method;
 
 final class PriorityNotification {
+    // HyperOS notification flag; not declared in the public Android SDK.
+    static final int FLAG_SKIP_LLM = 0x08000000;
     static final String EXTRA_PRIORITY = "localai.priority";
     static final String EXTRA_GROUP_SUMMARY = "localai.priority_group_summary";
     private static final String GROUP_NAME = "io.github.internetbugs.localainotif.priority";
@@ -17,7 +19,11 @@ final class PriorityNotification {
     private PriorityNotification() {}
 
     static boolean isEligible(Notification notification) {
-        return (notification.flags & (0x08000000 | Notification.FLAG_FOREGROUND_SERVICE
+        return isEligibleFlags(notification.flags);
+    }
+
+    static boolean isEligibleFlags(int flags) {
+        return (flags & (FLAG_SKIP_LLM | Notification.FLAG_FOREGROUND_SERVICE
                 | Notification.FLAG_ONGOING_EVENT | Notification.FLAG_GROUP_SUMMARY)) == 0;
     }
 

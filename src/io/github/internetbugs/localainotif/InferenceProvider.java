@@ -307,6 +307,8 @@ public final class InferenceProvider extends ContentProvider {
                 prefs.getBoolean(Config.KEY_GROUP_SUMMARY, Config.DEFAULT_GROUP_SUMMARY));
         out.putBoolean(Config.KEY_NOTIFICATION_RECAP,
                 prefs.getBoolean(Config.KEY_NOTIFICATION_RECAP, Config.DEFAULT_NOTIFICATION_RECAP));
+        out.putBoolean(Config.KEY_SMS_RECAP_COMPAT,
+                prefs.getBoolean(Config.KEY_SMS_RECAP_COMPAT, Config.DEFAULT_SMS_RECAP_COMPAT));
         out.putBoolean(Config.KEY_RECAP_SCREEN_ON,
                 prefs.getBoolean(Config.KEY_RECAP_SCREEN_ON, Config.DEFAULT_RECAP_SCREEN_ON));
         out.putInt(Config.KEY_RECAP_MIN_LENGTH, Config.sanitizeRecapMinLength(
@@ -419,6 +421,11 @@ public final class InferenceProvider extends ContentProvider {
         }
         if (input.containsKey(Config.KEY_NOTIFICATION_RECAP)) {
             editor.putBoolean(Config.KEY_NOTIFICATION_RECAP, input.getBoolean(Config.KEY_NOTIFICATION_RECAP));
+            changed = true;
+            notifySystem = true;
+        }
+        if (input.containsKey(Config.KEY_SMS_RECAP_COMPAT)) {
+            editor.putBoolean(Config.KEY_SMS_RECAP_COMPAT, input.getBoolean(Config.KEY_SMS_RECAP_COMPAT));
             changed = true;
             notifySystem = true;
         }

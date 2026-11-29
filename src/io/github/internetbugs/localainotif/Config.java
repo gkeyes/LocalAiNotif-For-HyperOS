@@ -49,6 +49,8 @@ public final class Config {
     static final String KEY_INCLUDE_ITEM_SUMMARIES = "include_item_summaries";
     static final String KEY_NOTIFICATION_RECAP = "notification_recap";
     static final boolean DEFAULT_NOTIFICATION_RECAP = false;
+    static final String KEY_SMS_RECAP_COMPAT = "sms_recap_compat";
+    static final boolean DEFAULT_SMS_RECAP_COMPAT = false;
     public static final String KEY_RECAP_SCREEN_ON = "recap_screen_on";
     public static final boolean DEFAULT_RECAP_SCREEN_ON = true;
     public static final String KEY_RECAP_MIN_LENGTH = "recap_min_length";
@@ -73,8 +75,8 @@ public final class Config {
     public static final String ACTION_GLOW_STYLE_CHANGED = "io.github.internetbugs.localainotif.GLOW_STYLE_CHANGED";
     public static final String EXTRA_FROM_SYSTEM_SETTINGS = "localai_from_system_settings";
     public static final String LAUNCHER_ALIAS_CLASS = "io.github.internetbugs.localainotif.MainActivityLauncher";
-    static final int MODULE_VERSION_CODE = 29;
-    static final String MODULE_VERSION_NAME = "2.1.2-mimo-fix2";
+    static final int MODULE_VERSION_CODE = 30;
+    static final String MODULE_VERSION_NAME = "2.1.2-mimo-fix3";
     static final String KEY_MODEL_READY = "model_ready";
     static final String KEY_ENGINE_LOADED = "engine_loaded";
     static final String KEY_ENGINE_LOADING = "engine_loading";

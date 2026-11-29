@@ -18,6 +18,7 @@ sources.extend([
     str(root / "tests" / "MiMoWorkerContractTest.java"),
     str(root / "tests" / "ReleaseVersionContractTest.java"),
     str(root / "tests" / "MixedGroupSummaryContractTest.java"),
+    str(root / "tests" / "SmsRecapPolicyContractTest.java"),
 ])
 out.write_text("\n".join(sources) + "\n", encoding="utf-8")
 PY
@@ -36,3 +37,5 @@ java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.ReleaseVersionContractTest "$ROOT/AndroidManifest.xml"
 java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.MixedGroupSummaryContractTest
+java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
+  io.github.internetbugs.localainotif.SmsRecapPolicyContractTest

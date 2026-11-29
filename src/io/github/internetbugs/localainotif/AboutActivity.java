@@ -58,6 +58,7 @@ public final class AboutActivity extends Activity {
 
     private HyperSettingsUi.SwitchRowParts mSystemEntryRow;
     private HyperSettingsUi.SwitchRowParts mHideIconRow;
+    private HyperSettingsUi.SwitchRowParts mSmsRecapCompatRow;
     private HyperSettingsUi.NavRowParts mUpdateRow;
     private HyperSettingsUi.NavRowParts mModuleStatusRow;
     private HyperSettingsUi.NavRowParts mDeviceRow;
@@ -65,6 +66,7 @@ public final class AboutActivity extends Activity {
 
     private boolean mShowInSystemSettings = Config.DEFAULT_SHOW_IN_SYSTEM_SETTINGS;
     private boolean mSystemEntryBusy;
+    private boolean mSmsRecapCompatBusy;
     private boolean mSystemHookActive;
     private int mSystemHookVersionCode;
     private String mSystemHookFramework = "";
@@ -176,6 +178,16 @@ public final class AboutActivity extends Activity {
         mHideIconRow.row.setOnClickListener(this::onHideIconClicked);
         entryCard.addView(mHideIconRow.row);
         content.addView(entryCard);
+
+        content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "兼容性", 20));
+        LinearLayout compatCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
+        mSmsRecapCompatRow = HyperSettingsUi.createSwitchRow(
+                this, mPalette, "短信通知概括兼容",
+                "允许本模块概括被小米跳过的长短信，需开启「AI 概括」。关闭后，已启用的小米短信总结可按原生条件处理新短信。",
+                Config.DEFAULT_SMS_RECAP_COMPAT, true, true);
+        mSmsRecapCompatRow.row.setOnClickListener(this::onSmsRecapCompatClicked);
+        compatCard.addView(mSmsRecapCompatRow.row);
+        content.addView(compatCard);
 
         // Group 2: 项目信息
         content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "项目信息", 20));
@@ -383,6 +395,36 @@ public final class AboutActivity extends Activity {
         }, "LocalAiNotif-save-system-entry").start();
     }
 
+    private void onSmsRecapCompatClicked(View view) {
+        if (mSmsRecapCompatBusy) return;
+        boolean target = !mSmsRecapCompatRow.toggle.isChecked();
+        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        mSmsRecapCompatBusy = true;
+        mSmsRecapCompatRow.row.setClickable(false);
+        mSmsRecapCompatRow.toggle.setChecked(target, true);
+        new Thread(() -> {
+            Bundle result = null;
+            try {
+                Bundle input = new Bundle();
+                input.putBoolean(Config.KEY_SMS_RECAP_COMPAT, target);
+                result = getContentResolver().call(PROVIDER, Config.METHOD_SET_CONFIG, null, input);
+            } catch (RuntimeException ignored) {
+            }
+            Bundle saved = result;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                mSmsRecapCompatBusy = false;
+                mSmsRecapCompatRow.row.setClickable(true);
+                if (saved != null && "0".equals(saved.getString("status"))) {
+                    applyConfigBundle(saved, true);
+                } else {
+                    mSmsRecapCompatRow.toggle.setChecked(!target, true);
+                    Toast.makeText(this, "无法保存短信兼容设置", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }, "LocalAiNotif-save-sms-compat").start();
+    }
+
     private void onHideIconClicked(View view) {
         boolean currentlyHidden = isLauncherIconHidden();
         if (!currentlyHidden) {
@@ -493,6 +535,10 @@ public final class AboutActivity extends Activity {
         }
         if (!mSystemEntryBusy && mSystemEntryRow != null) {
             mSystemEntryRow.toggle.setChecked(mShowInSystemSettings, animate);
+        }
+        if (!mSmsRecapCompatBusy && mSmsRecapCompatRow != null) {
+            mSmsRecapCompatRow.toggle.setChecked(config.getBoolean(
+                    Config.KEY_SMS_RECAP_COMPAT, Config.DEFAULT_SMS_RECAP_COMPAT), animate);
         }
         if (mHideIconRow != null) {
             mHideIconRow.summary.setText(buildHideIconSubtitle(mShowInSystemSettings));

@@ -190,8 +190,11 @@ final class SystemUiNotificationRecap {
         boolean hasRecap = recap != null && !recap.isBlank();
         boolean hasInFlight = !hasRecap && inFlightFp != null && !inFlightFp.isBlank();
         boolean isExpandedByUser = userExpanded.getBoolean(row);
+        // The system process publishes or removes these extras when the opt-in changes.
+        // Permit the SMS exception to draw only a result/progress marker already issued there.
         boolean blocked = notification == null
-                || !PriorityNotification.isEligible(notification)
+                || !SmsRecapPolicy.allowModuleRecap(sbn.getPackageName(), notification.flags,
+                        hasRecap || hasInFlight, false)
                 || showingPublic.getBoolean(row)
                 || (Boolean) shouldShowPublic.invoke(row)
                 || (Boolean) isHeadsUpState.invoke(row)
