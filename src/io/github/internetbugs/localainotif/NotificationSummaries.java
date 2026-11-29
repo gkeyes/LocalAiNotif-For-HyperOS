@@ -77,7 +77,8 @@ final class NotificationSummaries {
     private final AtomicBoolean refreshPending = new AtomicBoolean();
     private final AtomicLong listRevision = new AtomicLong();
     private volatile boolean priorityEnabled = Config.DEFAULT_PRIORITY_ENABLED;
-    private volatile Boolean smsRecapCompatibility;
+    private volatile NativeSummaryScope summaryScope = new NativeSummaryScope(
+            Set.of(), Config.DEFAULT_INCLUDE_NATIVE_SUMMARY_APPS);
     private boolean configReady;
     private boolean keepAliveBound;
     private final Runnable retryKeepAlive = () -> {
@@ -271,13 +272,7 @@ final class NotificationSummaries {
         }
     }
 
-    Boolean smsRecapCompatibility() {
-        return smsRecapCompatibility;
-    }
-
     private void onAsyncConfigUpdated() {
-        smsRecapCompatibility = settings().getBoolean(
-                Config.KEY_SMS_RECAP_COMPAT, Config.DEFAULT_SMS_RECAP_COMPAT);
         configReady = true;
         if (reduceController != null) {
             reduceController.onConfigUpdated(settings());
@@ -288,6 +283,13 @@ final class NotificationSummaries {
     private void schedulerRefresh() {
         if (!configReady) return;
         Bundle currentSettings = settings();
+        NativeSummaryScope scope = new NativeSummaryScope(ModuleMain.nativeSummaryApps(),
+                currentSettings.getBoolean(Config.KEY_INCLUDE_NATIVE_SUMMARY_APPS,
+                        Config.DEFAULT_INCLUDE_NATIVE_SUMMARY_APPS));
+        if (!scope.equals(summaryScope)) {
+            summaryScope = scope;
+            listRevision.incrementAndGet();
+        }
         updateModelKeepAlive(shouldKeepModelAlive(currentSettings));
         boolean enabled = currentSettings.getBoolean(Config.KEY_PRIORITY_ENABLED, Config.DEFAULT_PRIORITY_ENABLED);
         boolean ready = currentSettings.getBoolean(Config.KEY_MODEL_READY);
@@ -382,6 +384,7 @@ final class NotificationSummaries {
     }
 
     private List<Batch> collect(Bundle settings) throws Exception {
+        NativeSummaryScope scope = summaryScope;
         boolean interactive = power.isInteractive();
         List<Entry> snapshot = new ArrayList<>();
         List<Object> priorityRecords = new ArrayList<>();
@@ -438,7 +441,7 @@ final class NotificationSummaries {
         } finally {
             submitPending(pending);
         }
-        reconcileRecaps(snapshot, settings, revision, interactive);
+        reconcileRecaps(snapshot, settings, scope, revision, interactive);
         for (Entry entry : snapshot) {
             String key = entry.sbn.getKey();
             activeKeys.add(key);
@@ -448,7 +451,12 @@ final class NotificationSummaries {
                 if (!skipOrdinary) awaitingOrdinaryGroups.add(entry.groupKey);
             }
             if ((entry.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
-                if (entry.visible) summaries.put(entry.groupKey, entry);
+                if (!scope.allowsPackage(entry.sbn.getPackageName())) {
+                    // Clear stale module text even if this group is not currently rendered.
+                    clearSummaryState(entry, revision, true, true);
+                } else if (entry.visible) {
+                    summaries.put(entry.groupKey, entry);
+                }
                 continue;
             }
             liveItems.add(key);
@@ -458,7 +466,8 @@ final class NotificationSummaries {
             if (!(priorityEnabled && entry.priority && !entry.priorityGrouped)) {
                 groups.computeIfAbsent(entry.groupKey, unused -> new ArrayList<>()).add(entry);
             }
-            if (entry.visible && enabled && priorityEnabled && entry.priority) {
+            if (entry.visible && enabled && priorityEnabled && entry.priority
+                    && scope.allowsPackage(entry.sbn.getPackageName())) {
                 priorityMembers.computeIfAbsent(priorityBatchId(entry.sbn), unused -> new ArrayList<>()).add(entry);
             }
         }
@@ -492,8 +501,8 @@ final class NotificationSummaries {
                         && !awaiting.contains(group.getKey());
                 int total = 0;
                 for (Entry child : children) {
-                    eligible &= priorityGroup ? child.priority
-                            : child.eligible && !child.text.isEmpty();
+                    eligible &= scope.allowsPackage(child.sbn.getPackageName())
+                            && (priorityGroup ? child.priority : child.eligible && !child.text.isEmpty());
                     total += child.text.trim().length();
                 }
                 eligible &= priorityGroup || total > minimum;
@@ -570,7 +579,8 @@ final class NotificationSummaries {
             }
             if (listRevision.get() != revision) return List.of();
             for (Entry entry : snapshot) {
-                if ((entry.flags & Notification.FLAG_GROUP_SUMMARY) == 0) continue;
+                if ((entry.flags & Notification.FLAG_GROUP_SUMMARY) == 0
+                        || !scope.allowsPackage(entry.sbn.getPackageName())) continue;
                 Set<String> awaiting = entry.prioritySummary ? awaitingGroups : awaitingOrdinaryGroups;
                 if (awaiting.contains(entry.groupKey)) {
                     String id = entry.prioritySummary ? priorityBatchId(entry.sbn) : "g:" + entry.groupKey;
@@ -583,15 +593,14 @@ final class NotificationSummaries {
             return listRevision.get() == revision ? batches : List.of();
     }
 
-    private static boolean allowRecap(StatusBarNotification sbn, Object record, Bundle settings) {
+    private boolean allowsPendingRecap(NativeSummaryScope start, StatusBarNotification sbn) {
+        NativeSummaryScope current = summaryScope;
         String pkg = sbn.getPackageName();
-        boolean compat = settings.getBoolean(Config.KEY_SMS_RECAP_COMPAT, Config.DEFAULT_SMS_RECAP_COMPAT);
-        return SmsRecapPolicy.allowModuleRecap(pkg, sbn.getNotification().flags, compat,
-                SmsRecapPolicy.SMS_PACKAGE.equals(pkg) && ModuleMain.usesNativeSmsSummary(record));
+        return current.allowsPending(start, pkg) && current.allowsRecap(pkg, sbn.getNotification().flags);
     }
 
-    private void reconcileRecaps(List<Entry> snapshot, Bundle settings, long revision, boolean interactive)
-            throws ReflectiveOperationException {
+    private void reconcileRecaps(List<Entry> snapshot, Bundle settings, NativeSummaryScope scope,
+            long revision, boolean interactive) throws ReflectiveOperationException {
         boolean recapEnabled = settings.getBoolean(Config.KEY_NOTIFICATION_RECAP, Config.DEFAULT_NOTIFICATION_RECAP);
         boolean recapScreenOn = settings.getBoolean(Config.KEY_RECAP_SCREEN_ON, Config.DEFAULT_RECAP_SCREEN_ON);
         int recapMinLength = Config.sanitizeRecapMinLength(
@@ -617,7 +626,8 @@ final class NotificationSummaries {
                 String key = entry.sbn.getKey();
                 if (recordsByKey.get(key) != entry.record) continue;
                 Notification notification = entry.sbn.getNotification();
-                boolean baseEligible = modelPath != null && allowRecap(entry.sbn, entry.record, settings)
+                boolean baseEligible = modelPath != null
+                        && scope.allowsRecap(entry.sbn.getPackageName(), notification.flags)
                         && !(promotionEnabled && entry.promotion);
                 String entryBody = NotificationRecap.body(notification);
                 boolean qualifies = baseEligible && NotificationRecap.isLong(entryBody, recapMinLength);
@@ -636,6 +646,7 @@ final class NotificationSummaries {
                         notification.extras.remove(NotificationRecap.EXTRA_IN_FLIGHT);
                         changed = true;
                     }
+                    changed |= NotificationRecap.clearUnusedSkipCompatibility(notification.extras);
                     if (changed) {
                         PriorityNotification.notifyUpdated(listeners, notifyPosted, entry.record, entry.sbn);
                     }
@@ -658,6 +669,7 @@ final class NotificationSummaries {
             Notification reqNotif = requested.sbn.getNotification();
             if (reqNotif.extras != null) {
                 reqNotif.extras.putString(NotificationRecap.EXTRA_IN_FLIGHT, NotificationRecap.bodyFingerprint(body));
+                NotificationRecap.markSkipCompatibility(reqNotif);
                 PriorityNotification.notifyUpdated(listeners, notifyPosted, requested.record, requested.sbn);
             }
         }
@@ -670,14 +682,16 @@ final class NotificationSummaries {
             input.putString(NotificationRecap.TITLE, LlmEngine.clip(target.title, 120));
             input.putString(NotificationRecap.BODY, LlmEngine.clip(targetBody, NotificationRecap.MAX_INPUT_LENGTH));
             input.putInt(NotificationRecap.MIN_LENGTH, targetMinLength);
-            Bundle reply = ModuleMain.callProvider(context, NotificationRecap.METHOD, input);
+            Bundle reply = ModuleMain.callProvider(context, NotificationRecap.METHOD, input,
+                    () -> allowsPendingRecap(scope, target.sbn));
             String recap = reply != null && "0".equals(reply.getString("status"))
                     ? reply.getString(NotificationRecap.EXTRA, "") : "";
-            handler.post(() -> finishRecap(target, targetBody, targetGeneration, recap));
+            handler.post(() -> finishRecap(target, targetBody, targetGeneration, scope, recap));
         });
     }
 
-    private void finishRecap(Entry requested, String body, long generation, String recap) {
+    private void finishRecap(Entry requested, String body, long generation, NativeSummaryScope scope,
+            String recap) {
         recapInFlight = false;
         recapInFlightKey = null;
         recapInFlightRecord = null;
@@ -706,13 +720,15 @@ final class NotificationSummaries {
                         || !requested.title.equals(GroupSummaryData.title(notification))) {
                     recapAttempts.remove(key, requested.record);
                 } else if (!NotificationRecap.isLong(latestBody, currentMinLength)
-                        || !allowRecap(sbn, requested.record, currentSettings)) {
+                        || !allowsPendingRecap(scope, sbn)) {
                     recapAttempts.remove(key, requested.record);
                 } else if (canApply && !(promotionEnabled && PromotionNotification.isMarked(sbn))
                         && notification.extras != null) {
                     notification.extras.putString(NotificationRecap.EXTRA, recap);
+                    NotificationRecap.markSkipCompatibility(notification);
                     changed = true;
                 }
+                changed |= NotificationRecap.clearUnusedSkipCompatibility(notification.extras);
                 if (changed) {
                     PriorityNotification.notifyUpdated(listeners, notifyPosted, requested.record, sbn);
                 }
@@ -731,7 +747,7 @@ final class NotificationSummaries {
     private void clearSummaryState(Entry summary, long revision, boolean clearText, boolean clearIndicator)
             throws Exception {
         synchronized (lock) {
-            if (!isCurrentSummary(summary, revision)) return;
+            if (!isCurrentSummary(summary, revision) || summary.sbn.getNotification().extras == null) return;
             if (clearText) clearGroup(summary);
             if (clearIndicator) clearSummarizing(summary);
         }
@@ -978,6 +994,16 @@ final class NotificationSummaries {
         refresh();
     }
 
+    private boolean allowsPendingGroupSummary(Batch batch) {
+        if (batch.summary == null) return false;
+        NativeSummaryScope current = summaryScope;
+        if (!current.allowsPending(batch.scope, batch.summary.sbn.getPackageName())) return false;
+        for (Entry child : batch.children) {
+            if (!current.allowsPending(batch.scope, child.sbn.getPackageName())) return false;
+        }
+        return true;
+    }
+
     private void request(Batch batch, boolean needsSummary) {
         if (needsSummary) {
             markSummarizing(batch);
@@ -999,7 +1025,7 @@ final class NotificationSummaries {
         Bundle reply = null;
         // 对齐 iOS 语义:单条通知不摘要、原文完整显示;只有成组批次才请求组摘要。
         // 分类照常执行(单条噪音治理仍然生效),单条时 reply 为 null,finish() 只走静默路径。
-        if (needsSummary && !skipGroupSummaryForNewVip) {
+        if (needsSummary && !skipGroupSummaryForNewVip && allowsPendingGroupSummary(batch)) {
             try {
                 Bundle input = new Bundle();
                 ArrayList<String> messages = new ArrayList<>();
@@ -1017,7 +1043,8 @@ final class NotificationSummaries {
                 input.putInt("distinctTitles", countDistinctTitles(batch.children));
                 input.putBoolean(Config.KEY_INCLUDE_ITEM_SUMMARIES, false);
                 Log.i(TAG, "Requesting group summary: " + batch.requested.size() + " notification(s)");
-                reply = ModuleMain.callProvider(context, "summarize_group", input);
+                reply = ModuleMain.callProvider(context, "summarize_group", input,
+                        () -> allowsPendingGroupSummary(batch));
             } catch (Exception e) {
                 Log.e(TAG, "Summary request failed", e);
             }
@@ -1140,12 +1167,15 @@ final class NotificationSummaries {
     private void finish(Batch requested, Bundle reply, boolean skippedSummary) {
         String summary = reply != null && "0".equals(reply.getString("status"))
                 ? reply.getString("group_summary", "") : "";
-        if (requested.summary != null && !summary.isBlank()) {
+        boolean scopeChanged = requested.summary != null && !allowsPendingGroupSummary(requested);
+        if (requested.summary != null && !scopeChanged && !summary.isBlank()) {
             cachedGroups.put(requested.id, new CachedGroup(requested.fingerprint, summary));
         } else {
             boolean screenDeferred = requested.summary != null && !settings().getBoolean(
                     Config.KEY_SUMMARIZE_SCREEN_ON, Config.DEFAULT_SUMMARIZE_SCREEN_ON) && power.isInteractive();
-            if (skippedSummary || screenDeferred) attempted.remove(requested.id, requested.fingerprint);
+            if (skippedSummary || screenDeferred || scopeChanged) {
+                attempted.remove(requested.id, requested.fingerprint);
+            }
             clearSummarizing(requested);
         }
         inFlight.remove(requested.id);
@@ -1193,7 +1223,7 @@ final class NotificationSummaries {
         synchronized (lock) {
             try {
                 Object record = recordsByKey.get(summaryKey);
-                if (record == null) return;
+                if (record != batch.summary.record || !allowsPendingGroupSummary(batch)) return;
                 StatusBarNotification sbn = (StatusBarNotification) getSbn.invoke(record);
                 if (sbn == null) return;
                 Bundle extras = sbn.getNotification().extras;
@@ -1292,6 +1322,7 @@ final class NotificationSummaries {
         final String fingerprint;
         final String versionFingerprint;
         final boolean priorityGroup;
+        final NativeSummaryScope scope;
 
         Batch(String id, Entry summary, List<Entry> children, boolean classifyEnabled) {
             this(id, summary, children, children, classifyEnabled);
@@ -1302,6 +1333,7 @@ final class NotificationSummaries {
             this.id = id;
             this.summary = summary;
             this.children = new ArrayList<>(children);
+            scope = summaryScope;
             priorityGroup = summary != null && summary.prioritySummary;
             fingerprint = groupFingerprint(children);
             versionFingerprint = groupVersionFingerprint(displayChildren, summary != null && !priorityGroup);

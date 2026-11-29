@@ -12,10 +12,27 @@ final class NotificationRecap {
     static final String MIN_LENGTH = "min_length";
     static final String EXTRA = "localai.notification_recap";
     static final String EXTRA_IN_FLIGHT = "localai.notification_recap_in_flight";
+    static final String EXTRA_SKIP_COMPAT = "localai.notification_recap_skip_compat";
     static final String LABEL = "AI 概括";
     static final int MAX_INPUT_LENGTH = 2400;
 
     private NotificationRecap() {}
+
+    // The renderer relaxes the skip bit only for a recap we actually marked or published.
+    static void markSkipCompatibility(Notification notification) {
+        if ((notification.flags & PriorityNotification.FLAG_SKIP_LLM) != 0) {
+            notification.extras.putBoolean(EXTRA_SKIP_COMPAT, true);
+        } else {
+            notification.extras.remove(EXTRA_SKIP_COMPAT);
+        }
+    }
+
+    static boolean clearUnusedSkipCompatibility(Bundle extras) {
+        if (extras == null || !extras.containsKey(EXTRA_SKIP_COMPAT)
+                || extras.containsKey(EXTRA) || extras.containsKey(EXTRA_IN_FLIGHT)) return false;
+        extras.remove(EXTRA_SKIP_COMPAT);
+        return true;
+    }
 
     static String body(Notification notification) {
         Bundle extras = notification.extras;

@@ -58,7 +58,7 @@ public final class AboutActivity extends Activity {
 
     private HyperSettingsUi.SwitchRowParts mSystemEntryRow;
     private HyperSettingsUi.SwitchRowParts mHideIconRow;
-    private HyperSettingsUi.SwitchRowParts mSmsRecapCompatRow;
+    private HyperSettingsUi.SwitchRowParts mNativeSummaryAppsRow;
     private HyperSettingsUi.NavRowParts mUpdateRow;
     private HyperSettingsUi.NavRowParts mModuleStatusRow;
     private HyperSettingsUi.NavRowParts mDeviceRow;
@@ -66,7 +66,7 @@ public final class AboutActivity extends Activity {
 
     private boolean mShowInSystemSettings = Config.DEFAULT_SHOW_IN_SYSTEM_SETTINGS;
     private boolean mSystemEntryBusy;
-    private boolean mSmsRecapCompatBusy;
+    private boolean mNativeSummaryAppsBusy;
     private boolean mSystemHookActive;
     private int mSystemHookVersionCode;
     private String mSystemHookFramework = "";
@@ -181,12 +181,12 @@ public final class AboutActivity extends Activity {
 
         content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "兼容性", 20));
         LinearLayout compatCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
-        mSmsRecapCompatRow = HyperSettingsUi.createSwitchRow(
-                this, mPalette, "短信通知概括兼容",
-                "允许本模块概括被小米跳过的长短信，需开启「AI 概括」。关闭后，已启用的小米短信总结可按原生条件处理新短信。",
-                Config.DEFAULT_SMS_RECAP_COMPAT, true, true);
-        mSmsRecapCompatRow.row.setOnClickListener(this::onSmsRecapCompatClicked);
-        compatCard.addView(mSmsRecapCompatRow.row);
+        mNativeSummaryAppsRow = HyperSettingsUi.createSwitchRow(
+                this, mPalette, "总结小米名单内的应用",
+                "开启后由模块总结名单内的应用，也补齐被小米跳过的普通通知。关闭仅跳过这些应用，其他应用照常。",
+                Config.DEFAULT_INCLUDE_NATIVE_SUMMARY_APPS, true, true);
+        mNativeSummaryAppsRow.row.setOnClickListener(this::onNativeSummaryAppsClicked);
+        compatCard.addView(mNativeSummaryAppsRow.row);
         content.addView(compatCard);
 
         // Group 2: 项目信息
@@ -395,34 +395,34 @@ public final class AboutActivity extends Activity {
         }, "LocalAiNotif-save-system-entry").start();
     }
 
-    private void onSmsRecapCompatClicked(View view) {
-        if (mSmsRecapCompatBusy) return;
-        boolean target = !mSmsRecapCompatRow.toggle.isChecked();
+    private void onNativeSummaryAppsClicked(View view) {
+        if (mNativeSummaryAppsBusy) return;
+        boolean target = !mNativeSummaryAppsRow.toggle.isChecked();
         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-        mSmsRecapCompatBusy = true;
-        mSmsRecapCompatRow.row.setClickable(false);
-        mSmsRecapCompatRow.toggle.setChecked(target, true);
+        mNativeSummaryAppsBusy = true;
+        mNativeSummaryAppsRow.row.setClickable(false);
+        mNativeSummaryAppsRow.toggle.setChecked(target, true);
         new Thread(() -> {
             Bundle result = null;
             try {
                 Bundle input = new Bundle();
-                input.putBoolean(Config.KEY_SMS_RECAP_COMPAT, target);
+                input.putBoolean(Config.KEY_INCLUDE_NATIVE_SUMMARY_APPS, target);
                 result = getContentResolver().call(PROVIDER, Config.METHOD_SET_CONFIG, null, input);
             } catch (RuntimeException ignored) {
             }
             Bundle saved = result;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                mSmsRecapCompatBusy = false;
-                mSmsRecapCompatRow.row.setClickable(true);
+                mNativeSummaryAppsBusy = false;
+                mNativeSummaryAppsRow.row.setClickable(true);
                 if (saved != null && "0".equals(saved.getString("status"))) {
                     applyConfigBundle(saved, true);
                 } else {
-                    mSmsRecapCompatRow.toggle.setChecked(!target, true);
-                    Toast.makeText(this, "无法保存短信兼容设置", Toast.LENGTH_SHORT).show();
+                    mNativeSummaryAppsRow.toggle.setChecked(!target, true);
+                    Toast.makeText(this, "无法保存总结范围", Toast.LENGTH_SHORT).show();
                 }
             });
-        }, "LocalAiNotif-save-sms-compat").start();
+        }, "LocalAiNotif-save-native-summary-apps").start();
     }
 
     private void onHideIconClicked(View view) {
@@ -536,9 +536,9 @@ public final class AboutActivity extends Activity {
         if (!mSystemEntryBusy && mSystemEntryRow != null) {
             mSystemEntryRow.toggle.setChecked(mShowInSystemSettings, animate);
         }
-        if (!mSmsRecapCompatBusy && mSmsRecapCompatRow != null) {
-            mSmsRecapCompatRow.toggle.setChecked(config.getBoolean(
-                    Config.KEY_SMS_RECAP_COMPAT, Config.DEFAULT_SMS_RECAP_COMPAT), animate);
+        if (!mNativeSummaryAppsBusy && mNativeSummaryAppsRow != null) {
+            mNativeSummaryAppsRow.toggle.setChecked(config.getBoolean(
+                    Config.KEY_INCLUDE_NATIVE_SUMMARY_APPS, Config.DEFAULT_INCLUDE_NATIVE_SUMMARY_APPS), animate);
         }
         if (mHideIconRow != null) {
             mHideIconRow.summary.setText(buildHideIconSubtitle(mShowInSystemSettings));
