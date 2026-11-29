@@ -32,3 +32,5 @@ signing/
 .DS_Store
 Thumbs.db
 local.properties
+__pycache__/
+*.pyc

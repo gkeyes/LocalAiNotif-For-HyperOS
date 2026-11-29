@@ -4,7 +4,6 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -21,8 +20,6 @@ import java.util.concurrent.Executors;
  * with system_server ZenMode and MainActivity via InferenceProvider IPC.
  */
 public final class ReduceInterruptionsTileService extends TileService {
-    private static final Uri PROVIDER = Uri.parse("content://" + Config.AUTHORITY);
-
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
 
@@ -83,17 +80,9 @@ public final class ReduceInterruptionsTileService extends TileService {
         active = target;
         renderTile();
         executor.execute(() -> {
-            Bundle result = null;
-            try {
-                Bundle input = new Bundle();
-                input.putBoolean(Config.KEY_REDUCE_ENABLED, target);
-                result = getContentResolver().call(PROVIDER, Config.METHOD_SET_CONFIG, null, input);
-                if (result != null && !"0".equals(result.getString("status"))) {
-                    result = null;
-                }
-            } catch (RuntimeException ignored) {
-            }
-            Bundle finalResult = result;
+            Bundle input = new Bundle();
+            input.putBoolean(Config.KEY_REDUCE_ENABLED, target);
+            Bundle finalResult = HyperSettingsUi.callSetConfig(this, input);
             mainHandler.post(() -> {
                 if (finalResult != null) {
                     applyConfig(finalResult);
@@ -116,7 +105,7 @@ public final class ReduceInterruptionsTileService extends TileService {
         executor.execute(() -> {
             Bundle cfg = null;
             try {
-                cfg = getContentResolver().call(PROVIDER, "get_config", null, null);
+                cfg = getContentResolver().call(HyperSettingsUi.PROVIDER, "get_config", null, null);
             } catch (RuntimeException ignored) {
             }
             Bundle finalCfg = cfg;

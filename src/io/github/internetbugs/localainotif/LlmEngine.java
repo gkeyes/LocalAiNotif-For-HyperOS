@@ -32,10 +32,6 @@ public final class LlmEngine implements AutoCloseable {
     }
 
     /** Loads the model at configPath (MNN llm config.json). Returns null on failure. */
-    public static LlmEngine create(String configPath) {
-        return create(null, configPath);
-    }
-
     static LlmEngine create(Context context, String configPath) {
         File config = new File(configPath);
         synchronized (LlmEngine.class) {

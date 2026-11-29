@@ -9,12 +9,9 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
-import android.net.Uri;
 import android.os.Bundle;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
-import android.view.ViewGroup;
-import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.Toast;
 
@@ -25,7 +22,6 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity implements ModelDownloadManager.Listener {
-    private static final Uri PROVIDER = Uri.parse("content://" + Config.AUTHORITY);
     private static final Executor OPTION_IO = Executors.newSingleThreadExecutor();
     private static final String SYSTEM_SETTINGS_TITLE = "端侧AI通知总结";
     private static final String STATE_PRIORITY_ENABLED = "state_priority_enabled";
@@ -295,14 +291,9 @@ public final class MainActivity extends Activity implements ModelDownloadManager
 
         LinearLayout summaryCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
 
-        FrameLayout summaryPreviewWrap = new FrameLayout(this);
-        summaryPreviewWrap.setPadding(dp(16), dp(16), dp(16), dp(4));
         mSummaryPreview = new HyperSettingsUi.SummaryPreviewView(this, mPalette);
         mSummaryPreview.setSummaryEnabled(initialSummary, false);
-        summaryPreviewWrap.addView(mSummaryPreview, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        summaryCard.addView(summaryPreviewWrap, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        summaryCard.addView(HyperSettingsUi.createPreviewWrapper(this, mSummaryPreview));
 
         mSummaryRow = HyperSettingsUi.createSwitchRow(
                 this,
@@ -345,14 +336,9 @@ public final class MainActivity extends Activity implements ModelDownloadManager
 
         LinearLayout priorityCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
 
-        FrameLayout priorityPreviewWrap = new FrameLayout(this);
-        priorityPreviewWrap.setPadding(dp(16), dp(16), dp(16), dp(4));
         mPriorityPreview = new HyperSettingsUi.PriorityPreviewView(this, mPalette);
         mPriorityPreview.setPriorityEnabled(initialPriority, false);
-        priorityPreviewWrap.addView(mPriorityPreview, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        priorityCard.addView(priorityPreviewWrap, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        priorityCard.addView(HyperSettingsUi.createPreviewWrapper(this, mPriorityPreview));
 
         mPriorityRow = HyperSettingsUi.createSwitchRow(
                 this,
@@ -381,14 +367,9 @@ public final class MainActivity extends Activity implements ModelDownloadManager
 
         LinearLayout reduceCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
 
-        FrameLayout reducePreviewWrap = new FrameLayout(this);
-        reducePreviewWrap.setPadding(dp(16), dp(16), dp(16), dp(4));
         mReducePreview = new HyperSettingsUi.ReducePreviewView(this, mPalette);
         mReducePreview.setReduceEnabled(initialReduce, false);
-        reducePreviewWrap.addView(mReducePreview, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        reduceCard.addView(reducePreviewWrap, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        reduceCard.addView(HyperSettingsUi.createPreviewWrapper(this, mReducePreview));
 
         mReduceRow = HyperSettingsUi.createSwitchRow(
                 this,
@@ -543,14 +524,9 @@ public final class MainActivity extends Activity implements ModelDownloadManager
     private LinearLayout buildRecapCard(boolean enabled, boolean screenOn) {
         LinearLayout card = HyperSettingsUi.createGroupCard(this, mPalette, 0);
 
-        FrameLayout recapPreviewWrap = new FrameLayout(this);
-        recapPreviewWrap.setPadding(dp(16), dp(16), dp(16), dp(4));
         mRecapPreview = new HyperSettingsUi.RecapPreviewView(this, mPalette);
         mRecapPreview.setRecapEnabled(enabled, false);
-        recapPreviewWrap.addView(mRecapPreview, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        card.addView(recapPreviewWrap, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(HyperSettingsUi.createPreviewWrapper(this, mRecapPreview));
 
         mRecapRow = HyperSettingsUi.createSwitchRow(
                 this,
@@ -605,14 +581,9 @@ public final class MainActivity extends Activity implements ModelDownloadManager
     private LinearLayout buildPromotionCard(boolean enabled) {
         LinearLayout card = HyperSettingsUi.createGroupCard(this, mPalette, 0);
 
-        FrameLayout promotionPreviewWrap = new FrameLayout(this);
-        promotionPreviewWrap.setPadding(dp(16), dp(16), dp(16), dp(4));
         mPromotionPreview = new HyperSettingsUi.PromotionPreviewView(this, mPalette);
         mPromotionPreview.setPromotionEnabled(enabled, false);
-        promotionPreviewWrap.addView(mPromotionPreview, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        card.addView(promotionPreviewWrap, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(HyperSettingsUi.createPreviewWrapper(this, mPromotionPreview));
 
         mPromotionRow = HyperSettingsUi.createSwitchRow(
                 this,
@@ -800,35 +771,25 @@ public final class MainActivity extends Activity implements ModelDownloadManager
     private void saveGlowStyle(String target, String previous) {
         mGlowStyleBusy = true;
         if (mGlowStyleRow != null) mGlowStyleRow.row.setClickable(false);
-        OPTION_IO.execute(() -> {
-            Bundle result = null;
-            try {
-                Bundle input = new Bundle();
-                input.putString(Config.KEY_GLOW_STYLE, target);
-                result = getContentResolver().call(PROVIDER, Config.METHOD_SET_CONFIG, null, input);
-                if (result != null && !"0".equals(result.getString("status"))) {
-                    result = null;
-                }
-            } catch (RuntimeException ignored) {
-            }
-            Bundle finalResult = result;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                mGlowStyleBusy = false;
-                if (mGlowStyleRow != null) mGlowStyleRow.row.setClickable(true);
-                if (finalResult != null) {
+        Bundle input = new Bundle();
+        input.putString(Config.KEY_GLOW_STYLE, target);
+        HyperSettingsUi.saveConfigAsync(this, OPTION_IO, null, input,
+                finalResult -> {
+                    mGlowStyleBusy = false;
+                    if (mGlowStyleRow != null) mGlowStyleRow.row.setClickable(true);
                     mLastConfig = finalResult;
                     String actual = Config.sanitizeGlowStyle(
                             finalResult.getString(Config.KEY_GLOW_STYLE, target));
                     if (!actual.equals(mGlowStyle)) {
                         setGlowStyleVisual(actual, false);
                     }
-                } else {
+                },
+                () -> {
+                    mGlowStyleBusy = false;
+                    if (mGlowStyleRow != null) mGlowStyleRow.row.setClickable(true);
                     setGlowStyleVisual(previous, false);
-                    Toast.makeText(this, "无法保存光效风格设置", Toast.LENGTH_SHORT).show();
-                }
-            });
-        });
+                },
+                "无法保存光效风格设置");
     }
 
     private void applySummaryDependentAlpha(boolean summaryEnabled) {
@@ -843,7 +804,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         OPTION_IO.execute(() -> {
             Bundle config = null;
             try {
-                config = getContentResolver().call(PROVIDER, "get_config", null, null);
+                config = getContentResolver().call(HyperSettingsUi.PROVIDER, "get_config", null, null);
             } catch (RuntimeException ignored) {
             }
             Bundle result = config;
@@ -860,198 +821,86 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         });
     }
 
+    private void saveBooleanToggle(
+            String key,
+            boolean target,
+            HyperSettingsUi.SwitchRowParts row,
+            Runnable clearBusy,
+            Runnable rollback,
+            String errorToast) {
+        if (row != null) row.row.setClickable(false);
+        Bundle input = new Bundle();
+        input.putBoolean(key, target);
+        HyperSettingsUi.saveConfigAsync(this, OPTION_IO, null, input,
+                finalResult -> {
+                    clearBusy.run();
+                    if (row != null) row.row.setClickable(true);
+                    applyConfigBundle(finalResult, true);
+                },
+                () -> {
+                    clearBusy.run();
+                    if (row != null) row.row.setClickable(true);
+                    rollback.run();
+                },
+                errorToast);
+    }
+
     private void saveRecapEnabled(boolean target) {
         mRecapBusy = true;
-        if (mRecapRow != null) mRecapRow.row.setClickable(false);
-        OPTION_IO.execute(() -> {
-            Bundle result = null;
-            try {
-                Bundle input = new Bundle();
-                input.putBoolean(Config.KEY_NOTIFICATION_RECAP, target);
-                result = getContentResolver().call(PROVIDER, Config.METHOD_SET_CONFIG, null, input);
-                if (result != null && !"0".equals(result.getString("status"))) {
-                    result = null;
-                }
-            } catch (RuntimeException ignored) {
-            }
-            Bundle finalResult = result;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                mRecapBusy = false;
-                if (mRecapRow != null) mRecapRow.row.setClickable(true);
-                if (finalResult != null) {
-                    applyConfigBundle(finalResult, true);
-                } else {
-                    setRecapVisual(!target, true);
-                    Toast.makeText(this, "无法保存 AI 概括设置", Toast.LENGTH_SHORT).show();
-                }
-            });
-        });
+        saveBooleanToggle(Config.KEY_NOTIFICATION_RECAP, target, mRecapRow,
+                () -> mRecapBusy = false, () -> setRecapVisual(!target, true), "无法保存 AI 概括设置");
     }
 
     private void saveRecapMinLength(int target, int previous) {
         mRecapMinLengthBusy = true;
         if (mRecapMinLengthRow != null) mRecapMinLengthRow.row.setClickable(false);
-        OPTION_IO.execute(() -> {
-            Bundle result = null;
-            try {
-                Bundle input = new Bundle();
-                input.putInt(Config.KEY_RECAP_MIN_LENGTH, target);
-                result = getContentResolver().call(PROVIDER, Config.METHOD_SET_CONFIG, null, input);
-                if (result != null && !"0".equals(result.getString("status"))) {
-                    result = null;
-                }
-            } catch (RuntimeException ignored) {
-            }
-            Bundle finalResult = result;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                mRecapMinLengthBusy = false;
-                if (mRecapMinLengthRow != null) mRecapMinLengthRow.row.setClickable(true);
-                if (finalResult != null) {
+        Bundle input = new Bundle();
+        input.putInt(Config.KEY_RECAP_MIN_LENGTH, target);
+        HyperSettingsUi.saveConfigAsync(this, OPTION_IO, null, input,
+                finalResult -> {
+                    mRecapMinLengthBusy = false;
+                    if (mRecapMinLengthRow != null) mRecapMinLengthRow.row.setClickable(true);
                     applyConfigBundle(finalResult, false);
-                } else {
+                },
+                () -> {
+                    mRecapMinLengthBusy = false;
+                    if (mRecapMinLengthRow != null) mRecapMinLengthRow.row.setClickable(true);
                     setRecapMinLengthVisual(previous);
-                    Toast.makeText(this, "无法保存触发字数门槛设置", Toast.LENGTH_SHORT).show();
-                }
-            });
-        });
+                },
+                "无法保存触发字数门槛设置");
     }
 
     private void saveSummaryEnabled(boolean target) {
         mSummaryBusy = true;
-        if (mSummaryRow != null) mSummaryRow.row.setClickable(false);
-        new Thread(() -> {
-            Bundle result = null;
-            try {
-                Bundle input = new Bundle();
-                input.putBoolean(Config.KEY_GROUP_SUMMARY, target);
-                result = getContentResolver().call(PROVIDER, Config.METHOD_SET_CONFIG, null, input);
-                if (result != null && !"0".equals(result.getString("status"))) {
-                    result = null;
-                }
-            } catch (RuntimeException ignored) {
-            }
-            Bundle finalResult = result;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                if (finalResult != null) {
-                    applyConfigBundle(finalResult, true);
-                } else {
-                    setSummaryVisual(!target, true);
-                    Toast.makeText(this, "无法保存 AI 摘要设置", Toast.LENGTH_SHORT).show();
-                }
-                mSummaryBusy = false;
-                if (mSummaryRow != null) mSummaryRow.row.setClickable(true);
-            });
-        }, "LocalAiNotif-save-summary").start();
+        saveBooleanToggle(Config.KEY_GROUP_SUMMARY, target, mSummaryRow,
+                () -> mSummaryBusy = false, () -> setSummaryVisual(!target, true), "无法保存 AI 摘要设置");
     }
 
     private void savePriorityEnabled(boolean target) {
         mPriorityBusy = true;
-        if (mPriorityRow != null) mPriorityRow.row.setClickable(false);
-        new Thread(() -> {
-            Bundle result = null;
-            try {
-                Bundle input = new Bundle();
-                input.putBoolean(Config.KEY_PRIORITY_ENABLED, target);
-                result = getContentResolver().call(PROVIDER, Config.METHOD_SET_PRIORITY_ENABLED, null, input);
-                if (result != null && !"0".equals(result.getString("status"))) {
-                    result = null;
-                }
-            } catch (RuntimeException ignored) {
-            }
-            Bundle finalResult = result;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                if (finalResult != null) {
-                    applyConfigBundle(finalResult, true);
-                } else {
-                    setPriorityVisual(!target, true);
-                    Toast.makeText(this, "无法保存重要通知设置", Toast.LENGTH_SHORT).show();
-                }
-                mPriorityBusy = false;
-                if (mPriorityRow != null) mPriorityRow.row.setClickable(true);
-            });
-        }, "LocalAiNotif-save-priority").start();
+        saveBooleanToggle(Config.KEY_PRIORITY_ENABLED, target, mPriorityRow,
+                () -> mPriorityBusy = false, () -> setPriorityVisual(!target, true), "无法保存重要通知设置");
     }
 
     private void saveAlwaysLoadModel(boolean target) {
         mAlwaysLoadBusy = true;
-        if (mAlwaysLoadRow != null) mAlwaysLoadRow.row.setClickable(false);
-        new Thread(() -> {
-            Bundle result = null;
-            try {
-                Bundle input = new Bundle();
-                input.putBoolean(Config.KEY_ALWAYS_LOAD_MODEL, target);
-                result = getContentResolver().call(PROVIDER, Config.METHOD_SET_CONFIG, null, input);
-                if (result != null && !"0".equals(result.getString("status"))) {
-                    result = null;
-                }
-            } catch (RuntimeException ignored) {
-            }
-            Bundle finalResult = result;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                mAlwaysLoadBusy = false;
-                if (mAlwaysLoadRow != null) mAlwaysLoadRow.row.setClickable(true);
-                if (finalResult != null) {
-                    applyConfigBundle(finalResult, true);
-                } else {
-                    setAlwaysLoadVisual(!target, true);
-                    Toast.makeText(this, "无法保存模型常驻设置", Toast.LENGTH_SHORT).show();
-                }
-            });
-        }, "LocalAiNotif-save-always-load").start();
+        saveBooleanToggle(Config.KEY_ALWAYS_LOAD_MODEL, target, mAlwaysLoadRow,
+                () -> mAlwaysLoadBusy = false, () -> setAlwaysLoadVisual(!target, true), "无法保存模型常驻设置");
     }
 
     private void saveReduceEnabled(boolean target) {
         mReduceBusy = true;
-        if (mReduceRow != null) mReduceRow.row.setClickable(false);
-        new Thread(() -> {
-            Bundle result = null;
-            try {
-                Bundle input = new Bundle();
-                input.putBoolean(Config.KEY_REDUCE_ENABLED, target);
-                result = getContentResolver().call(PROVIDER, Config.METHOD_SET_CONFIG, null, input);
-                if (result != null && !"0".equals(result.getString("status"))) {
-                    result = null;
-                }
-            } catch (RuntimeException ignored) {
-            }
-            Bundle finalResult = result;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                mReduceBusy = false;
-                if (mReduceRow != null) mReduceRow.row.setClickable(true);
-                if (finalResult != null) {
-                    applyConfigBundle(finalResult, true);
-                } else {
-                    setReduceVisual(!target, true);
-                    Toast.makeText(this, "无法保存减少干扰设置", Toast.LENGTH_SHORT).show();
-                }
-            });
-        }, "LocalAiNotif-save-reduce").start();
+        saveBooleanToggle(Config.KEY_REDUCE_ENABLED, target, mReduceRow,
+                () -> mReduceBusy = false, () -> setReduceVisual(!target, true), "无法保存减少干扰设置");
     }
 
     private void saveSwitchOption(String key, boolean target, HyperSettingsUi.SwitchRowParts row) {
         row.row.setClickable(false);
-        OPTION_IO.execute(() -> {
-            Bundle result = null;
-            try {
-                Bundle input = new Bundle();
-                input.putBoolean(key, target);
-                result = getContentResolver().call(PROVIDER, Config.METHOD_SET_CONFIG, null, input);
-                if (result != null && !"0".equals(result.getString("status"))) {
-                    result = null;
-                }
-            } catch (RuntimeException ignored) {
-            }
-            Bundle finalResult = result;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                row.row.setClickable(true);
-                if (finalResult != null) {
+        Bundle input = new Bundle();
+        input.putBoolean(key, target);
+        HyperSettingsUi.saveConfigAsync(this, OPTION_IO, null, input,
+                finalResult -> {
+                    row.row.setClickable(true);
                     mLastConfig = finalResult;
                     boolean actual = finalResult.getBoolean(key, target);
                     if (row == mPromotionRow) {
@@ -1059,17 +908,16 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                     } else {
                         row.toggle.setChecked(actual, true);
                     }
-                } else {
+                },
+                () -> {
+                    row.row.setClickable(true);
                     if (row == mPromotionRow) {
                         setPromotionVisual(!target, true);
-                        Toast.makeText(this, "无法保存噪音过滤设置", Toast.LENGTH_SHORT).show();
                     } else {
                         row.toggle.setChecked(!target, true);
-                        Toast.makeText(this, "无法保存设置", Toast.LENGTH_SHORT).show();
                     }
-                }
-            });
-        });
+                },
+                row == mPromotionRow ? "无法保存噪音过滤设置" : "无法保存设置");
     }
 
     private void applyConfigBundle(Bundle config, boolean animate) {
@@ -1237,23 +1085,11 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         if (isFromSystemSettings(intent)) {
             return SYSTEM_SETTINGS_TITLE;
         }
-        return resolveAppTitle();
+        return HyperSettingsUi.resolveAppTitle(this);
     }
 
     private static boolean isFromSystemSettings(Intent intent) {
         return intent != null && intent.getBooleanExtra(Config.EXTRA_FROM_SYSTEM_SETTINGS, false);
-    }
-
-    private String resolveAppTitle() {
-        int labelRes = getApplicationInfo().labelRes;
-        if (labelRes != 0) {
-            try {
-                return getString(labelRes);
-            } catch (RuntimeException ignored) {
-            }
-        }
-        CharSequence label = getApplicationInfo().nonLocalizedLabel;
-        return label != null && label.length() > 0 ? label.toString() : "端侧AI通知总结 For HyperOS";
     }
 
     private String resolveVersionDisplay() {

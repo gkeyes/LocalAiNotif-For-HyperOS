@@ -56,7 +56,6 @@ final class SystemUiReduceIsland {
     private static final long SAFETY_REMOVE_DELAY_MS = SHOW_MS + 2500L;
     private static final long TEXT_SWEEP_PERIOD_MS = 1750L;
 
-    private static ModuleMain module;
     private static Context systemUiContext;
     private static Object islandContent;
     private static Class<?> islandDataClass;
@@ -77,7 +76,6 @@ final class SystemUiReduceIsland {
     private static volatile boolean ourBigIslandGlowXiaoAi = true;
 
     static void install(ModuleMain m, ClassLoader loader) {
-        module = m;
         try {
             Class<?> ctrlClass = loader.loadClass(CNAME_PLUGIN_CONTROLLER);
             islandDataClass = loader.loadClass(CNAME_ISLAND_DATA);

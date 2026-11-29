@@ -44,7 +44,6 @@ import java.lang.reflect.Method;
  * runtime environment / diagnostics card.
  */
 public final class AboutActivity extends Activity {
-    private static final Uri PROVIDER = Uri.parse("content://" + Config.AUTHORITY);
     private static final String REPO_URL = ReleaseUpdate.REPO_URL;
     private static final String RELEASES_URL = REPO_URL + "/releases";
     private static final String LICENSE_URL = REPO_URL + "/blob/main/LICENSE";
@@ -285,7 +284,7 @@ public final class AboutActivity extends Activity {
         hero.addView(iconView, iconLp);
 
         TextView appTitle = new TextView(this);
-        appTitle.setText(resolveAppTitle());
+        appTitle.setText(HyperSettingsUi.resolveAppTitle(this));
         appTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f);
         appTitle.setTypeface(HyperSettingsUi.typeface(500));
         appTitle.setTextColor(mPalette.textPrimary);
@@ -309,7 +308,7 @@ public final class AboutActivity extends Activity {
                 this, mPalette, versionPill, HyperSettingsUi.CapsuleStyle.SOFT_BLUE, 12f);
         versionPill.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            copyToClipboard("应用版本", resolveAppTitle() + " " + versionPillText, "已复制版本信息");
+            copyToClipboard("应用版本", HyperSettingsUi.resolveAppTitle(this) + " " + versionPillText, "已复制版本信息");
         });
         LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -355,32 +354,22 @@ public final class AboutActivity extends Activity {
             mSystemEntryRow.row.setClickable(false);
             mSystemEntryRow.toggle.setChecked(target, true);
         }
-        new Thread(() -> {
-            Bundle result = null;
-            try {
-                Bundle input = new Bundle();
-                input.putBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS, target);
-                result = getContentResolver().call(PROVIDER, Config.METHOD_SET_CONFIG, null, input);
-                if (result != null && !"0".equals(result.getString("status"))) {
-                    result = null;
-                }
-            } catch (RuntimeException ignored) {
-            }
-            Bundle finalResult = result;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                mSystemEntryBusy = false;
-                if (mSystemEntryRow != null) mSystemEntryRow.row.setClickable(true);
-                if (finalResult != null) {
+        Bundle input = new Bundle();
+        input.putBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS, target);
+        HyperSettingsUi.saveConfigAsync(this, null, "LocalAiNotif-save-system-entry", input,
+                finalResult -> {
+                    mSystemEntryBusy = false;
+                    if (mSystemEntryRow != null) mSystemEntryRow.row.setClickable(true);
                     applyConfigBundle(finalResult, true);
-                } else {
+                },
+                () -> {
+                    mSystemEntryBusy = false;
                     if (mSystemEntryRow != null) {
+                        mSystemEntryRow.row.setClickable(true);
                         mSystemEntryRow.toggle.setChecked(!target, true);
                     }
-                    Toast.makeText(this, "无法保存入口设置", Toast.LENGTH_SHORT).show();
-                }
-            });
-        }, "LocalAiNotif-save-system-entry").start();
+                },
+                "无法保存入口设置");
     }
 
     private void onHideIconClicked(View view) {
@@ -447,7 +436,7 @@ public final class AboutActivity extends Activity {
         new Thread(() -> {
             Bundle config = null;
             try {
-                config = getContentResolver().call(PROVIDER, "get_config", null, null);
+                config = getContentResolver().call(HyperSettingsUi.PROVIDER, "get_config", null, null);
             } catch (RuntimeException ignored) {
             }
             Bundle finalConfig = config;
@@ -792,18 +781,6 @@ public final class AboutActivity extends Activity {
         } catch (Throwable ignored) {
             return "";
         }
-    }
-
-    private String resolveAppTitle() {
-        int labelRes = getApplicationInfo().labelRes;
-        if (labelRes != 0) {
-            try {
-                return getString(labelRes);
-            } catch (RuntimeException ignored) {
-            }
-        }
-        CharSequence label = getApplicationInfo().nonLocalizedLabel;
-        return label != null && label.length() > 0 ? label.toString() : "端侧AI通知总结 For HyperOS";
     }
 
     private int resolveCurrentVersionCode() {

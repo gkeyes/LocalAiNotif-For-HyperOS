@@ -48,7 +48,6 @@ public final class InferenceProvider extends ContentProvider {
 
     private static final String IN_MESSAGES = "messageList";
     private static final String IN_TITLES = "titles";
-    private static final String IN_CATEGORY = "category";
     private static final String IN_PACKAGE = "package";
     private static final String OUT_STATUS = "status";
     private static final String OUT_TEXTS = "outputtext_list";
@@ -196,8 +195,6 @@ public final class InferenceProvider extends ContentProvider {
                     throw new SecurityException("Caller cannot read notification configuration");
                 }
                 return getConfig();
-            case Config.METHOD_SET_PRIORITY_ENABLED:
-                return setPriorityEnabled(extras);
             case Config.METHOD_SET_CONFIG:
                 return setConfig(extras);
             case Config.METHOD_SYNC_REDUCE_STATE:
@@ -254,7 +251,6 @@ public final class InferenceProvider extends ContentProvider {
                 prefs.getInt(Config.KEY_NOTIFICATION_THRESHOLD, Config.DEFAULT_NOTIFICATION_THRESHOLD));
         out.putInt(Config.KEY_WAIT_SECONDS,
                 prefs.getInt(Config.KEY_WAIT_SECONDS, Config.DEFAULT_WAIT_SECONDS));
-        out.putBoolean(Config.KEY_ALL_APPS, true);
         out.putInt(Config.KEY_MIN_LENGTH,
                 prefs.getInt(Config.KEY_MIN_LENGTH, Config.DEFAULT_MIN_LENGTH));
         out.putBoolean(Config.KEY_GROUP_SUMMARY,
@@ -295,23 +291,6 @@ public final class InferenceProvider extends ContentProvider {
             out.putBoolean(Config.KEY_ENGINE_LOADED, mEngine != null && mEngine.isOpen());
             out.putBoolean(Config.KEY_ENGINE_LOADING, mEngineLoading);
         }
-        return out;
-    }
-
-    private Bundle setPriorityEnabled(Bundle input) {
-        requireModuleCaller("Only the module can change priority settings");
-        if (input == null || !input.containsKey(Config.KEY_PRIORITY_ENABLED)) {
-            return error("missing priority setting");
-        }
-        Context context = getContext();
-        SharedPreferences prefs = context.getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE);
-        if (!prefs.edit().putBoolean(Config.KEY_PRIORITY_ENABLED,
-                input.getBoolean(Config.KEY_PRIORITY_ENABLED)).commit()) {
-            return error("could not save priority setting");
-        }
-        context.sendBroadcast(new Intent(Config.ACTION_CONFIG_CHANGED).setPackage("android"));
-        Bundle out = getConfig();
-        out.putString(OUT_STATUS, STATUS_OK);
         return out;
     }
 
@@ -1249,7 +1228,7 @@ public final class InferenceProvider extends ContentProvider {
         if (segments.size() == 1) {
             joined = segments.get(0);
         } else {
-            boolean cjk = isCjkPrimary(String.join("", segments));
+            boolean cjk = GroupSummaryData.isCjkPrimary(String.join("", segments));
             StringBuilder out = new StringBuilder();
             for (int i = 0; i < segments.size(); i++) {
                 String seg = segments.get(i);
@@ -1299,7 +1278,7 @@ public final class InferenceProvider extends ContentProvider {
         if (summary == null || summary.isEmpty() || total <= 0) return summary == null ? "" : summary;
         String base = TRAILING_ANY_PUNCT.matcher(summary.trim()).replaceAll("").trim();
         if (base.isEmpty()) return summary.trim();
-        if (isCjkPrimary(base)) {
+        if (GroupSummaryData.isCjkPrimary(base)) {
             if (base.endsWith("等")) {
                 return base + "共 " + total + " 条通知";
             }
@@ -1542,10 +1521,6 @@ public final class InferenceProvider extends ContentProvider {
             if (!t.isEmpty() && !t.equals(normApp)) return false;
         }
         return true;
-    }
-
-    static boolean isCjkPrimary(String s) {
-        return GroupSummaryData.isCjkPrimary(s);
     }
 
     static int displayUnits(String s) {

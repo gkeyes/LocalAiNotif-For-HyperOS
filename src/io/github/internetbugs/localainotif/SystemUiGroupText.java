@@ -7,14 +7,7 @@ import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
-import android.graphics.LinearGradient;
-import android.graphics.Matrix;
-import android.graphics.Paint;
-import android.graphics.Path;
-import android.graphics.PorterDuff;
-import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
-import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -22,7 +15,6 @@ import android.service.notification.StatusBarNotification;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
-import android.text.style.ReplacementSpan;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -32,7 +24,6 @@ import android.view.ViewParent;
 import android.view.ViewTreeObserver;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
-import android.view.animation.LinearInterpolator;
 import android.view.animation.PathInterpolator;
 import android.widget.TextView;
 
@@ -564,7 +555,7 @@ final class SystemUiGroupText {
             syncAdaptiveHeight(container, parent, state, 0, false);
 
             TextView refText = (TextView) getHybridTextView.invoke(hybrid0);
-            boolean darkSurface = detectDarkSurface(container, refText);
+            boolean darkSurface = NebulaSummaryVisuals.isDarkSurface(container, refText);
             boolean visible = hybrid0.getVisibility() == View.VISIBLE;
             state.view.setGlowStyle(GlowStyle.isXiaoAi());
             state.view.enterThinkingMode(darkSurface, container.isShown() && visible);
@@ -818,18 +809,10 @@ final class SystemUiGroupText {
         }
     }
 
-    private boolean detectDarkSurface(ViewGroup container, TextView refText) {
-        Configuration cfg = container.getResources().getConfiguration();
-        boolean fallbackNight = (cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK)
-                == Configuration.UI_MODE_NIGHT_YES;
-        if (refText == null) return fallbackNight;
-        return NebulaSummaryVisuals.isDarkSurfaceFromInk(refText.getCurrentTextColor(), fallbackNight);
-    }
-
     private void syncStyleAndText(ViewGroup container, OverlayState state, View hybrid0,
             String summaryText, int maxLines) throws Exception {
         TextView refText = (TextView) getHybridTextView.invoke(hybrid0);
-        boolean darkSurface = detectDarkSurface(container, refText);
+        boolean darkSurface = NebulaSummaryVisuals.isDarkSurface(container, refText);
         boolean xiaoAi = GlowStyle.isXiaoAi();
         int baseInk = refText != null ? refText.getCurrentTextColor()
                 : (darkSurface ? 0xD9FFFFFF : 0xCC000000);
@@ -950,26 +933,11 @@ final class SystemUiGroupText {
         if (hybrid0 == null) return;
 
         int maxVisible = maxCollapsedSlots(container);
-        boolean rtl = container.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
-        int startPad = hybrid0.getPaddingStart();
-        int endPad = hybrid0.getPaddingEnd();
-        int left = rtl ? endPad : startPad;
-        int right = containerWidth - (rtl ? startPad : endPad);
-
-        View overflow = (View) overflowNumberField.get(container);
-        if (overflow != null && overflow.getVisibility() != View.GONE
-                && overflow.getMeasuredWidth() > 0 && children.size() > maxVisible) {
-            int margin = 0;
-            if (injectorField != null && overflowMarginEndField != null) {
-                Object inj = injectorField.get(container);
-                if (inj != null) margin = overflowMarginEndField.getInt(inj);
-            }
-            int indent = overflow.getMeasuredWidth() + margin;
-            if (rtl) left += indent;
-            else right -= indent;
-        }
+        int[] lr = resolveHorizontalBounds(container, hybrid0, children, containerWidth, maxVisible);
+        if (lr == null) return;
+        int left = lr[0];
+        int right = lr[1];
         int w = right - left;
-        if (w <= 0) return;
 
         float density = container.getResources().getDisplayMetrics().density;
         boolean expanded = childrenExpandedField != null && childrenExpandedField.getBoolean(container);
@@ -1117,16 +1085,8 @@ final class SystemUiGroupText {
         view.setPivotY(h * 0.5f);
     }
 
-    private Rect bounds(ViewGroup container, OverlayState state, int containerWidth) throws Exception {
-        Object parent = containingRow.get(container);
-        if (parent == null || containerWidth <= 0) return null;
-        List<?> children = (List<?>) getChildren.invoke(parent);
-        if (children == null || children.size() < 2) return null;
-        View hybrid0 = (View) getSingleLine.invoke(children.get(0));
-        if (hybrid0 == null) return null;
-
-        int maxVisible = maxCollapsedSlots(container);
-        int slots = Math.min(children.size(), maxVisible);
+    private int[] resolveHorizontalBounds(ViewGroup container, View hybrid0, List<?> children,
+            int containerWidth, int maxVisible) throws Exception {
         boolean rtl = container.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
         int startPad = hybrid0.getPaddingStart();
         int endPad = hybrid0.getPaddingEnd();
@@ -1145,7 +1105,23 @@ final class SystemUiGroupText {
             if (rtl) left += indent;
             else right -= indent;
         }
-        if (right <= left) return null;
+        return right > left ? new int[]{left, right} : null;
+    }
+
+    private Rect bounds(ViewGroup container, OverlayState state, int containerWidth) throws Exception {
+        Object parent = containingRow.get(container);
+        if (parent == null || containerWidth <= 0) return null;
+        List<?> children = (List<?>) getChildren.invoke(parent);
+        if (children == null || children.size() < 2) return null;
+        View hybrid0 = (View) getSingleLine.invoke(children.get(0));
+        if (hybrid0 == null) return null;
+
+        int maxVisible = maxCollapsedSlots(container);
+        int slots = Math.min(children.size(), maxVisible);
+        int[] lr = resolveHorizontalBounds(container, hybrid0, children, containerWidth, maxVisible);
+        if (lr == null) return null;
+        int left = lr[0];
+        int right = lr[1];
 
         boolean expanded = childrenExpandedField != null && childrenExpandedField.getBoolean(container);
         boolean changing = isGroupExpansionChanging != null
@@ -1380,23 +1356,9 @@ final class SystemUiGroupText {
                 new PathInterpolator(0.25f, 0.9f, 0.35f, 1.0f);
 
         private final float density;
-        private final NebulaBadgeSpan badgeSpan;
-
-        private final Paint wavePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint maskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint trailPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Matrix shaderMatrix = new Matrix();
-
-        private Shader scanWaveShader;
-
-        private LinearGradient revealMaskShader;
-        private float cachedMaskFeather;
-        private boolean cachedMaskRtl;
-
-        private LinearGradient textTrailShader;
-        private float cachedTrailWidth;
-        private boolean cachedTrailDark;
-        private boolean cachedTrailXiaoAi;
+        private final NebulaSummaryVisuals.InlineBadgeSpan badgeSpan;
+        private final NebulaSummaryVisuals.WaveWashRenderer washRenderer =
+                new NebulaSummaryVisuals.WaveWashRenderer();
 
         private boolean thinkingMode;
         private boolean darkSurface = true;
@@ -1427,20 +1389,14 @@ final class SystemUiGroupText {
         NebulaSummaryView(Context context) {
             super(context);
             density = context.getResources().getDisplayMetrics().density;
-            badgeSpan = new NebulaBadgeSpan(density);
-            wavePaint.setStyle(Paint.Style.FILL);
-            maskPaint.setStyle(Paint.Style.FILL);
-            maskPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
-            trailPaint.setStyle(Paint.Style.FILL);
-            trailPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP));
+            badgeSpan = NebulaSummaryVisuals.InlineBadgeSpan.forGroupSummary(density);
         }
 
         void setDarkSurface(boolean dark) {
             if (darkSurface != dark) {
                 darkSurface = dark;
                 badgeSpan.invalidateShaders();
-                scanWaveShader = null;
-                textTrailShader = null;
+                washRenderer.invalidateStyle();
                 invalidate();
             }
         }
@@ -1449,8 +1405,7 @@ final class SystemUiGroupText {
             if (xiaoAiStyle != xiaoAi) {
                 xiaoAiStyle = xiaoAi;
                 badgeSpan.setXiaoAiStyle(xiaoAi);
-                scanWaveShader = null;
-                textTrailShader = null;
+                washRenderer.invalidateStyle();
                 invalidate();
             }
         }
@@ -1476,7 +1431,6 @@ final class SystemUiGroupText {
         }
 
         CharSequence buildSummarySpannable(String summaryText) {
-            badgeSpan.setShowHairline(true);
             SpannableStringBuilder ssb = new SpannableStringBuilder();
             ssb.append('\uFFFC');
             ssb.append(summaryText);
@@ -1729,43 +1683,6 @@ final class SystemUiGroupText {
             super.onDetachedFromWindow();
         }
 
-        private void ensureWaveShader() {
-            if (scanWaveShader == null) {
-                scanWaveShader = NebulaSummaryVisuals.createFeatheredWaveShader(
-                        1, 0, 1, darkSurface, xiaoAiStyle);
-            }
-        }
-
-        private void ensureMaskShader(float feather, boolean rtl) {
-            if (revealMaskShader != null && cachedMaskRtl == rtl
-                    && Math.abs(cachedMaskFeather - feather) < 1f) {
-                return;
-            }
-            cachedMaskFeather = feather;
-            cachedMaskRtl = rtl;
-            if (rtl) {
-                revealMaskShader = new LinearGradient(
-                        0f, 0f, feather, 0f,
-                        0x00FFFFFF, 0xFFFFFFFF, Shader.TileMode.CLAMP);
-            } else {
-                revealMaskShader = new LinearGradient(
-                        0f, 0f, feather, 0f,
-                        0xFFFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP);
-            }
-        }
-
-        private void ensureTextTrailShader(float trailW) {
-            if (textTrailShader != null && cachedTrailDark == darkSurface
-                    && cachedTrailXiaoAi == xiaoAiStyle
-                    && Math.abs(cachedTrailWidth - trailW) < 1f) {
-                return;
-            }
-            cachedTrailWidth = trailW;
-            cachedTrailDark = darkSurface;
-            cachedTrailXiaoAi = xiaoAiStyle;
-            textTrailShader = NebulaSummaryVisuals.createTextTrailGradient(trailW, darkSurface, xiaoAiStyle);
-        }
-
         @Override
         protected void onDraw(Canvas canvas) {
             float w = getWidth();
@@ -1775,19 +1692,8 @@ final class SystemUiGroupText {
             boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
 
             if (thinkingMode) {
-                if (thinkingFadeAlpha > 0.01f) {
-                    float bandW = Math.max(76f * density, w * 0.46f);
-                    ensureWaveShader();
-                    float travelStart = rtl ? (w + bandW * 0.40f) : (-bandW * 0.40f);
-                    float travelEnd = rtl ? (-bandW * 0.40f) : (w + bandW * 0.40f);
-                    float centerX = travelStart + (travelEnd - travelStart) * thinkingPhase;
-                    float edgeFade = NebulaSummaryVisuals.smoothEnvelope(thinkingPhase, 0.16f);
-                    float intensity = thinkingFadeAlpha * (0.48f + 0.52f * edgeFade)
-                            * (darkSurface ? 1.0f : 0.92f);
-                    NebulaSummaryVisuals.drawTiltedNebulaWave(
-                            canvas, 0f, 0f, w, h, centerX, bandW, intensity,
-                            darkSurface, scanWaveShader, shaderMatrix, wavePaint);
-                }
+                washRenderer.drawThinking(canvas, 0f, 0f, w, h, density, rtl,
+                        thinkingFadeAlpha, thinkingPhase, darkSurface, xiaoAiStyle);
                 return;
             }
 
@@ -1800,246 +1706,8 @@ final class SystemUiGroupText {
                 return;
             }
 
-            // Hero ~880ms Nebula Wave Wash Reveal scaled to actual text span
-            float contentSpan = w;
-            android.text.Layout layout = getLayout();
-            if (layout != null && layout.getLineCount() > 0) {
-                float maxLineW = 0f;
-                for (int i = 0; i < layout.getLineCount(); i++) {
-                    maxLineW = Math.max(maxLineW, layout.getLineWidth(i));
-                }
-                if (maxLineW > 0f) {
-                    contentSpan = Math.min(w, Math.max(w * 0.65f, maxLineW + 32f * density));
-                }
-            }
-            float feather = Math.max(40f * density, contentSpan * 0.28f);
-            float startX = rtl ? (w + feather * 0.35f) : (-feather * 0.35f);
-            float endX = rtl ? (w - contentSpan - feather * 1.15f) : (contentSpan + feather * 1.15f);
-            float waveX = startX + (endX - startX) * washProgress;
-            float waveEnvelope = NebulaSummaryVisuals.smoothEnvelope(washProgress, 0.24f);
-
-            int layer = canvas.saveLayer(0f, 0f, w, h, null);
-            super.onDraw(canvas);
-
-            // 1. Text-locked luminous Nebula highlight trailing right behind the wavefront
-            if (waveEnvelope > 0.01f) {
-                float trailW = Math.max(58f * density, contentSpan * 0.38f);
-                ensureTextTrailShader(trailW);
-                float trailLeft = rtl
-                        ? (waveX - trailW * 0.22f)
-                        : (waveX - trailW * 0.78f);
-                shaderMatrix.reset();
-                shaderMatrix.setTranslate(trailLeft, 0f);
-                textTrailShader.setLocalMatrix(shaderMatrix);
-                trailPaint.setShader(textTrailShader);
-                trailPaint.setAlpha(NebulaSummaryVisuals.clamp255(Math.round(255f * waveEnvelope)));
-                canvas.drawRect(0f, 0f, w, h, trailPaint);
-                trailPaint.setShader(null);
-            }
-
-            // 2. Soft feathered horizontal reveal mask uncovering text smoothly left-to-right
-            ensureMaskShader(feather, rtl);
-            float maskOriginX = rtl ? waveX : (waveX - feather);
-            shaderMatrix.reset();
-            shaderMatrix.setTranslate(maskOriginX, 0f);
-            revealMaskShader.setLocalMatrix(shaderMatrix);
-            maskPaint.setShader(revealMaskShader);
-            canvas.drawRect(0f, 0f, w, h, maskPaint);
-            maskPaint.setShader(null);
-
-            canvas.restoreToCount(layer);
-
-            // 3. Soft vertically-feathered 14-degree tilted Nebula wavefront ribbon
-            if (waveEnvelope > 0.01f) {
-                float bandW = Math.max(62f * density, contentSpan * 0.38f);
-                ensureWaveShader();
-                NebulaSummaryVisuals.drawTiltedNebulaWave(
-                        canvas, 0f, 0f, w, h, waveX, bandW,
-                        waveEnvelope * (darkSurface ? 1.0f : 0.94f),
-                        darkSurface, scanWaveShader, shaderMatrix, wavePaint);
-            }
-        }
-    }
-
-    /**
-     * Inline frameless Nebula Aurora prefix placed at index 0 of line 1:
-     * [Dual 4-point Nebula sparkles] + [Gradient SemiBold "AI 摘要"] + [0.8dp fading vertical hairline].
-     */
-    private static final class NebulaBadgeSpan extends ReplacementSpan {
-        private final float density;
-        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint glintLabelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint hairlinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path sparklePath = new Path();
-        private final Matrix shaderMatrix = new Matrix();
-
-        private boolean darkSurface = true;
-        private boolean xiaoAiStyle = GlowStyle.isXiaoAi();
-        private boolean showHairline = true;
-        private float alphaScale = 1f;
-        private float sparkleBloom;
-        private float glintProgress = -1f;
-        private float glintIntensity;
-
-        private float cachedTextSize = Float.NaN;
-        private boolean cachedDark;
-        private boolean cachedXiaoAi;
-        private float cachedPrimaryR;
-        private float cachedDualW;
-        private float cachedLabelW;
-        private LinearGradient sparkleShader;
-        private LinearGradient labelShader;
-        private LinearGradient glintShader;
-        private LinearGradient hairlineShader;
-        private float cachedHairlineHalfH;
-
-        NebulaBadgeSpan(float density) {
-            this.density = density;
-            Typeface semiBold = Typeface.create(Typeface.DEFAULT, 600, false);
-            fillPaint.setStyle(Paint.Style.FILL);
-            labelPaint.setTypeface(semiBold);
-            labelPaint.setLetterSpacing(0.015f);
-            glintLabelPaint.setTypeface(semiBold);
-            glintLabelPaint.setLetterSpacing(0.015f);
-            hairlinePaint.setStyle(Paint.Style.STROKE);
-            hairlinePaint.setStrokeCap(Paint.Cap.ROUND);
-            hairlinePaint.setStrokeWidth(Math.max(1f, 0.80f * density));
-        }
-
-        void setXiaoAiStyle(boolean xiaoAi) {
-            if (xiaoAiStyle != xiaoAi) {
-                xiaoAiStyle = xiaoAi;
-                invalidateShaders();
-            }
-        }
-
-        void syncAnimationState(boolean dark, boolean xiaoAi, float alpha, float bloom,
-                float glintPos, float glintInt) {
-            if (darkSurface != dark || xiaoAiStyle != xiaoAi) {
-                darkSurface = dark;
-                xiaoAiStyle = xiaoAi;
-                invalidateShaders();
-            }
-            alphaScale = alpha;
-            sparkleBloom = bloom;
-            glintProgress = glintPos;
-            glintIntensity = glintInt;
-        }
-
-        void setShowHairline(boolean show) {
-            showHairline = show;
-        }
-
-        void invalidateShaders() {
-            sparkleShader = null;
-            labelShader = null;
-            glintShader = null;
-            hairlineShader = null;
-        }
-
-        private void ensureMetrics(Paint hostPaint) {
-            float ts = hostPaint.getTextSize();
-            if (Math.abs(ts - cachedTextSize) < 0.25f && cachedDark == darkSurface
-                    && cachedXiaoAi == xiaoAiStyle && labelShader != null) {
-                return;
-            }
-            cachedTextSize = ts;
-            cachedDark = darkSurface;
-            cachedXiaoAi = xiaoAiStyle;
-            cachedPrimaryR = Math.max(4.4f * density, ts * 0.355f);
-            cachedDualW = NebulaSummaryVisuals.dualSparkleWidth(cachedPrimaryR);
-
-            float badgeTextSize = ts * 0.90f;
-            labelPaint.setTextSize(badgeTextSize);
-            glintLabelPaint.setTextSize(badgeTextSize);
-            cachedLabelW = labelPaint.measureText(NebulaSummaryVisuals.LABEL);
-
-            sparkleShader = NebulaSummaryVisuals.createDiagonalSparkleGradient(
-                    0f, -cachedPrimaryR, cachedDualW, cachedPrimaryR, darkSurface, xiaoAiStyle);
-            labelShader = NebulaSummaryVisuals.createHorizontalBadgeGradient(
-                    0f, cachedLabelW, darkSurface, xiaoAiStyle);
-            glintShader = NebulaSummaryVisuals.createGlintSheenGradient(
-                    Math.max(24f * density, cachedLabelW * 0.65f), darkSurface, xiaoAiStyle);
-            hairlineShader = null;
-        }
-
-        @Override
-        public int getSize(Paint paint, CharSequence text, int start, int end, Paint.FontMetricsInt fm) {
-            ensureMetrics(paint);
-            float gapAfterSparkle = 3.0f * density;
-            if (!showHairline) {
-                return Math.round(cachedDualW + gapAfterSparkle + cachedLabelW);
-            }
-            float gapBeforeHairline = 4.8f * density;
-            float hairlineW = Math.max(1f, 0.80f * density);
-            float gapAfterHairline = 5.0f * density;
-            return Math.round(cachedDualW + gapAfterSparkle + cachedLabelW
-                    + gapBeforeHairline + hairlineW + gapAfterHairline);
-        }
-
-        @Override
-        public void draw(Canvas canvas, CharSequence text, int start, int end,
-                float x, int top, int y, int bottom, Paint paint) {
-            ensureMetrics(paint);
-            if (alphaScale <= 0.01f) return;
-
-            float capH = -paint.ascent() * 0.72f;
-            float opticalMidY = y - capH * 0.5f;
-
-            // 1. Self-drawn dual 4-point sparkles
-            shaderMatrix.reset();
-            shaderMatrix.setTranslate(x, opticalMidY);
-            sparkleShader.setLocalMatrix(shaderMatrix);
-            NebulaSummaryVisuals.drawDualSparkle(
-                    canvas, x, opticalMidY, cachedPrimaryR, darkSurface, xiaoAiStyle,
-                    alphaScale, sparkleBloom, sparkleShader, fillPaint, sparklePath);
-
-            // 2. Frameless gradient SemiBold "AI 摘要"
-            float labelX = x + cachedDualW + 3.0f * density;
-            float labelBaseline = opticalMidY - (labelPaint.ascent() + labelPaint.descent()) * 0.5f;
-
-            shaderMatrix.reset();
-            shaderMatrix.setTranslate(labelX, 0f);
-            labelShader.setLocalMatrix(shaderMatrix);
-            labelPaint.setShader(labelShader);
-            labelPaint.setAlpha(NebulaSummaryVisuals.clamp255(Math.round(255f * alphaScale)));
-            canvas.drawText(NebulaSummaryVisuals.LABEL, labelX, labelBaseline, labelPaint);
-            labelPaint.setShader(null);
-
-            // 3. Glyph-locked specular glint sweep across "AI 摘要" during wash / revisit / collapse
-            if (glintProgress >= 0f && glintIntensity > 0.01f) {
-                float sheenW = Math.max(24f * density, cachedLabelW * 0.65f);
-                float totalSpan = cachedDualW + 3.0f * density + cachedLabelW;
-                float sheenLeft = (x - sheenW) + (totalSpan + sheenW * 2f) * glintProgress;
-                shaderMatrix.reset();
-                shaderMatrix.setTranslate(sheenLeft, 0f);
-                glintShader.setLocalMatrix(shaderMatrix);
-                glintLabelPaint.setShader(glintShader);
-                glintLabelPaint.setAlpha(NebulaSummaryVisuals.clamp255(
-                        Math.round(255f * glintIntensity * alphaScale)));
-                canvas.drawText(NebulaSummaryVisuals.LABEL, labelX, labelBaseline, glintLabelPaint);
-                glintLabelPaint.setShader(null);
-            }
-
-            // 4. Feather-thin 0.8dp vertical fading hairline separator (single-line inline mode)
-            if (!showHairline) return;
-            float hairlineW = Math.max(1f, 0.80f * density);
-            float hx = labelX + cachedLabelW + 4.8f * density + hairlineW * 0.5f;
-            float halfH = capH * 0.50f;
-            if (hairlineShader == null || Math.abs(cachedHairlineHalfH - halfH) > 0.5f) {
-                cachedHairlineHalfH = halfH;
-                hairlineShader = NebulaSummaryVisuals.createHairlineGradient(
-                        -halfH, halfH, darkSurface, xiaoAiStyle);
-            }
-            shaderMatrix.reset();
-            shaderMatrix.setTranslate(0f, opticalMidY);
-            hairlineShader.setLocalMatrix(shaderMatrix);
-            hairlinePaint.setShader(hairlineShader);
-            float hairlineAlpha = Math.min(1f, (0.86f + 0.25f * sparkleBloom) * alphaScale);
-            hairlinePaint.setAlpha(NebulaSummaryVisuals.clamp255(Math.round(255f * hairlineAlpha)));
-            canvas.drawLine(hx, opticalMidY - halfH, hx, opticalMidY + halfH, hairlinePaint);
-            hairlinePaint.setShader(null);
+            washRenderer.drawWashReveal(canvas, w, h, getLayout(), density, rtl, washProgress,
+                    darkSurface, xiaoAiStyle, 1f, () -> super.onDraw(canvas));
         }
     }
 }

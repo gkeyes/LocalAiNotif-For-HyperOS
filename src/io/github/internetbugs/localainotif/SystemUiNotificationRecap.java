@@ -8,25 +8,16 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
-import android.graphics.LinearGradient;
-import android.graphics.Matrix;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.PixelFormat;
-import android.graphics.PorterDuff;
-import android.graphics.PorterDuffXfermode;
-import android.graphics.Shader;
-import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.service.notification.StatusBarNotification;
-import android.text.Layout;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.style.ForegroundColorSpan;
-import android.text.style.ReplacementSpan;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
@@ -307,16 +298,14 @@ final class SystemUiNotificationRecap {
     private void updateThinkingSlot(SlotState slot, SlotAccessor accessor, Object layout,
             Notification notification, boolean rowVisible) throws ReflectiveOperationException {
         TextView body = findBody(accessor, layout, notification, slot);
-        if (slot.hasAppliedText() && slot.view() != body) {
-            slot.restoreText();
-        } else if (slot.hasAppliedText()) {
+        if (slot.hasAppliedText()) {
             slot.restoreText();
         }
         if (body == null) {
             slot.stopTransientVisuals();
             return;
         }
-        boolean darkSurface = detectDarkSurface(body);
+        boolean darkSurface = NebulaSummaryVisuals.isDarkSurface(body, body);
         boolean xiaoAi = GlowStyle.isXiaoAi();
         boolean slotVisible = rowVisible && body.isShown();
         slot.enterThinkingMode(body, darkSurface, xiaoAi, slotVisible);
@@ -331,7 +320,7 @@ final class SystemUiNotificationRecap {
         }
         if (body == null || TextUtils.isEmpty(body.getText())) return false;
 
-        boolean darkSurface = detectDarkSurface(body);
+        boolean darkSurface = NebulaSummaryVisuals.isDarkSurface(body, body);
         int baseInk = body.getCurrentTextColor();
         int tintedInk = NebulaSummaryVisuals.tintSummaryBodyColor(baseInk, darkSurface, xiaoAi);
         String displayString = "\uFFFC" + recap;
@@ -371,7 +360,8 @@ final class SystemUiNotificationRecap {
             slot.stopTransientVisuals();
         }
 
-        RecapBadgeSpan badgeSpan = slot.ensureBadgeSpan(body.getResources().getDisplayMetrics().density);
+        NebulaSummaryVisuals.InlineBadgeSpan badgeSpan = slot.ensureBadgeSpan(
+                body.getResources().getDisplayMetrics().density);
         badgeSpan.syncAnimationState(darkSurface, xiaoAi, 1f, 0f, -1f, 0f);
 
         SpannableStringBuilder styled = new SpannableStringBuilder(displayString);
@@ -457,13 +447,6 @@ final class SystemUiNotificationRecap {
             }
         }
         return true;
-    }
-
-    private static boolean detectDarkSurface(TextView body) {
-        Configuration cfg = body.getResources().getConfiguration();
-        boolean fallbackNight = (cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK)
-                == Configuration.UI_MODE_NIGHT_YES;
-        return NebulaSummaryVisuals.isDarkSurfaceFromInk(body.getCurrentTextColor(), fallbackNight);
     }
 
     private static Bitmap captureTextSnapshot(TextView body) {
@@ -635,7 +618,7 @@ final class SystemUiNotificationRecap {
         boolean xiaoAiStyle = GlowStyle.isXiaoAi();
         int tintedInk;
 
-        private RecapBadgeSpan badgeSpan;
+        private NebulaSummaryVisuals.InlineBadgeSpan badgeSpan;
 
         // Stage 1: Thinking Scanlight (drawn in body.getOverlay())
         private WeakReference<TextView> thinkingViewRef;
@@ -673,9 +656,9 @@ final class SystemUiNotificationRecap {
             return displayString != null && view() != null;
         }
 
-        RecapBadgeSpan ensureBadgeSpan(float density) {
+        NebulaSummaryVisuals.InlineBadgeSpan ensureBadgeSpan(float density) {
             if (badgeSpan == null) {
-                badgeSpan = new RecapBadgeSpan(density);
+                badgeSpan = NebulaSummaryVisuals.InlineBadgeSpan.forRecap(density);
             }
             return badgeSpan;
         }
@@ -862,7 +845,7 @@ final class SystemUiNotificationRecap {
             washProgress = 0f;
 
             float density = body.getResources().getDisplayMetrics().density;
-            washOverlay = new WashOverlayDrawable(body, badgeSpan, oldSnapshot, savedAlpha, density,
+            washOverlay = new WashOverlayDrawable(body, oldSnapshot, savedAlpha, density,
                     darkSurface, xiaoAiStyle);
             washOverlay.setBounds(0, 0, parent.getWidth(), parent.getHeight());
 
@@ -1017,9 +1000,8 @@ final class SystemUiNotificationRecap {
 
     private static final class ScanOverlayDrawable extends Drawable {
         private final float density;
-        private final Paint wavePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Matrix shaderMatrix = new Matrix();
-        private Shader scanWaveShader;
+        private final NebulaSummaryVisuals.WaveWashRenderer renderer =
+                new NebulaSummaryVisuals.WaveWashRenderer();
         private boolean darkSurface = true;
         private boolean xiaoAiStyle = GlowStyle.isXiaoAi();
         private float fadeAlpha;
@@ -1028,14 +1010,13 @@ final class SystemUiNotificationRecap {
 
         ScanOverlayDrawable(float density) {
             this.density = density;
-            wavePaint.setStyle(Paint.Style.FILL);
         }
 
         void updateStyle(boolean dark, boolean xiaoAi) {
             if (darkSurface != dark || xiaoAiStyle != xiaoAi) {
                 darkSurface = dark;
                 xiaoAiStyle = xiaoAi;
-                scanWaveShader = null;
+                renderer.invalidateStyle();
             }
         }
 
@@ -1047,25 +1028,9 @@ final class SystemUiNotificationRecap {
 
         @Override
         public void draw(Canvas canvas) {
-            if (fadeAlpha <= 0.01f) return;
             android.graphics.Rect b = getBounds();
-            float w = b.width();
-            float h = b.height();
-            if (w <= 0f || h <= 0f) return;
-
-            if (scanWaveShader == null) {
-                scanWaveShader = NebulaSummaryVisuals.createFeatheredWaveShader(
-                        1f, 0f, 1f, darkSurface, xiaoAiStyle);
-            }
-            float bandW = Math.max(76f * density, w * 0.46f);
-            float travelStart = rtl ? (w + bandW * 0.40f) : (-bandW * 0.40f);
-            float travelEnd = rtl ? (-bandW * 0.40f) : (w + bandW * 0.40f);
-            float centerX = travelStart + (travelEnd - travelStart) * phase;
-            float edgeFade = NebulaSummaryVisuals.smoothEnvelope(phase, 0.16f);
-            float intensity = fadeAlpha * (0.48f + 0.52f * edgeFade) * (darkSurface ? 1.0f : 0.92f);
-            NebulaSummaryVisuals.drawTiltedNebulaWave(
-                    canvas, b.left, b.top, b.right, b.bottom, b.left + centerX, bandW, intensity,
-                    darkSurface, scanWaveShader, shaderMatrix, wavePaint);
+            renderer.drawThinking(canvas, b.left, b.top, b.right, b.bottom, density, rtl,
+                    fadeAlpha, phase, darkSurface, xiaoAiStyle);
         }
 
         @Override public void setAlpha(int alpha) {}
@@ -1075,7 +1040,6 @@ final class SystemUiNotificationRecap {
 
     private static final class WashOverlayDrawable extends Drawable {
         private final WeakReference<TextView> bodyRef;
-        private final RecapBadgeSpan badgeSpan;
         private final Bitmap oldBitmap;
         private final float savedAlpha;
         private final float density;
@@ -1083,64 +1047,22 @@ final class SystemUiNotificationRecap {
         private final boolean xiaoAiStyle;
 
         private final Paint oldPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-        private final Paint wavePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint maskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint trailPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Matrix shaderMatrix = new Matrix();
-
-        private Shader scanWaveShader;
-        private LinearGradient revealMaskShader;
-        private float cachedMaskFeather;
-        private boolean cachedMaskRtl;
-        private LinearGradient textTrailShader;
-        private float cachedTrailWidth;
+        private final NebulaSummaryVisuals.WaveWashRenderer renderer =
+                new NebulaSummaryVisuals.WaveWashRenderer();
         private float progress;
 
-        WashOverlayDrawable(TextView body, RecapBadgeSpan badgeSpan, Bitmap oldBitmap, float savedAlpha,
+        WashOverlayDrawable(TextView body, Bitmap oldBitmap, float savedAlpha,
                 float density, boolean darkSurface, boolean xiaoAiStyle) {
             this.bodyRef = new WeakReference<>(body);
-            this.badgeSpan = badgeSpan;
             this.oldBitmap = oldBitmap;
             this.savedAlpha = savedAlpha;
             this.density = density;
             this.darkSurface = darkSurface;
             this.xiaoAiStyle = xiaoAiStyle;
-            wavePaint.setStyle(Paint.Style.FILL);
-            maskPaint.setStyle(Paint.Style.FILL);
-            maskPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
-            trailPaint.setStyle(Paint.Style.FILL);
-            trailPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP));
         }
 
         void setProgress(float progress) {
             this.progress = progress;
-        }
-
-        private void ensureWaveShader() {
-            if (scanWaveShader == null) {
-                scanWaveShader = NebulaSummaryVisuals.createFeatheredWaveShader(
-                        1f, 0f, 1f, darkSurface, xiaoAiStyle);
-            }
-        }
-
-        private void ensureMaskShader(float feather, boolean rtl) {
-            if (revealMaskShader != null && cachedMaskRtl == rtl
-                    && Math.abs(cachedMaskFeather - feather) < 1f) {
-                return;
-            }
-            cachedMaskFeather = feather;
-            cachedMaskRtl = rtl;
-            revealMaskShader = rtl
-                    ? new LinearGradient(0f, 0f, feather, 0f, 0x00FFFFFF, 0xFFFFFFFF, Shader.TileMode.CLAMP)
-                    : new LinearGradient(0f, 0f, feather, 0f, 0xFFFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP);
-        }
-
-        private void ensureTextTrailShader(float trailW) {
-            if (textTrailShader != null && Math.abs(cachedTrailWidth - trailW) < 1f) {
-                return;
-            }
-            cachedTrailWidth = trailW;
-            textTrailShader = NebulaSummaryVisuals.createTextTrailGradient(trailW, darkSurface, xiaoAiStyle);
         }
 
         @Override
@@ -1170,62 +1092,9 @@ final class SystemUiNotificationRecap {
                 canvas.restoreToCount(clipSave);
             }
 
-            // 2. Compute optical wavefront span from actual layout line width
-            float contentSpan = w;
-            Layout layout = body.getLayout();
-            if (layout != null && layout.getLineCount() > 0) {
-                float maxLineW = 0f;
-                for (int i = 0; i < layout.getLineCount(); i++) {
-                    maxLineW = Math.max(maxLineW, layout.getLineWidth(i));
-                }
-                if (maxLineW > 0f) {
-                    contentSpan = Math.min(w, Math.max(w * 0.65f, maxLineW + 32f * density));
-                }
-            }
-            float feather = Math.max(40f * density, contentSpan * 0.28f);
-            float startX = rtl ? (w + feather * 0.35f) : (-feather * 0.35f);
-            float endX = rtl ? (w - contentSpan - feather * 1.15f) : (contentSpan + feather * 1.15f);
-            float waveX = startX + (endX - startX) * progress;
-            float waveEnvelope = NebulaSummaryVisuals.smoothEnvelope(progress, 0.24f);
-
-            // 3. Draw new recap text uncovered by soft feathered mask + luminous highlight trail
-            int layer = canvas.saveLayerAlpha(0f, 0f, w, h,
-                    NebulaSummaryVisuals.clamp255(Math.round(255f * savedAlpha)));
-            body.draw(canvas);
-
-            if (waveEnvelope > 0.01f) {
-                float trailW = Math.max(58f * density, contentSpan * 0.38f);
-                ensureTextTrailShader(trailW);
-                float trailLeft = rtl ? (waveX - trailW * 0.22f) : (waveX - trailW * 0.78f);
-                shaderMatrix.reset();
-                shaderMatrix.setTranslate(trailLeft, 0f);
-                textTrailShader.setLocalMatrix(shaderMatrix);
-                trailPaint.setShader(textTrailShader);
-                trailPaint.setAlpha(NebulaSummaryVisuals.clamp255(Math.round(255f * waveEnvelope)));
-                canvas.drawRect(0f, 0f, w, h, trailPaint);
-                trailPaint.setShader(null);
-            }
-
-            ensureMaskShader(feather, rtl);
-            float maskOriginX = rtl ? waveX : (waveX - feather);
-            shaderMatrix.reset();
-            shaderMatrix.setTranslate(maskOriginX, 0f);
-            revealMaskShader.setLocalMatrix(shaderMatrix);
-            maskPaint.setShader(revealMaskShader);
-            canvas.drawRect(0f, 0f, w, h, maskPaint);
-            maskPaint.setShader(null);
-
-            canvas.restoreToCount(layer);
-
-            // 4. Soft vertically-feathered 14-degree tilted optical wavefront ribbon
-            if (waveEnvelope > 0.01f) {
-                float bandW = Math.max(62f * density, contentSpan * 0.38f);
-                ensureWaveShader();
-                NebulaSummaryVisuals.drawTiltedNebulaWave(
-                        canvas, 0f, 0f, w, h, waveX, bandW,
-                        waveEnvelope * (darkSurface ? 1.0f : 0.94f) * savedAlpha,
-                        darkSurface, scanWaveShader, shaderMatrix, wavePaint);
-            }
+            // 2. Uncover new recap text with soft feathered mask, trail highlight & tilted wavefront
+            renderer.drawWashReveal(canvas, w, h, body.getLayout(), density, rtl, progress,
+                    darkSurface, xiaoAiStyle, savedAlpha, () -> body.draw(canvas));
 
             canvas.restoreToCount(outerSave);
         }
@@ -1233,173 +1102,5 @@ final class SystemUiNotificationRecap {
         @Override public void setAlpha(int alpha) {}
         @Override public void setColorFilter(ColorFilter colorFilter) {}
         @Override @SuppressWarnings("deprecation") public int getOpacity() { return PixelFormat.TRANSLUCENT; }
-    }
-
-    // ---------------------------------------------------------------- inline single-sparkle badge span
-
-    /**
-     * Inline frameless prefix placed at index 0 of single-notification recap text:
-     * [Single 4-point sparkle] + [Gradient SemiBold "AI 概括"] + [0.8dp fading vertical hairline].
-     */
-    private static final class RecapBadgeSpan extends ReplacementSpan {
-        private final float density;
-        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint glintLabelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint hairlinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path sparklePath = new Path();
-        private final Matrix shaderMatrix = new Matrix();
-
-        private boolean darkSurface = true;
-        private boolean xiaoAiStyle = GlowStyle.isXiaoAi();
-        private float alphaScale = 1f;
-        private float sparkleBloom;
-        private float glintProgress = -1f;
-        private float glintIntensity;
-
-        private float cachedTextSize = Float.NaN;
-        private boolean cachedDark;
-        private boolean cachedXiaoAi;
-        private float cachedSparkleR;
-        private float cachedSparkleW;
-        private float cachedLabelW;
-        private LinearGradient sparkleShader;
-        private LinearGradient labelShader;
-        private LinearGradient glintShader;
-        private LinearGradient hairlineShader;
-        private float cachedHairlineHalfH;
-
-        RecapBadgeSpan(float density) {
-            this.density = density;
-            Typeface semiBold = Typeface.create(Typeface.DEFAULT, 600, false);
-            fillPaint.setStyle(Paint.Style.FILL);
-            labelPaint.setTypeface(semiBold);
-            labelPaint.setLetterSpacing(0.015f);
-            glintLabelPaint.setTypeface(semiBold);
-            glintLabelPaint.setLetterSpacing(0.015f);
-            hairlinePaint.setStyle(Paint.Style.STROKE);
-            hairlinePaint.setStrokeCap(Paint.Cap.ROUND);
-            hairlinePaint.setStrokeWidth(Math.max(1f, 0.80f * density));
-        }
-
-        void syncAnimationState(boolean dark, boolean xiaoAi, float alpha, float bloom,
-                float glintPos, float glintInt) {
-            if (darkSurface != dark || xiaoAiStyle != xiaoAi) {
-                darkSurface = dark;
-                xiaoAiStyle = xiaoAi;
-                invalidateShaders();
-            }
-            alphaScale = alpha;
-            sparkleBloom = bloom;
-            glintProgress = glintPos;
-            glintIntensity = glintInt;
-        }
-
-        void invalidateShaders() {
-            sparkleShader = null;
-            labelShader = null;
-            glintShader = null;
-            hairlineShader = null;
-        }
-
-        private void ensureMetrics(Paint hostPaint) {
-            float ts = hostPaint.getTextSize();
-            if (Math.abs(ts - cachedTextSize) < 0.25f && cachedDark == darkSurface
-                    && cachedXiaoAi == xiaoAiStyle && labelShader != null) {
-                return;
-            }
-            cachedTextSize = ts;
-            cachedDark = darkSurface;
-            cachedXiaoAi = xiaoAiStyle;
-            cachedSparkleR = Math.max(4.7f * density, ts * 0.38f);
-            cachedSparkleW = NebulaSummaryVisuals.singleSparkleWidth(cachedSparkleR);
-
-            float badgeTextSize = ts * 0.90f;
-            labelPaint.setTextSize(badgeTextSize);
-            glintLabelPaint.setTextSize(badgeTextSize);
-            cachedLabelW = labelPaint.measureText(NotificationRecap.LABEL);
-
-            sparkleShader = NebulaSummaryVisuals.createDiagonalSparkleGradient(
-                    0f, -cachedSparkleR, cachedSparkleW, cachedSparkleR, darkSurface, xiaoAiStyle);
-            labelShader = NebulaSummaryVisuals.createHorizontalBadgeGradient(
-                    0f, cachedLabelW, darkSurface, xiaoAiStyle);
-            glintShader = NebulaSummaryVisuals.createGlintSheenGradient(
-                    Math.max(24f * density, cachedLabelW * 0.65f), darkSurface, xiaoAiStyle);
-            hairlineShader = null;
-        }
-
-        @Override
-        public int getSize(Paint paint, CharSequence text, int start, int end, Paint.FontMetricsInt fm) {
-            ensureMetrics(paint);
-            float gapAfterSparkle = 2.8f * density;
-            float gapBeforeHairline = 4.8f * density;
-            float hairlineW = Math.max(1f, 0.80f * density);
-            float gapAfterHairline = 5.0f * density;
-            return Math.round(cachedSparkleW + gapAfterSparkle + cachedLabelW
-                    + gapBeforeHairline + hairlineW + gapAfterHairline);
-        }
-
-        @Override
-        public void draw(Canvas canvas, CharSequence text, int start, int end,
-                float x, int top, int y, int bottom, Paint paint) {
-            ensureMetrics(paint);
-            if (alphaScale <= 0.01f) return;
-
-            float capH = -paint.ascent() * 0.72f;
-            float opticalMidY = y - capH * 0.5f;
-
-            // 1. Self-drawn single 4-point sparkle
-            shaderMatrix.reset();
-            shaderMatrix.setTranslate(x, opticalMidY);
-            sparkleShader.setLocalMatrix(shaderMatrix);
-            NebulaSummaryVisuals.drawSingleSparkle(
-                    canvas, x, opticalMidY, cachedSparkleR, darkSurface, xiaoAiStyle,
-                    alphaScale, sparkleBloom, sparkleShader, fillPaint, sparklePath);
-
-            // 2. Frameless gradient SemiBold "AI 概括"
-            float labelX = x + cachedSparkleW + 2.8f * density;
-            float labelBaseline = opticalMidY - (labelPaint.ascent() + labelPaint.descent()) * 0.5f;
-
-            shaderMatrix.reset();
-            shaderMatrix.setTranslate(labelX, 0f);
-            labelShader.setLocalMatrix(shaderMatrix);
-            labelPaint.setShader(labelShader);
-            labelPaint.setAlpha(NebulaSummaryVisuals.clamp255(Math.round(255f * alphaScale)));
-            canvas.drawText(NotificationRecap.LABEL, labelX, labelBaseline, labelPaint);
-            labelPaint.setShader(null);
-
-            // 3. Glyph-locked specular glint sweep across "AI 概括" during wash / revisit / collapse
-            if (glintProgress >= 0f && glintIntensity > 0.01f) {
-                float sheenW = Math.max(24f * density, cachedLabelW * 0.65f);
-                float totalSpan = cachedSparkleW + 2.8f * density + cachedLabelW;
-                float sheenLeft = (x - sheenW) + (totalSpan + sheenW * 2f) * glintProgress;
-                shaderMatrix.reset();
-                shaderMatrix.setTranslate(sheenLeft, 0f);
-                glintShader.setLocalMatrix(shaderMatrix);
-                glintLabelPaint.setShader(glintShader);
-                glintLabelPaint.setAlpha(NebulaSummaryVisuals.clamp255(
-                        Math.round(255f * glintIntensity * alphaScale)));
-                canvas.drawText(NotificationRecap.LABEL, labelX, labelBaseline, glintLabelPaint);
-                glintLabelPaint.setShader(null);
-            }
-
-            // 4. Feather-thin 0.8dp vertical fading hairline separator
-            float hairlineW = Math.max(1f, 0.80f * density);
-            float hx = labelX + cachedLabelW + 4.8f * density + hairlineW * 0.5f;
-            float halfH = capH * 0.50f;
-            if (hairlineShader == null || Math.abs(cachedHairlineHalfH - halfH) > 0.5f) {
-                cachedHairlineHalfH = halfH;
-                hairlineShader = NebulaSummaryVisuals.createHairlineGradient(
-                        -halfH, halfH, darkSurface, xiaoAiStyle);
-            }
-            shaderMatrix.reset();
-            shaderMatrix.setTranslate(0f, opticalMidY);
-            hairlineShader.setLocalMatrix(shaderMatrix);
-            hairlinePaint.setShader(hairlineShader);
-            float hairlineAlpha = Math.min(1f, (0.86f + 0.25f * sparkleBloom) * alphaScale);
-            hairlinePaint.setAlpha(NebulaSummaryVisuals.clamp255(Math.round(255f * hairlineAlpha)));
-            canvas.drawLine(hx, opticalMidY - halfH, hx, opticalMidY + halfH, hairlinePaint);
-            hairlinePaint.setShader(null);
-        }
     }
 }

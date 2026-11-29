@@ -5,8 +5,6 @@ import android.app.Person;
 import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
 
-import org.json.JSONObject;
-
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -186,14 +184,6 @@ final class GroupSummaryData {
         return digest(List.of(key, title, text));
     }
 
-    static String fingerprint(List<StatusBarNotification> children) {
-        ArrayList<String> items = new ArrayList<>(children.size());
-        for (StatusBarNotification child : children) {
-            items.add(child.getKey() + ":" + itemFingerprint(child));
-        }
-        return fingerprintParts(items);
-    }
-
     static String versionPart(StatusBarNotification child) {
         return child.getKey() + ":" + child.getPostTime();
     }
@@ -221,35 +211,6 @@ final class GroupSummaryData {
             hash.update(bytes);
         }
         return HexFormat.of().formatHex(hash.digest());
-    }
-
-    static String clean(String content) {
-        String result = content.replaceAll("(?is)<think.*?</think\\s*>", "").trim();
-        if (result.startsWith("```")) {
-            int newline = result.indexOf('\n');
-            if (newline >= 0 && result.endsWith("```")) {
-                result = result.substring(newline + 1, result.length() - 3).trim();
-            }
-        }
-        return result;
-    }
-
-    static Bundle parse(String content, int itemCount) throws Exception {
-        JSONObject object = new JSONObject(clean(content));
-        Object rawGroup = object.opt("group");
-        String summary = rawGroup instanceof String
-                ? ((String) rawGroup).replaceAll("\\s+", " ").trim() : "";
-        ArrayList<String> items = new ArrayList<>();
-        JSONObject summaries = object.optJSONObject("items");
-        for (int i = 0; i < itemCount; i++) {
-            Object value = summaries == null ? null : summaries.opt(Integer.toString(i + 1));
-            items.add(value instanceof String ? ((String) value).trim() : "");
-        }
-        Bundle result = new Bundle();
-        result.putString("group_summary", summary);
-        result.putStringArrayList("outputtext_list", items);
-        result.putString("status", "0");
-        return result;
     }
 
     static boolean isCjkPrimary(String s) {

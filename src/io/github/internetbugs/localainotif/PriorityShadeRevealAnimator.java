@@ -105,7 +105,6 @@ final class PriorityShadeRevealAnimator {
     private final List<View> latestOrdinaryViews = new ArrayList<>();
     private final List<View> sessionOrdinaryRows = new ArrayList<>();
     private final Map<View, Integer> sessionRowIndices = new IdentityHashMap<>();
-    private final Map<View, Float> activeRevealOffsets = new IdentityHashMap<>();
     private final Set<View> layeredEntryAttachedViews = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<View> detachListenerViews = Collections.newSetFromMap(new WeakHashMap<>());
 
@@ -132,7 +131,6 @@ final class PriorityShadeRevealAnimator {
             if (layeredEntryAttachedViews.remove(v)) {
                 removeLayeredEntry(v, false);
             }
-            activeRevealOffsets.remove(v);
             sessionRowIndices.remove(v);
         }
     };
@@ -367,26 +365,6 @@ final class PriorityShadeRevealAnimator {
         if (!self.panelVisibleNow) return false;
         return !self.panelAppearedNow
                 || (SystemClock.uptimeMillis() - self.lastPanelAppearMs) < 380L;
-    }
-
-    /** True while {@code view} is being hidden or animated by the active unlocked layered reveal. */
-    static boolean isActiveRevealRow(View view) {
-        PriorityShadeRevealAnimator self = sInstance;
-        return self != null && view != null
-                && self.stateMachine.isShieldingOrRevealing()
-                && self.sessionRowIndices.containsKey(view);
-    }
-
-    /**
-     * Returns the vertical offset (px, {@code <= 0}) currently applied by the layered reveal entry
-     * on {@code view}, so {@link PrioritySectionFrame} can compute settled layout bounds without
-     * jitter as {@code following} settles downward into place.
-     */
-    static float getActiveRevealOffsetY(View view) {
-        PriorityShadeRevealAnimator self = sInstance;
-        if (self == null || view == null || !self.stateMachine.isShieldingOrRevealing()) return 0f;
-        Float offset = self.activeRevealOffsets.get(view);
-        return offset != null ? offset : 0f;
     }
 
     /** Updates priority / ordinary row membership after every {@code NodeSpecBuilder.buildNodeSpec}. */
@@ -844,7 +822,6 @@ final class PriorityShadeRevealAnimator {
             animDataActiveOwnerMask.setInt(data, 1);
             animDataCompleteOwnerMask.setInt(data, 0);
 
-            activeRevealOffsets.put(view, offsetY);
             layeredEntryAttachedViews.add(view);
             if (detachListenerViews.add(view)) {
                 view.addOnAttachStateChangeListener(rowDetachCleaner);
@@ -866,13 +843,9 @@ final class PriorityShadeRevealAnimator {
     }
 
     private void clearAllLayeredEntries(boolean scheduleUpdate) {
-        if (layeredEntryAttachedViews.isEmpty()) {
-            activeRevealOffsets.clear();
-            return;
-        }
+        if (layeredEntryAttachedViews.isEmpty()) return;
         List<View> views = new ArrayList<>(layeredEntryAttachedViews);
         layeredEntryAttachedViews.clear();
-        activeRevealOffsets.clear();
         for (View v : views) {
             removeLayeredEntry(v, scheduleUpdate);
         }
@@ -883,7 +856,6 @@ final class PriorityShadeRevealAnimator {
 
     private void releaseRowLayeredEntry(View view, boolean scheduleUpdate) {
         layeredEntryAttachedViews.remove(view);
-        activeRevealOffsets.remove(view);
         removeLayeredEntry(view, scheduleUpdate);
     }
 
@@ -936,7 +908,6 @@ final class PriorityShadeRevealAnimator {
         }
 
         private Phase phase = Phase.IDLE_CLOSED;
-        private boolean panelVisible;
         private boolean panelAppeared;
         private boolean tracking;
         private boolean unlockedShade = true;
@@ -1006,7 +977,6 @@ final class PriorityShadeRevealAnimator {
         }
 
         void onVisibleChanged(boolean visible, long nowMs) {
-            panelVisible = visible;
             if (!visible) {
                 panelAppeared = false;
                 tracking = false;
@@ -1029,7 +999,6 @@ final class PriorityShadeRevealAnimator {
         void onAppearanceChanged(boolean appear, boolean animate, long nowMs) {
             panelAppeared = appear;
             if (appear) {
-                panelVisible = true;
                 if (!isEligible() || !animate) {
                     settledFromLayeredReveal = false;
                     closedFromMidReveal = false;

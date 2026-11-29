@@ -989,14 +989,14 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     }
 
     private void rebuildMergedGeometry() {
-        buildSquirclePath(mergedBounds, mergedTopRadius, mergedBotRadius, mergedPath);
+        HyperSettingsUi.buildSquirclePath(mergedBounds, mergedTopRadius, mergedBotRadius, mergedPath);
         float rimInset = 0.45f * density;
         mergedRimBounds.set(
                 mergedBounds.left + rimInset,
                 mergedBounds.top + rimInset,
                 mergedBounds.right - rimInset,
                 mergedBounds.bottom - rimInset);
-        buildSquirclePath(
+        HyperSettingsUi.buildSquirclePath(
                 mergedRimBounds,
                 Math.max(0f, mergedTopRadius - rimInset),
                 Math.max(0f, mergedBotRadius - rimInset),
@@ -2202,36 +2202,6 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         }
     }
 
-    /** Continuous-curvature squircle matching HyperOS 4 card geometry and HyperSettingsUi. */
-    static void buildSquirclePath(RectF rect, float topRadius, float bottomRadius, Path out) {
-        out.reset();
-        float width = rect.width();
-        float height = rect.height();
-        if (width <= 0f || height <= 0f) return;
-
-        float halfMin = Math.min(width, height) * 0.5f;
-        float dt = Math.max(0f, Math.min(topRadius * 1.20f, halfMin));
-        float db = Math.max(0f, Math.min(bottomRadius * 1.20f, halfMin));
-        float k = 0.30f;
-        float ct = dt * k;
-        float cb = db * k;
-        float l = rect.left;
-        float t = rect.top;
-        float r = rect.right;
-        float b = rect.bottom;
-
-        out.moveTo(l + dt, t);
-        out.lineTo(r - dt, t);
-        if (dt > 0f) out.cubicTo(r - ct, t, r, t + ct, r, t + dt);
-        out.lineTo(r, b - db);
-        if (db > 0f) out.cubicTo(r, b - cb, r - cb, b, r - db, b);
-        out.lineTo(l + db, b);
-        if (db > 0f) out.cubicTo(l + cb, b, l, b - cb, l, b - db);
-        out.lineTo(l, t + dt);
-        if (dt > 0f) out.cubicTo(l, t + ct, l + ct, t, l + dt, t);
-        out.close();
-    }
-
     private record DividerLine(float left, float right, float y, float alpha) {}
 
     private static final class RowSlot {
@@ -2251,11 +2221,11 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         boolean expandedGroup;
 
         void rebuildGeometry(float density) {
-            buildSquirclePath(bounds, topRadius, botRadius, path);
+            HyperSettingsUi.buildSquirclePath(bounds, topRadius, botRadius, path);
             float inset = 0.45f * density;
             rimBounds.set(bounds.left + inset, bounds.top + inset,
                     bounds.right - inset, bounds.bottom - inset);
-            buildSquirclePath(rimBounds,
+            HyperSettingsUi.buildSquirclePath(rimBounds,
                     Math.max(0f, topRadius - inset),
                     Math.max(0f, botRadius - inset),
                     rimPath);

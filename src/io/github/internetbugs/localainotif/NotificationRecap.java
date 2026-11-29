@@ -29,10 +29,6 @@ final class NotificationRecap {
         return bigText.isEmpty() ? asText(extras.getCharSequence(Notification.EXTRA_TEXT)) : bigText;
     }
 
-    static boolean isLong(String body) {
-        return isLong(body, Config.DEFAULT_RECAP_MIN_LENGTH);
-    }
-
     static boolean isLong(String body, int minChineseChars) {
         if (body == null || body.isEmpty()) return false;
         int minUnits = Math.max(1, minChineseChars) * 2;

@@ -278,17 +278,6 @@ final class ReduceInterruptions {
     }
 
     /**
-     * Crisp monochrome vector drawable for the HyperOS volume panel Reduce Interruptions button.
-     */
-    static Drawable createVolumeDrawable(Context context) {
-        float density = context != null
-                ? context.getResources().getDisplayMetrics().density
-                : 3f;
-        int intrinsicPx = Math.max(24, Math.round(22f * density));
-        return new AppleIntelMonoDrawable(intrinsicPx, 1.72f);
-    }
-
-    /**
      * High-DPI monochrome bitmap Icon for Quick Settings TileService & requestAddTileService.
      */
     static Icon createTileIcon(Context context) {

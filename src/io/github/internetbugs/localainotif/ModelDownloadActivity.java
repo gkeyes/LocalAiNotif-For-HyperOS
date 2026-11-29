@@ -1003,27 +1003,14 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
     }
 
     private void saveDownloadPrefs(Bundle delta, Runnable onSuccess, Runnable onFailure) {
-        new Thread(() -> {
-            Bundle result = null;
-            try {
-                result = getContentResolver().call(PROVIDER, Config.METHOD_SET_CONFIG, null, delta);
-                if (result != null && !"0".equals(result.getString("status"))) {
-                    result = null;
-                }
-            } catch (RuntimeException ignored) {
-            }
-            Bundle finalResult = result;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                if (finalResult != null) {
-                    applyConfig(finalResult, true);
+        HyperSettingsUi.saveConfigAsync(
+                this, null, "LocalAiNotif-model-save-cfg", delta,
+                result -> {
+                    applyConfig(result, true);
                     if (onSuccess != null) onSuccess.run();
-                } else {
-                    if (onFailure != null) onFailure.run();
-                    Toast.makeText(this, "无法保存下载设置", Toast.LENGTH_SHORT).show();
-                }
-            });
-        }, "LocalAiNotif-model-save-cfg").start();
+                },
+                onFailure,
+                "无法保存下载设置");
     }
 
     private void applyConfig(Bundle config, boolean animate) {

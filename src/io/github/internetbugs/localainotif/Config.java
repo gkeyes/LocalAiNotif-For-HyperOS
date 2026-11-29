@@ -27,15 +27,12 @@ public final class Config {
     public static final String KEY_REDUCE_FILTER_ICONS = "reduce_filter_icons";
     public static final boolean DEFAULT_REDUCE_FILTER_ICONS = false;
     public static final String KEY_REDUCE_NORMAL_SOUNDS = "reduce_normal_sounds";
-    static final String METHOD_SET_PRIORITY_ENABLED = "set_priority_enabled";
     static final String METHOD_SET_CONFIG = "set_config";
     static final String METHOD_SYNC_REDUCE_STATE = "sync_reduce_state";
     static final String METHOD_SET_MODEL_PATH = "set_model_path";
     static final String METHOD_RESET_ENGINE = "reset_engine";
     public static final String ACTION_CONFIG_CHANGED = "io.github.internetbugs.localainotif.CONFIG_CHANGED";
 
-    public static final String KEY_ALL_APPS = "all_apps";
-    public static final boolean DEFAULT_ALL_APPS = true;
     public static final String KEY_MIN_LENGTH = "min_length";
     public static final String KEY_GROUP_SUMMARY = "group_summary";
     public static final boolean DEFAULT_GROUP_SUMMARY = true;
