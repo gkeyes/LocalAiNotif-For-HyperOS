@@ -207,10 +207,6 @@ final class ModelDownloadManager {
         return (snap != null && snap.isActive()) ? snap : null;
     }
 
-    synchronized String getActiveModelId() {
-        return mActiveModelId;
-    }
-
     String consumeLastCompletionNotice() {
         String msg = mLastCompletionNotice;
         mLastCompletionNotice = null;

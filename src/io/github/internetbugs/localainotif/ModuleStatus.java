@@ -23,18 +23,6 @@ final class ModuleStatus {
         return sSelfHooked;
     }
 
-    static String getFrameworkName() {
-        return sFrameworkName;
-    }
-
-    static String getFrameworkVersion() {
-        return sFrameworkVersion;
-    }
-
-    static int getApiVersion() {
-        return sApiVersion;
-    }
-
     static String formatFrameworkSummary() {
         if (!sSelfHooked) {
             return "未检测到框架注入";

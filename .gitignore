@@ -40,3 +40,5 @@ mimo_broker*.db*
 .DS_Store
 Thumbs.db
 local.properties
+__pycache__/
+*.pyc

@@ -4,7 +4,6 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.graphics.Color;
 import android.graphics.RuntimeShader;
 import android.os.Build;
 import android.os.Bundle;
@@ -39,14 +38,12 @@ final class GlowStyle {
     static final int XIAOAI_DARK_ROSE = 0xFFFF408A;
     static final int XIAOAI_DARK_VIOLET = 0xFFB86BFF;
     static final int XIAOAI_DARK_BLUE = 0xFF3694FF;
-    static final int XIAOAI_DARK_PEACH_CORE = 0xFFFFF4EA;
 
     // Super XiaoAi Light Notification Shade anchors (deeper chroma to stay crisp on white glass)
     static final int XIAOAI_LIGHT_ORANGE = 0xFFF26D1F;
     static final int XIAOAI_LIGHT_ROSE = 0xFFE52B7A;
     static final int XIAOAI_LIGHT_VIOLET = 0xFF8C46F2;
     static final int XIAOAI_LIGHT_BLUE = 0xFF1E78F5;
-    static final int XIAOAI_LIGHT_CORE = 0xFFFFFFFF;
 
     // Nebula Aurora Dark / Light anchors (original cool liquid-glass palette)
     static final int NEBULA_DARK_CYAN = 0xFF5CE1FF;
@@ -57,7 +54,6 @@ final class GlowStyle {
     static final int NEBULA_LIGHT_CYAN = 0xFF1CA3EC;
     static final int NEBULA_LIGHT_AZURE = 0xFF2B75F0;
     static final int NEBULA_LIGHT_VIOLET = 0xFF7458F2;
-    static final int NEBULA_LIGHT_MOON = 0xFFD6E9FF;
 
     /**
      * 11-light RGB triplets (33 floats) for Xiaomi's native {@code LightBgShader}
@@ -398,16 +394,7 @@ final class GlowStyle {
         return xiaoAi ? 0x66FF78A8 : 0x6664C8FF;
     }
 
-    static int islandFallbackHighlightColor(boolean xiaoAi) {
-        return xiaoAi ? 0xFFFFAE84 : 0xFFB4A4FF;
-    }
-
     static String islandFallbackHighlightHex(boolean xiaoAi) {
         return xiaoAi ? "#FFAE84" : "#B4A4FF";
-    }
-
-    static int withAlpha(int color, int alpha) {
-        int a = Math.max(0, Math.min(255, alpha));
-        return Color.argb(a, Color.red(color), Color.green(color), Color.blue(color));
     }
 }

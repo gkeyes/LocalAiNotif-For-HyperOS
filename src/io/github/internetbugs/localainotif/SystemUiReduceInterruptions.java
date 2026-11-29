@@ -6,7 +6,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.media.session.MediaSession;
-import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -775,11 +774,6 @@ final class SystemUiReduceInterruptions {
     static boolean lockPillShowing() {
         SystemUiReduceInterruptions self = sInstance;
         return self != null && self.reduceActive && self.keyguardShowing;
-    }
-
-    static boolean lockPillRevealed() {
-        SystemUiReduceInterruptions self = sInstance;
-        return self != null && self.lockRevealed;
     }
 
     /** Notifications hidden from the lockscreen by the latest quiet-filtered render pass. */

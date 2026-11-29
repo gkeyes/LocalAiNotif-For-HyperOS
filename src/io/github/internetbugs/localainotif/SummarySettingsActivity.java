@@ -1,12 +1,10 @@
 package io.github.internetbugs.localainotif;
 
 import android.app.Activity;
-import android.net.Uri;
 import android.os.Bundle;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.widget.LinearLayout;
-import android.widget.Toast;
 
 import java.util.Arrays;
 import java.util.List;
@@ -16,8 +14,6 @@ import java.util.List;
  * and app coverage.
  */
 public final class SummarySettingsActivity extends Activity {
-    private static final Uri PROVIDER = Uri.parse("content://" + Config.AUTHORITY);
-
     private static final int[] WAIT_OPTIONS = {0, 5, 15, 30, 60};
     private static final int[] THRESHOLD_OPTIONS = {1, 2, 3, 5};
     private static final int[] MIN_LENGTH_OPTIONS = {0, 10, 15, 30, 50};
@@ -193,7 +189,7 @@ public final class SummarySettingsActivity extends Activity {
         new Thread(() -> {
             Bundle result = null;
             try {
-                result = getContentResolver().call(PROVIDER, "get_config", null, null);
+                result = getContentResolver().call(HyperSettingsUi.PROVIDER, "get_config", null, null);
             } catch (RuntimeException ignored) {
             }
             Bundle finalResult = result;
@@ -205,27 +201,14 @@ public final class SummarySettingsActivity extends Activity {
     }
 
     private void saveConfig(Bundle delta, Runnable onSuccess, Runnable onFailure) {
-        new Thread(() -> {
-            Bundle result = null;
-            try {
-                result = getContentResolver().call(PROVIDER, Config.METHOD_SET_CONFIG, null, delta);
-                if (result != null && !"0".equals(result.getString("status"))) {
-                    result = null;
-                }
-            } catch (RuntimeException ignored) {
-            }
-            Bundle finalResult = result;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                if (finalResult != null) {
-                    applyConfig(finalResult, true);
+        HyperSettingsUi.saveConfigAsync(
+                this, null, "LocalAiNotif-summary-save", delta,
+                result -> {
+                    applyConfig(result, true);
                     if (onSuccess != null) onSuccess.run();
-                } else {
-                    if (onFailure != null) onFailure.run();
-                    Toast.makeText(this, "无法保存摘要设置", Toast.LENGTH_SHORT).show();
-                }
-            });
-        }, "LocalAiNotif-summary-save").start();
+                },
+                onFailure,
+                "无法保存摘要设置");
     }
 
     private void applyConfig(Bundle config, boolean animate) {
