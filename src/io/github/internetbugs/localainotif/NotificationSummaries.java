@@ -53,7 +53,7 @@ final class NotificationSummaries {
 
     private final AsyncConfig config;
     private final PowerManager power;
-    private final Map<String, Long> presented = new HashMap<>();
+    private final Map<String, NotificationPresentation.Placement> presented = new HashMap<>();
     private final Map<String, Entry> entriesByKey = new HashMap<>();
     private final Map<String, String> attempted = new HashMap<>();
     private final Map<String, String> submittedItems = new HashMap<>();
@@ -190,13 +190,16 @@ final class NotificationSummaries {
                 ArrayList<String> keys = intent.getStringArrayListExtra(NotificationPresentation.KEYS);
                 long[] times = intent.getLongArrayExtra(NotificationPresentation.TIMES);
                 if (keys == null || times == null || keys.size() != times.length) return;
+                ArrayList<String> groups = intent.getStringArrayListExtra(NotificationPresentation.GROUPS);
+                boolean hasGroups = groups != null && groups.size() == times.length;
                 synchronized (lock) {
                     try {
                         for (int index = 0; index < keys.size(); index++) {
                             String key = keys.get(index);
                             Object record = recordsByKey.get(key);
                             if (record != null && ((StatusBarNotification) getSbn.invoke(record)).getPostTime() == times[index]) {
-                                presented.put(key, times[index]);
+                                presented.put(key, new NotificationPresentation.Placement(
+                                        times[index], hasGroups ? groups.get(index) : null));
                             }
                         }
                     } catch (ReflectiveOperationException e) {
@@ -410,8 +413,14 @@ final class NotificationSummaries {
                     String key = sbn.getKey();
                     if (recordsByKey.get(key) != entry.record) return List.of();
                     if (reducePending || (promotionEnabled && modelReady)) collectPending(entry, reducePending, pending);
-                    if (!interactive) presented.put(key, sbn.getPostTime());
-                    boolean visible = java.util.Objects.equals(presented.get(key), sbn.getPostTime());
+                    long postTime = sbn.getPostTime();
+                    NotificationPresentation.Placement placement = presented.get(key);
+                    boolean visible = placement != null && placement.postTime() == postTime;
+                    if (!interactive && !visible) {
+                        // Preserve the original screen-off behavior without claiming a render group.
+                        presented.put(key, new NotificationPresentation.Placement(postTime, null));
+                        visible = true;
+                    }
                     if (visible && (sbn.getNotification().flags & Notification.FLAG_GROUP_SUMMARY) == 0) {
                         updatePriority(entry);
                     }
@@ -458,9 +467,17 @@ final class NotificationSummaries {
             ArrayList<Batch> batches = new ArrayList<>();
             Set<String> liveGroups = new HashSet<>();
             for (Map.Entry<String, List<Entry>> group : groups.entrySet()) {
-                List<Entry> displayChildren = group.getValue();
+                List<Entry> serverChildren = group.getValue();
                 Entry summary = summaries.get(group.getKey());
                 boolean priorityGroup = summary != null && summary.prioritySummary;
+                List<Entry> displayChildren = serverChildren;
+                if (summary != null && !priorityGroup) {
+                    // The shade can present a focus notification as a separate card while
+                    // the notification service still reports the original group key.
+                    displayChildren = NotificationPresentation.shadeGroupChildren(serverChildren,
+                            group.getKey(), child -> child.sbn.getPostTime(),
+                            child -> presented.get(child.sbn.getKey()));
+                }
                 List<Entry> children = summary == null || priorityGroup ? displayChildren
                         : GroupSummaryData.ordinarySummaryChildren(displayChildren, child -> child.flags);
                 Set<String> awaiting = priorityGroup ? awaitingGroups : awaitingOrdinaryGroups;
@@ -484,8 +501,8 @@ final class NotificationSummaries {
                     }
                     if (classifyEnabled && !priorityGroup) {
                         Set<Entry> requested = new HashSet<>(batch.requested);
-                        for (Entry child : children) {
-                            if (!requested.contains(child) && child.eligible
+                        for (Entry child : serverChildren) {
+                            if (!requested.contains(child) && child.visible && child.eligible
                                     && (!child.title.isBlank() || !child.text.isBlank())
                                     && !hasPriorityDecision(child)) {
                                 batches.add(new Batch("s:" + child.sbn.getKey(), null,
@@ -517,8 +534,8 @@ final class NotificationSummaries {
                     if (summary != null) {
                         clearSummaryState(summary, revision, true, true);
                     }
-                    for (Entry child : children) {
-                        if (classifyEnabled && child.eligible
+                    for (Entry child : serverChildren) {
+                        if (classifyEnabled && child.visible && child.eligible
                                 && (!child.title.isBlank() || !child.text.isBlank())
                                 && (child.flags & GroupSummaryData.AI_FLAG) == 0
                                 && !hasPriorityDecision(child)) {

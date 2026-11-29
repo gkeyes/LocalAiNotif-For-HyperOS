@@ -200,8 +200,10 @@ final class SystemUiPrioritySection {
             Object root = (visible == entries)
                     ? chain.proceed() : chain.proceed(new Object[]{chain.getArg(0), visible});
             try {
-                Map<String, Long> versions = new HashMap<>();
-                for (Object visibleEntry : visible) collectPresented(visibleEntry, versions);
+                Map<String, NotificationPresentation.Placement> versions = new HashMap<>();
+                for (Object visibleEntry : visible) {
+                    collectPresented(visibleEntry, versions, NotificationPresentation.STANDALONE);
+                }
                 View stackRoot = (View) stackView.get(containerOwner.get(listContainer.get(nodeController.get(root))));
                 presentation.afterRender(stackRoot, versions);
                 addHeader(root, nodeBuilder, visible, stackRoot instanceof ViewGroup vg ? vg : null);
@@ -318,15 +320,23 @@ final class SystemUiPrioritySection {
         });
     }
 
-    private void collectPresented(Object entry, Map<String, Long> versions) throws IllegalAccessException {
+    private void collectPresented(Object entry, Map<String, NotificationPresentation.Placement> versions,
+            String renderedGroup) throws IllegalAccessException {
         if (entryType.isInstance(entry)) {
-            NotificationPresentation.add(versions, (StatusBarNotification) sbn.get(entry));
+            NotificationPresentation.add(versions, (StatusBarNotification) sbn.get(entry), renderedGroup);
         } else if (groupType.isInstance(entry)) {
             Object summary = groupSummary.get(entry);
-            if (summary != null) collectPresented(summary, versions);
-            for (Object child : (List<?>) groupChildren.get(entry)) collectPresented(child, versions);
+            StatusBarNotification header = summary == null ? null : (StatusBarNotification) sbn.get(summary);
+            NotificationPresentation.add(versions, header, null);
+            String groupKey = header == null ? null : header.getGroupKey();
+            for (Object child : (List<?>) groupChildren.get(entry)) {
+                collectPresented(child, versions, groupKey);
+            }
         } else if (bundleChildren.getDeclaringClass().isInstance(entry)) {
-            for (Object child : (List<?>) bundleChildren.get(entry)) collectPresented(child, versions);
+            // A notification inside a system bundle is not necessarily a standalone card.
+            for (Object child : (List<?>) bundleChildren.get(entry)) {
+                collectPresented(child, versions, null);
+            }
         }
     }
 

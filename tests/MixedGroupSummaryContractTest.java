@@ -3,6 +3,7 @@ package io.github.internetbugs.localainotif;
 import android.app.Notification;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /** Host regressions for selecting ordinary inputs while retaining display membership. */
 public final class MixedGroupSummaryContractTest {
@@ -77,6 +78,51 @@ public final class MixedGroupSummaryContractTest {
                         && !renderFingerprint(mixed, true).equals(renderFingerprint(List.of(a, converted, b), true)));
         check("priority group display keeps timestamp-based checks",
                 !renderFingerprint(mixed, false).equals(renderFingerprint(refreshed, false)));
+        checkShadePlacement(a, b, navigation);
         System.out.println("OK assertions=" + assertions);
+    }
+
+    private static void checkShadePlacement(Child a, Child b, Child navigation) {
+        String group = "synthetic-group";
+        Child island = new Child("focus", 9, 0, "Synthetic live status shown separately");
+        var standalone = new NotificationPresentation.Placement(island.postTime, NotificationPresentation.STANDALONE);
+        var grouped = new NotificationPresentation.Placement(island.postTime, group);
+        var aPlacement = new NotificationPresentation.Placement(a.postTime, group);
+        var bPlacement = new NotificationPresentation.Placement(b.postTime, group);
+        Map<String, NotificationPresentation.Placement> reported = Map.of(
+                a.key, aPlacement, b.key, bPlacement, island.key, standalone);
+        List<Child> server = List.of(a, island, b);
+        List<Child> display = NotificationPresentation.shadeGroupChildren(
+                server, group, Child::postTime, child -> reported.get(child.key));
+        check("a focus card rendered standalone is neither a display member nor a summary input",
+                display.equals(List.of(a, b)) && inputs(display).equals(List.of(a, b)));
+        check("the written display fingerprint now matches the two attached shade rows",
+                renderFingerprint(display, true).equals(renderFingerprint(List.of(b, a), true))
+                        && !renderFingerprint(server, true).equals(renderFingerprint(display, true)));
+        check("adding a standalone card does not alter the inference content fingerprint",
+                contentFingerprint(inputs(display)).equals(contentFingerprint(List.of(a, b))));
+        check("a row actually reattached can rejoin the same group without a repost",
+                !standalone.equals(grouped) && NotificationPresentation.shadeGroupChildren(
+                        server, group, Child::postTime, child -> child == island ? grouped : reported.get(child.key))
+                        .equals(server));
+        check("missing or stale render metadata keeps the original membership",
+                NotificationPresentation.shadeGroupChildren(server, group, Child::postTime,
+                        child -> child == island ? null : reported.get(child.key)).equals(server)
+                        && NotificationPresentation.shadeGroupChildren(server, group, Child::postTime,
+                                child -> child == island
+                                        ? new NotificationPresentation.Placement(island.postTime - 1,
+                                                NotificationPresentation.STANDALONE)
+                                        : reported.get(child.key)).equals(server));
+        check("unknown group differs from a confirmed standalone row",
+                !new NotificationPresentation.Placement(island.postTime, null)
+                        .outsideGroup(group, island.postTime)
+                        && standalone.outsideGroup(group, island.postTime));
+        check("a child attached to a different rendered group is not borrowed",
+                new NotificationPresentation.Placement(island.postTime, "other-group")
+                        .outsideGroup(group, island.postTime));
+        List<Child> withNavigation = NotificationPresentation.shadeGroupChildren(
+                List.of(a, island, b, navigation), group, Child::postTime, child -> reported.get(child.key));
+        check("attached navigation stays in display checks but not in prompts",
+                withNavigation.equals(List.of(a, b, navigation)) && inputs(withNavigation).equals(List.of(a, b)));
     }
 }
