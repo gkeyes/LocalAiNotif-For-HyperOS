@@ -25,9 +25,11 @@ final class ReleaseUpdate {
     static final String REPOSITORY = "gkeyes/LocalAiNotif-For-HyperOS";
     static final String REPO_URL = "https://github.com/" + REPOSITORY;
     private static final String LATEST_URL = "https://api.github.com/repos/" + REPOSITORY + "/releases/latest";
-    // Personal release channel. Never offer an APK from the upstream signing lineage.
+    // Four-part personal releases sort after legacy -mimo/-mimo-fixN of the same base version.
+    // Do not accept the author's unsuffixed three-part versions.
     private static final Pattern VERSION = Pattern.compile(
-            "v?([0-9]{1,9})\\.([0-9]{1,9})\\.([0-9]{1,9})-mimo(?:-fix([1-9][0-9]{0,8}))?");
+            "v?([0-9]{1,9})\\.([0-9]{1,9})\\.([0-9]{1,9})"
+                    + "(?:\\.([1-9][0-9]{0,8})|-mimo(?:-fix([1-9][0-9]{0,8}))?)");
 
     final String tag;
     final String apkName;
@@ -84,14 +86,16 @@ final class ReleaseUpdate {
         Matcher latest = VERSION.matcher(tag);
         Matcher installed = VERSION.matcher(installedVersion);
         if (!latest.matches() || !installed.matches()) return false;
-        for (int part = 1; part <= 3; part++) {
-            int delta = Integer.compare(Integer.parseInt(latest.group(part)),
-                    Integer.parseInt(installed.group(part)));
+        for (int part = 1; part <= latest.groupCount(); part++) {
+            int delta = Integer.compare(versionPart(latest, part), versionPart(installed, part));
             if (delta != 0) return delta > 0;
         }
-        int latestFix = latest.group(4) == null ? 0 : Integer.parseInt(latest.group(4));
-        int installedFix = installed.group(4) == null ? 0 : Integer.parseInt(installed.group(4));
-        return latestFix > installedFix;
+        return false;
+    }
+
+    private static int versionPart(Matcher version, int part) {
+        String value = version.group(part);
+        return value == null ? 0 : Integer.parseInt(value);
     }
 
     enum DownloadState { QUEUED, IN_PROGRESS, ALREADY_DOWNLOADED }
