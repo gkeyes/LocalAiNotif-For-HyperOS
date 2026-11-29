@@ -396,6 +396,7 @@ final class NotificationSummaries {
         Set<String> liveItems = new HashSet<>();
         Set<String> activeKeys = new HashSet<>();
         Set<String> awaitingGroups = new HashSet<>();
+        Set<String> awaitingOrdinaryGroups = new HashSet<>();
         int minimum = settings.getInt(Config.KEY_MIN_LENGTH, Config.DEFAULT_MIN_LENGTH);
         boolean enabled = settings.getBoolean(Config.KEY_GROUP_SUMMARY, true);
         boolean classifyEnabled = isClassifyEnabled(settings);
@@ -425,17 +426,23 @@ final class NotificationSummaries {
         for (Entry entry : snapshot) {
             String key = entry.sbn.getKey();
             activeKeys.add(key);
-            if (!entry.visible) awaitingGroups.add(entry.groupKey);
+            boolean skipOrdinary = GroupSummaryData.skipsOrdinarySummary(entry.flags);
+            if (!entry.visible) {
+                awaitingGroups.add(entry.groupKey);
+                if (!skipOrdinary) awaitingOrdinaryGroups.add(entry.groupKey);
+            }
             if ((entry.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
                 if (entry.visible) summaries.put(entry.groupKey, entry);
                 continue;
             }
             liveItems.add(key);
-            if (!entry.visible || (promotionEnabled && entry.promotion)) continue;
+            // A service child still belongs to the display group while its update is
+            // awaiting a render callback. It must not gate or change ordinary inference.
+            if ((!entry.visible && !skipOrdinary) || (promotionEnabled && entry.promotion)) continue;
             if (!(priorityEnabled && entry.priority && !entry.priorityGrouped)) {
                 groups.computeIfAbsent(entry.groupKey, unused -> new ArrayList<>()).add(entry);
             }
-            if (enabled && priorityEnabled && entry.priority) {
+            if (entry.visible && enabled && priorityEnabled && entry.priority) {
                 priorityMembers.computeIfAbsent(priorityBatchId(entry.sbn), unused -> new ArrayList<>()).add(entry);
             }
         }
@@ -451,11 +458,14 @@ final class NotificationSummaries {
             ArrayList<Batch> batches = new ArrayList<>();
             Set<String> liveGroups = new HashSet<>();
             for (Map.Entry<String, List<Entry>> group : groups.entrySet()) {
-                List<Entry> children = group.getValue();
+                List<Entry> displayChildren = group.getValue();
                 Entry summary = summaries.get(group.getKey());
                 boolean priorityGroup = summary != null && summary.prioritySummary;
+                List<Entry> children = summary == null || priorityGroup ? displayChildren
+                        : GroupSummaryData.ordinarySummaryChildren(displayChildren, child -> child.flags);
+                Set<String> awaiting = priorityGroup ? awaitingGroups : awaitingOrdinaryGroups;
                 boolean eligible = enabled && modelReady && summary != null && children.size() >= 2
-                        && !awaitingGroups.contains(group.getKey());
+                        && !awaiting.contains(group.getKey());
                 int total = 0;
                 for (Entry child : children) {
                     eligible &= priorityGroup ? child.priority
@@ -465,7 +475,7 @@ final class NotificationSummaries {
                 eligible &= priorityGroup || total > minimum;
                 if (eligible) {
                     String id = priorityGroup ? priorityBatchId(summary.sbn) : "g:" + group.getKey();
-                    Batch batch = new Batch(id, summary, children, classifyEnabled);
+                    Batch batch = new Batch(id, summary, children, displayChildren, classifyEnabled);
                     batches.add(batch);
                     liveGroups.add(batch.id);
                     if (priorityGroup) {
@@ -536,7 +546,9 @@ final class NotificationSummaries {
             }
             if (listRevision.get() != revision) return List.of();
             for (Entry entry : snapshot) {
-                if (awaitingGroups.contains(entry.groupKey) && (entry.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
+                if ((entry.flags & Notification.FLAG_GROUP_SUMMARY) == 0) continue;
+                Set<String> awaiting = entry.prioritySummary ? awaitingGroups : awaitingOrdinaryGroups;
+                if (awaiting.contains(entry.groupKey)) {
                     String id = entry.prioritySummary ? priorityBatchId(entry.sbn) : "g:" + entry.groupKey;
                     liveGroups.add(id);
                     liveBatches.add(id);
@@ -703,9 +715,12 @@ final class NotificationSummaries {
         return GroupSummaryData.fingerprintParts(items);
     }
 
-    private static String groupVersionFingerprint(List<Entry> children) {
+    private static String groupVersionFingerprint(List<Entry> children, boolean ordinaryGroup) {
         ArrayList<String> items = new ArrayList<>(children.size());
-        for (Entry child : children) items.add(GroupSummaryData.versionPart(child.sbn));
+        for (Entry child : children) {
+            items.add(GroupSummaryData.groupVersionPart(child.sbn.getKey(), child.sbn.getPostTime(),
+                    child.flags, ordinaryGroup));
+        }
         return GroupSummaryData.fingerprintParts(items);
     }
 
@@ -1247,12 +1262,17 @@ final class NotificationSummaries {
         final boolean priorityGroup;
 
         Batch(String id, Entry summary, List<Entry> children, boolean classifyEnabled) {
+            this(id, summary, children, children, classifyEnabled);
+        }
+
+        Batch(String id, Entry summary, List<Entry> children, List<Entry> displayChildren,
+                boolean classifyEnabled) {
             this.id = id;
             this.summary = summary;
             this.children = new ArrayList<>(children);
             priorityGroup = summary != null && summary.prioritySummary;
             fingerprint = groupFingerprint(children);
-            versionFingerprint = groupVersionFingerprint(children);
+            versionFingerprint = groupVersionFingerprint(displayChildren, summary != null && !priorityGroup);
             if (children.size() == 1) {
                 requested = this.children;
             } else {

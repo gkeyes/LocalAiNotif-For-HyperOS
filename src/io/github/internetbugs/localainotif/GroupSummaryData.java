@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.function.ToIntFunction;
 
 final class GroupSummaryData {
     static final String ORIGINAL_TITLE = "localai.original_title";
@@ -194,14 +195,35 @@ final class GroupSummaryData {
         return fingerprintParts(items);
     }
 
+    static boolean skipsOrdinarySummary(int flags) {
+        return (flags & Notification.FLAG_GROUP_SUMMARY) == 0
+                && (flags & (Notification.FLAG_ONGOING_EVENT | Notification.FLAG_FOREGROUND_SERVICE)) != 0;
+    }
+
+    static <T> List<T> ordinarySummaryChildren(List<T> children, ToIntFunction<? super T> flags) {
+        ArrayList<T> included = new ArrayList<>(children.size());
+        for (T child : children) {
+            if (!skipsOrdinarySummary(flags.applyAsInt(child))) included.add(child);
+        }
+        return included;
+    }
+
     static String versionPart(StatusBarNotification child) {
         return child.getKey() + ":" + child.getPostTime();
     }
 
-    static String versionFingerprint(List<StatusBarNotification> children) {
+    static String groupVersionPart(String key, long postTime, int flags, boolean ordinaryGroup) {
+        // Check whole-group membership in SystemUI, but the text of an ignored child
+        // is not part of an ordinary summary. Do not invalidate it on navigation refreshes.
+        return ordinaryGroup && skipsOrdinarySummary(flags)
+                ? key + ":ongoing" : key + ":" + postTime;
+    }
+
+    static String versionFingerprint(List<StatusBarNotification> children, boolean ordinaryGroup) {
         ArrayList<String> items = new ArrayList<>(children.size());
         for (StatusBarNotification child : children) {
-            items.add(versionPart(child));
+            items.add(groupVersionPart(child.getKey(), child.getPostTime(),
+                    child.getNotification().flags, ordinaryGroup));
         }
         return fingerprintParts(items);
     }

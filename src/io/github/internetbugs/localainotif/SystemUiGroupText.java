@@ -514,10 +514,14 @@ final class SystemUiGroupText {
                 overlay.versionFingerprint = null;
             }
         }
-        String currentFp = overlay != null ? overlay.versionFingerprint : null;
+        String currentFp = overlay != null && overlay.versionPriorityGroup == priorityGroup
+                ? overlay.versionFingerprint : null;
         if (currentFp == null) {
-            currentFp = GroupSummaryData.versionFingerprint(active);
-            if (overlay != null) overlay.versionFingerprint = currentFp;
+            currentFp = GroupSummaryData.versionFingerprint(active, !priorityGroup);
+            if (overlay != null) {
+                overlay.versionFingerprint = currentFp;
+                overlay.versionPriorityGroup = priorityGroup;
+            }
         }
         if (hasSummaryCandidate && currentFp.equals(summaryFp)) {
             return new GroupState(Mode.SUMMARY, summary.getGroupKey(), currentFp, summaryText);
@@ -1331,6 +1335,7 @@ final class SystemUiGroupText {
         final int[] location = new int[2];
         final ArrayList<StatusBarNotification> versionChildren = new ArrayList<>();
         String versionFingerprint;
+        boolean versionPriorityGroup;
         Mode mode = Mode.NONE;
         String rawText;
         boolean darkSurface;
