@@ -136,13 +136,7 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
             return null;
         }
         File config = new File(configPath);
-        synchronized (LlmEngine.class) {
-            if (!sNativesLoaded) {
-                System.loadLibrary("MNN");
-                System.loadLibrary("localai_llm");
-                sNativesLoaded = true;
-            }
-        }
+        loadNativeBridge();
         ModelCatalog.ModelSpec preset = context == null ? null : ModelCatalog.findByPath(context, config.getParent());
         String pref = Config.sanitizeMnnBackend(preferredBackend);
         boolean autoMode = Config.BACKEND_AUTO.equals(pref);
@@ -431,6 +425,13 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
         }
     }
 
+    private static synchronized void loadNativeBridge() {
+        if (sNativesLoaded) return;
+        System.loadLibrary("MNN");
+        System.loadLibrary("localai_llm");
+        sNativesLoaded = true;
+    }
+
     static int detectHexagonArch(Context context) {
         return detectHexagonArch(context, false);
     }
@@ -443,6 +444,7 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
             return 0;
         }
         try {
+            loadNativeBridge();
             System.loadLibrary("MNN_htpops");
         } catch (UnsatisfiedLinkError | RuntimeException e) {
             DiagnosticLog.i(TAG, "Hexagon unavailable: " + e.getMessage());

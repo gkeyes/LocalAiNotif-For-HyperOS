@@ -874,7 +874,7 @@ public final class InferenceProvider extends ContentProvider {
                 .append('\n');
 
         sb.append("\n[Backend Circuit Breaker]\n");
-        sb.append(LlmEngine.buildDiagnosticsSummary(context)).append('\n');
+        sb.append(isMnnBackend() ? LlmEngine.buildDiagnosticsSummary(context) : "MiMo active").append('\n');
 
         String modelPath = cfg.getString(Config.KEY_MODEL_PATH, Config.DEFAULT_MODEL_PATH);
         File modelDir = new File(modelPath);
@@ -1149,6 +1149,8 @@ public final class InferenceProvider extends ContentProvider {
             if (restarting != null) return restarting;
             TextGenerator firstGenerator = generatorFor(
                     backend, base + "-recap-1", MIMO_RECAP_TEMPERATURE, budget);
+            restarting = restartingIfWedged("recap_load");
+            if (restarting != null) return restarting;
             if (firstGenerator == null) return error("model unavailable");
             String recap = finalizeRecap(firstGenerator.generate(RECAP_SYSTEM_PROMPT,
                     source + "\n只写一至两句，总长不超过28个汉字或12个英文词。"
@@ -1158,6 +1160,8 @@ public final class InferenceProvider extends ContentProvider {
             if (recap.isEmpty() || displayUnits(recap) > RECAP_MAX_BODY_UNITS) {
                 TextGenerator retryGenerator = generatorFor(
                         backend, base + "-recap-2", MIMO_RECAP_TEMPERATURE, budget);
+                restarting = restartingIfWedged("recap_retry_load");
+                if (restarting != null) return restarting;
                 String shorter = retryGenerator == null ? "" : finalizeRecap(
                         retryGenerator.generate(RECAP_SYSTEM_PROMPT,
                                 source + "\n一句话写出最新安排、必须采取的行动或最重要的两项事实。"
@@ -1240,9 +1244,9 @@ public final class InferenceProvider extends ContentProvider {
                         } catch (Throwable t) {
                             DiagnosticLog.e(TAG, "Single summary generation failed");
                         }
-                        restarting = restartingIfWedged("summarize_single");
-                        if (restarting != null) return restarting;
                     }
+                    restarting = restartingIfWedged("summarize_single");
+                    if (restarting != null) return restarting;
                     outputs.add(generated != null ? generated : "");
                     errors.add(generated != null ? STATUS_OK : STATUS_ERROR);
                 }
@@ -1262,9 +1266,9 @@ public final class InferenceProvider extends ContentProvider {
                     } catch (Throwable t) {
                         DiagnosticLog.e(TAG, "Group summary generation failed");
                     }
-                    restarting = restartingIfWedged("summarize_group");
-                    if (restarting != null) return restarting;
                 }
+                restarting = restartingIfWedged("summarize_group");
+                if (restarting != null) return restarting;
                 // Authentic-only contract: never fabricate extractive truncation disguised as an AI summary.
                 out.putString(OUT_GROUP, generatedGroup != null ? generatedGroup : "");
             }
