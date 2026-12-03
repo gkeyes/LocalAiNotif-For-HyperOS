@@ -1153,7 +1153,7 @@ public final class InferenceProvider extends ContentProvider {
                 }
                 String state = result == null ? "no-response"
                         : result.getString(MiMoProtocol.KEY_STATE, "unknown");
-                budget.retryNeeded = true;
+                budget.retryNeeded = result == null || result.getBoolean(MiMoProtocol.STATUS_RETRY);
                 Log.e(TAG, "MiMo generation failed request=" + requestId + " state=" + state);
                 return "";
             };

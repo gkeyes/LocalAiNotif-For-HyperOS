@@ -57,6 +57,13 @@ public final class MiMoProtocol {
     public static final int MIN_MAX_TOKENS = 16;
     public static final int MAX_MAX_TOKENS = 512;
 
+    static final String DEADLINE_ERROR = "request timed out";
+
+    static boolean isDeadlineFailure(String error) {
+        // Existing queue rows may contain either wording from older workers.
+        return DEADLINE_ERROR.equals(error) || "请求截止时间已过".equals(error) || "请求超过截止时间".equals(error);
+    }
+
     private MiMoProtocol() {}
 
     public static boolean isWorkerMethod(String method) {

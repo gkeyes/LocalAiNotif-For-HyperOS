@@ -117,38 +117,6 @@ public final class MiMoBroker {
         return error("unknown MiMo worker method");
     }
 
-    /** Convenience entry points for a direct switch in InferenceProvider.call. */
-    public Bundle claim(String arg, Bundle extras) {
-        enforceAiServiceCaller();
-        return claimTrusted(arg, extras);
-    }
-
-    public Bundle renew(Bundle extras) {
-        enforceAiServiceCaller();
-        return renewTrusted(extras);
-    }
-
-    public Bundle complete(String arg, Bundle extras) {
-        enforceAiServiceCaller();
-        return finishTrusted(true, arg, extras);
-    }
-
-    public Bundle fail(String arg, Bundle extras) {
-        enforceAiServiceCaller();
-        return finishTrusted(false, arg, extras);
-    }
-
-    public Bundle release(Bundle extras) {
-        enforceAiServiceCaller();
-        return releaseTrusted(extras);
-    }
-
-    public Bundle enqueueAndAwait(String systemPrompt, String userPrompt, double temperature,
-            int maxTokens, boolean enableThinking, long timeoutMs) {
-        return enqueueAndAwait(systemPrompt, userPrompt, temperature, maxTokens,
-                enableThinking, timeoutMs, null);
-    }
-
     /**
      * Enqueues and synchronously waits for one raw model result.
      *
@@ -160,7 +128,7 @@ public final class MiMoBroker {
         String validation = validateGeneration(systemPrompt, userPrompt, temperature, maxTokens);
         if (validation != null) return error(validation);
         if (!synchronousWaiters.tryAcquire()) {
-            return error("too many concurrent MiMo requests");
+            return retryableError("too many concurrent MiMo requests");
         }
         try {
         if (stableRequestId != null && !stableRequestId.isEmpty()
@@ -222,7 +190,7 @@ public final class MiMoBroker {
             return await(id, slot, waitMs);
         } catch (RuntimeException exception) {
             Log.e(TAG, "MiMo enqueue/wait failed", exception);
-            return error("broker unavailable");
+            return retryableError("broker unavailable");
         } finally {
             releaseWaitSlot(id, slot);
         }
@@ -236,19 +204,19 @@ public final class MiMoBroker {
         long observed = slot.version();
         while (true) {
             Job job = readJob(store.getReadableDatabase(), id);
-            if (job == null) return error("request disappeared");
+            if (job == null) return retryableError("request disappeared");
             if (MiMoProtocol.isTerminalState(job.state)) return resultBundle(job);
 
             long now = System.currentTimeMillis();
             long remaining = Math.min(elapsedDeadline - SystemClock.elapsedRealtime(),
                     job.deadlineAt - now);
             if (remaining <= 0L) {
-                expireOne(id, now, "request timed out");
+                expireOne(id, now, MiMoProtocol.DEADLINE_ERROR);
                 Job terminal = readJob(store.getReadableDatabase(), id);
                 if (terminal != null && MiMoProtocol.isTerminalState(terminal.state)) {
                     return resultBundle(terminal);
                 }
-                Bundle out = error("request wait timed out");
+                Bundle out = retryableError("request wait timed out");
                 out.putString(MiMoProtocol.KEY_ID, id);
                 out.putString(MiMoProtocol.KEY_STATE, job.state);
                 return out;
@@ -257,7 +225,7 @@ public final class MiMoBroker {
                 observed = slot.awaitChange(observed, Math.min(remaining, WAIT_RECHECK_MS));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                Bundle out = error("request wait interrupted");
+                Bundle out = retryableError("request wait interrupted");
                 out.putString(MiMoProtocol.KEY_ID, id);
                 out.putString(MiMoProtocol.KEY_STATE, job.state);
                 return out;
@@ -359,7 +327,7 @@ public final class MiMoBroker {
 
         long deadline = readDeadline(db, id, token);
         if (deadline <= now) {
-            expireOne(id, now, "request timed out");
+            expireOne(id, now, MiMoProtocol.DEADLINE_ERROR);
             Bundle out = ok();
             out.putBoolean(MiMoProtocol.KEY_FOUND, false);
             return out;
@@ -447,7 +415,7 @@ public final class MiMoBroker {
                 values.put(COL_STATE, MiMoProtocol.STATE_FAILED);
                 scrubTerminalInput(values);
                 values.put(COL_ERROR, deadline <= now
-                        ? "request timed out" : "worker retry limit exceeded");
+                        ? MiMoProtocol.DEADLINE_ERROR : "worker retry limit exceeded");
                 values.putNull(COL_RESULT);
                 terminal = true;
             } else {
@@ -520,7 +488,7 @@ public final class MiMoBroker {
         ContentValues deadlineFailed = new ContentValues();
         deadlineFailed.put(COL_STATE, MiMoProtocol.STATE_FAILED);
         scrubTerminalInput(deadlineFailed);
-        deadlineFailed.put(COL_ERROR, "request timed out");
+        deadlineFailed.put(COL_ERROR, MiMoProtocol.DEADLINE_ERROR);
         deadlineFailed.putNull(COL_RESULT);
         deadlineFailed.putNull(COL_TOKEN);
         deadlineFailed.put(COL_LEASE_UNTIL, 0L);
@@ -622,6 +590,7 @@ public final class MiMoBroker {
         out.putString(MiMoProtocol.KEY_ID, job.id);
         out.putString(MiMoProtocol.KEY_STATE, job.state);
         if (job.result != null) out.putString(MiMoProtocol.KEY_RESULT, job.result);
+        if (MiMoProtocol.isDeadlineFailure(job.error)) out.putBoolean(MiMoProtocol.STATUS_RETRY, true);
         if (job.error != null) out.putString(MiMoProtocol.KEY_ERROR, job.error);
         if (job.worker != null) out.putString(MiMoProtocol.KEY_WORKER, job.worker);
         out.putInt(MiMoProtocol.KEY_ATTEMPTS, job.attempts);
@@ -715,6 +684,12 @@ public final class MiMoBroker {
         Bundle out = new Bundle();
         out.putBoolean(MiMoProtocol.KEY_OK, true);
         return out;
+    }
+
+    private static Bundle retryableError(String message) {
+        Bundle reply = error(message);
+        reply.putBoolean(MiMoProtocol.STATUS_RETRY, true);
+        return reply;
     }
 
     private static Bundle error(String message) {

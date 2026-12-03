@@ -133,6 +133,15 @@ public final class MiMoWorkerContractTest {
         require("state retires only after broker and vendor are terminal",
                 MiMoWorker.canRetire(active));
 
+        require("current and legacy deadline failures retain bounded retry",
+                MiMoProtocol.isDeadlineFailure("request timed out")
+                        && MiMoProtocol.isDeadlineFailure("请求截止时间已过")
+                        && MiMoProtocol.isDeadlineFailure("请求超过截止时间"));
+        require("other terminal failures do not schedule a deadline retry",
+                !MiMoProtocol.isDeadlineFailure("request json too large")
+                        && !MiMoProtocol.isDeadlineFailure("worker retry limit exceeded")
+                        && !MiMoProtocol.isDeadlineFailure(null));
+
         System.out.println("OK assertions=" + assertions);
     }
 

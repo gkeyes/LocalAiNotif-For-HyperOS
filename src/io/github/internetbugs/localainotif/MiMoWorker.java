@@ -177,7 +177,7 @@ final class MiMoWorker {
             Log.i(TAG, "Claimed MiMo request " + state.id);
             scheduleDeadline(state);
             if (deadlineExpired(state, System.currentTimeMillis())) {
-                enterDrain(state, "请求截止时间已过");
+                enterDrain(state, MiMoProtocol.DEADLINE_ERROR);
                 return;
             }
             beginInit(state);
@@ -310,7 +310,7 @@ final class MiMoWorker {
     private void onInitChange(RequestState state, InitSnapshot snapshot) {
         if (!owns(state) || state.vendorPhase != PHASE_INIT) return;
         if (deadlineExpired(state, System.currentTimeMillis()) && !state.draining) {
-            enterDrain(state, "请求超过截止时间");
+            enterDrain(state, MiMoProtocol.DEADLINE_ERROR);
         }
         if (snapshot.complete) state.vendorInFlight = false;
         if (state.draining) {
@@ -338,7 +338,7 @@ final class MiMoWorker {
         handler.post(() -> {
             if (!owns(state)) return;
             if (deadlineExpired(state, System.currentTimeMillis())) {
-                enterDrain(state, "请求超过截止时间");
+                enterDrain(state, MiMoProtocol.DEADLINE_ERROR);
                 return;
             }
             try {
@@ -420,7 +420,7 @@ final class MiMoWorker {
         if (!owns(state) || state.vendorPhase != PHASE_CHAT) return;
         long now = System.currentTimeMillis();
         if (deadlineExpired(state, now) && !state.draining) {
-            enterDrain(state, "请求超过截止时间");
+            enterDrain(state, MiMoProtocol.DEADLINE_ERROR);
         }
         if (snapshot.complete) state.vendorInFlight = false;
         if (state.draining) {
@@ -520,7 +520,7 @@ final class MiMoWorker {
     private void renew(RequestState state) {
         if (!owns(state) || state.brokerTerminalSettled) return;
         if (deadlineExpired(state, System.currentTimeMillis())) {
-            enterDrain(state, "请求超过截止时间");
+            enterDrain(state, MiMoProtocol.DEADLINE_ERROR);
             return;
         }
         long nextDelay = ACTIVE_RENEW_MS;
@@ -563,7 +563,7 @@ final class MiMoWorker {
         settings = null;
         aiHost = null;
         detachExpiredVendor(state);
-        enterDrain(state, "请求超过截止时间");
+        enterDrain(state, MiMoProtocol.DEADLINE_ERROR);
         if (owns(state)) {
             // The lease has expired even if the broker is temporarily unreachable.
             state.brokerTerminalSettled = true;
@@ -609,7 +609,6 @@ final class MiMoWorker {
     }
 
     static void detachExpiredVendor(RequestState state) {
-        discardOutput(state);
         state.vendorInFlight = false;
     }
 
