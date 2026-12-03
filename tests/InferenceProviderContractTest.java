@@ -19,6 +19,14 @@ public final class InferenceProviderContractTest {
             throw new AssertionError("Personal engine and MNN hardware preferences must be independent");
         }
 
+        require("short IPC logs are unchanged", "hello".equals(DiagnosticLog.ipcTail("hello")));
+        String marker = "... (truncated) ...\n";
+        String large = "a".repeat(1000 + marker.length() - 1) + "😀"
+                + "z".repeat(32 * 1024 - marker.length() - 1);
+        String tail = DiagnosticLog.ipcTail(large);
+        require("large IPC logs keep a bounded tail without splitting a surrogate pair",
+                tail.length() <= 32 * 1024 && tail.startsWith(marker + "z") && tail.endsWith("zzz"));
+
         String title = "登录验证更新";
         String body = "旧验证码123456已失效，新验证码839201，10分钟内有效，请使用新验证码完成登录。";
         require("latest verification code is accepted",

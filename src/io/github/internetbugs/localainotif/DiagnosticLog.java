@@ -334,6 +334,16 @@ final class DiagnosticLog {
         executor.execute(() -> pushSnapshotToProvider(callCtx, requestId, label, snap));
     }
 
+    // A finish reply may carry eight process reports plus three local sections.
+    static String ipcTail(String text) {
+        int limit = 32 * 1024;
+        if (text.length() <= limit) return text;
+        String marker = "... (truncated) ...\n";
+        int start = text.length() - limit + marker.length();
+        if (Character.isLowSurrogate(text.charAt(start))) start++;
+        return marker + text.substring(start);
+    }
+
     private static void pushSnapshotToProvider(Context ctx, String requestId, String processLabel, Snapshot snap) {
         Uri uri = Uri.parse("content://" + Config.AUTHORITY);
         Bundle payload = new Bundle();
@@ -342,7 +352,7 @@ final class DiagnosticLog {
         payload.putInt(Config.KEY_LOG_PID, snap.pid);
         payload.putInt(Config.KEY_LOG_ENTRIES, snap.entryCount);
         payload.putInt(Config.KEY_LOG_DROPPED, snap.droppedCount);
-        payload.putString(Config.KEY_LOG_TEXT, snap.text);
+        payload.putString(Config.KEY_LOG_TEXT, ipcTail(snap.text));
         for (int attempt = 0; attempt < 2; attempt++) {
             try {
                 Bundle reply = ctx.getContentResolver().call(

@@ -442,7 +442,7 @@ public final class MiMoBroker {
     private void enforceAiServiceCaller() {
         int callingUid = Binder.getCallingUid();
         int expectedUid = aiServiceUid;
-        if (expectedUid < 0) {
+        if (expectedUid < 0 || expectedUid != callingUid) {
             expectedUid = resolveAiServiceUid();
             aiServiceUid = expectedUid;
         }

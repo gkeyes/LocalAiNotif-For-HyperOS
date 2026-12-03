@@ -188,7 +188,7 @@ public final class InferenceProvider extends ContentProvider {
     private volatile int mSystemHookVersionCode;
     private volatile String mSystemHookFramework = "";
     private static final long LOG_EXPORT_TTL_MS = 15_000L;
-    private static final int MAX_REPORTED_LOG_CHARS = 256 * 1024;
+
     private static final int MAX_EXPORT_PROCESSES = 8;
     private final Object mLogExportLock = new Object();
     private String mActiveLogExportId;
@@ -710,7 +710,8 @@ public final class InferenceProvider extends ContentProvider {
             try {
                 context.sendBroadcast(new Intent(Config.ACTION_HOOK_STATE_CHANGED)
                         .setPackage(context.getPackageName()));
-            } catch (Throwable ignored) {
+            } catch (RuntimeException failure) {
+                DiagnosticLog.w(TAG, "Could not notify module of hook state", failure);
             }
         }
         Bundle out = new Bundle();
@@ -742,6 +743,14 @@ public final class InferenceProvider extends ContentProvider {
             mActiveLogExportExpiryMs = SystemClock.elapsedRealtime() + LOG_EXPORT_TTL_MS;
             mExportedProcessLogs.clear();
         }
+        mIdleScheduler.schedule(() -> {
+            synchronized (mLogExportLock) {
+                if (requestId.equals(mActiveLogExportId)) {
+                    mActiveLogExportId = null;
+                    mExportedProcessLogs.clear();
+                }
+            }
+        }, LOG_EXPORT_TTL_MS, TimeUnit.MILLISECONDS);
         Bundle out = new Bundle();
         out.putString(OUT_STATUS, STATUS_OK);
         out.putString(Config.KEY_LOG_REQUEST_ID, requestId);
@@ -756,15 +765,12 @@ public final class InferenceProvider extends ContentProvider {
         if (extras == null) return error("missing log payload");
         String requestId = extras.getString(Config.KEY_LOG_REQUEST_ID);
         String processLabel = extras.getString(Config.KEY_LOG_PROCESS, arg);
-        if (requestId == null || requestId.isEmpty() || processLabel == null || processLabel.isEmpty()) {
+        if (requestId == null || requestId.isEmpty() || processLabel == null || processLabel.isEmpty() || processLabel.length() > 256) {
             return error("invalid log report");
         }
         String text = extras.getString(Config.KEY_LOG_TEXT, "");
         if (text == null) text = "";
-        if (text.length() > MAX_REPORTED_LOG_CHARS) {
-            text = "... (truncated) ...\n" + text.substring(text.length() - MAX_REPORTED_LOG_CHARS);
-        }
-        text = DiagnosticLog.sanitizeText(text);
+        text = DiagnosticLog.ipcTail(DiagnosticLog.sanitizeText(DiagnosticLog.ipcTail(text)));
 
         Bundle copy = new Bundle();
         copy.putString(Config.KEY_LOG_PROCESS, processLabel);
@@ -775,7 +781,7 @@ public final class InferenceProvider extends ContentProvider {
 
         synchronized (mLogExportLock) {
             long now = SystemClock.elapsedRealtime();
-            if (!requestId.equals(mActiveLogExportId) || now > mActiveLogExportExpiryMs) {
+            if (!requestId.equals(mActiveLogExportId) || now >= mActiveLogExportExpiryMs) {
                 return error("expired log export session");
             }
             if (!mExportedProcessLogs.containsKey(processLabel)
@@ -793,7 +799,8 @@ public final class InferenceProvider extends ContentProvider {
         requireModuleCaller("Only the module can finish log export");
         Bundle processReports = new Bundle();
         synchronized (mLogExportLock) {
-            if (requestId != null && requestId.equals(mActiveLogExportId)) {
+            if (requestId != null && requestId.equals(mActiveLogExportId)
+                    && SystemClock.elapsedRealtime() < mActiveLogExportExpiryMs) {
                 for (Map.Entry<String, Bundle> entry : mExportedProcessLogs.entrySet()) {
                     processReports.putBundle(entry.getKey(), entry.getValue());
                 }
@@ -804,7 +811,7 @@ public final class InferenceProvider extends ContentProvider {
         }
         Context context = getContext();
         String fileLogs = context != null
-                ? DiagnosticLog.readPersistedLogs(context, "inference.log", MAX_REPORTED_LOG_CHARS)
+                ? DiagnosticLog.readPersistedLogs(context, "inference.log", 256 * 1024)
                 : "";
         DiagnosticLog.Snapshot ringSnap = DiagnosticLog.snapshot();
 
@@ -812,11 +819,11 @@ public final class InferenceProvider extends ContentProvider {
         out.putString(OUT_STATUS, STATUS_OK);
         out.putInt(Config.KEY_INFERENCE_PID, Process.myPid());
         out.putBundle(Config.KEY_PROCESS_LOG_BUNDLE, processReports);
-        out.putString(Config.KEY_INFERENCE_FILE_LOGS, fileLogs);
-        out.putString(Config.KEY_INFERENCE_RING_LOGS, ringSnap.text);
+        out.putString(Config.KEY_INFERENCE_FILE_LOGS, DiagnosticLog.ipcTail(fileLogs));
+        out.putString(Config.KEY_INFERENCE_RING_LOGS, DiagnosticLog.ipcTail(ringSnap.text));
         out.putInt(Config.KEY_LOG_ENTRIES, ringSnap.entryCount);
         out.putInt(Config.KEY_LOG_DROPPED, ringSnap.droppedCount);
-        out.putString(Config.KEY_INFERENCE_DIAGNOSTICS, buildInferenceDiagnosticsSummary());
+        out.putString(Config.KEY_INFERENCE_DIAGNOSTICS, DiagnosticLog.ipcTail(buildInferenceDiagnosticsSummary()));
         return out;
     }
 
@@ -1827,6 +1834,7 @@ public final class InferenceProvider extends ContentProvider {
             synchronized (mLoadLock) {
                 closeQuietly(closing);
             }
+            if (LlmEngine.isNativeWedged()) return;
             DiagnosticLog.i(TAG, "Idle timeout (" + TimeUnit.MILLISECONDS.toSeconds(IDLE_UNLOAD_DELAY_MS)
                     + "s) reached; unloaded MNN engine");
             notifyEngineStateChanged();
@@ -1853,11 +1861,16 @@ public final class InferenceProvider extends ContentProvider {
         }
     }
 
-    private static void closeQuietly(LlmEngine engine) {
+    private void closeQuietly(LlmEngine engine) {
         if (engine == null) return;
         try {
             engine.close();
-        } catch (Throwable ignored) {
+        } catch (RuntimeException failure) {
+            DiagnosticLog.w(TAG, "MNN close failed", failure);
+        } finally {
+            if (LlmEngine.isNativeWedged() && isMnnBackend()) {
+                scheduleWedgedProcessRestart("engine_close", 80L);
+            }
         }
     }
 

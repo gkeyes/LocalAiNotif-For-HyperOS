@@ -10,7 +10,6 @@ import android.os.Looper;
 import android.service.quicksettings.Tile;
 import android.service.quicksettings.TileService;
 
-import java.io.File;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -28,11 +27,15 @@ public final class ReduceInterruptionsTileService extends TileService {
     private volatile boolean modelReady;
     private volatile boolean busy;
     private boolean receiverRegistered;
+    private boolean stateKnown;
+    private long stateRevision;
 
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (!ReduceInterruptions.ACTION_STATE_CHANGED.equals(intent.getAction())) return;
+            stateKnown = true;
+            stateRevision++;
             active = intent.getBooleanExtra(ReduceInterruptions.EXTRA_ACTIVE, false);
             lockScreenOnly = intent.getBooleanExtra(
                     ReduceInterruptions.EXTRA_LOCK_SCREEN_ONLY, Config.DEFAULT_REDUCE_LOCK_SCREEN_ONLY);
@@ -52,7 +55,7 @@ public final class ReduceInterruptionsTileService extends TileService {
         if (!receiverRegistered) {
             registerReceiver(stateReceiver,
                     new IntentFilter(ReduceInterruptions.ACTION_STATE_CHANGED),
-                    Context.RECEIVER_EXPORTED);
+                    Context.RECEIVER_NOT_EXPORTED);
             receiverRegistered = true;
         }
         renderTile();
@@ -68,13 +71,16 @@ public final class ReduceInterruptionsTileService extends TileService {
             }
             receiverRegistered = false;
         }
+        stateKnown = false;
+        stateRevision++;
         super.onStopListening();
     }
 
     @Override
     public void onClick() {
         super.onClick();
-        if (busy) return;
+        if (busy || !stateKnown) return;
+        long revision = ++stateRevision;
         boolean target = !active;
         busy = true;
         active = target;
@@ -84,6 +90,10 @@ public final class ReduceInterruptionsTileService extends TileService {
             input.putBoolean(Config.KEY_REDUCE_ENABLED, target);
             Bundle finalResult = HyperSettingsUi.callSetConfig(this, input);
             mainHandler.post(() -> {
+                if (stateRevision != revision) {
+                    busy = false;
+                    return;
+                }
                 if (finalResult != null) {
                     applyConfig(finalResult);
                 } else {
@@ -102,6 +112,7 @@ public final class ReduceInterruptionsTileService extends TileService {
     }
 
     private void refreshFromProvider() {
+        long revision = stateRevision;
         executor.execute(() -> {
             Bundle cfg = null;
             try {
@@ -110,6 +121,13 @@ public final class ReduceInterruptionsTileService extends TileService {
             }
             Bundle finalCfg = cfg;
             mainHandler.post(() -> {
+                if (revision != stateRevision) {
+                    if (finalCfg != null && stateKnown) {
+                        modelReady = finalCfg.getBoolean(Config.KEY_MODEL_READY);
+                        renderTile();
+                    }
+                    return;
+                }
                 if (finalCfg != null) {
                     applyConfig(finalCfg);
                 } else {
@@ -120,12 +138,11 @@ public final class ReduceInterruptionsTileService extends TileService {
     }
 
     private void applyConfig(Bundle cfg) {
+        stateKnown = true;
         active = cfg.getBoolean(Config.KEY_REDUCE_ENABLED, Config.DEFAULT_REDUCE_ENABLED);
         lockScreenOnly = cfg.getBoolean(
                 Config.KEY_REDUCE_LOCK_SCREEN_ONLY, Config.DEFAULT_REDUCE_LOCK_SCREEN_ONLY);
-        String modelPath = cfg.getString(Config.KEY_MODEL_PATH, Config.DEFAULT_MODEL_PATH);
-        modelReady = cfg.getBoolean(Config.KEY_MODEL_READY,
-                ModelCatalog.isModelDirValid(new File(modelPath)));
+        modelReady = cfg.getBoolean(Config.KEY_MODEL_READY);
         renderTile();
     }
 
@@ -134,7 +151,7 @@ public final class ReduceInterruptionsTileService extends TileService {
         if (tile == null) return;
         tile.setLabel("减少干扰");
         tile.setIcon(ReduceInterruptions.createTileIcon(this));
-        tile.setState(active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
+        tile.setState(!stateKnown ? Tile.STATE_UNAVAILABLE : active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         if (!modelReady) {
             tile.setSubtitle(active ? "未下载模型，当前等同勿扰" : "未下载模型");
         } else if (active) {
