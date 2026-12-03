@@ -82,7 +82,7 @@ public final class Config {
     public static final String KEY_GLOW_STYLE = "glow_style";
     public static final String GLOW_STYLE_XIAOAI = "xiaoai";
     public static final String GLOW_STYLE_NEBULA = "nebula";
-    static final String GLOW_STYLE_INK = "ink_shimmer";
+    static final String KEY_INK_SHIMMER = "ink_shimmer";
     public static final String DEFAULT_GLOW_STYLE = GLOW_STYLE_XIAOAI;
     public static final String ACTION_GLOW_STYLE_CHANGED = "io.github.internetbugs.localainotif.GLOW_STYLE_CHANGED";
     public static final String EXTRA_FROM_SYSTEM_SETTINGS = "localai_from_system_settings";
@@ -136,7 +136,6 @@ public final class Config {
     }
 
     static String sanitizeGlowStyle(String raw) {
-        if (GLOW_STYLE_INK.equals(raw)) return raw;
         return GLOW_STYLE_NEBULA.equals(raw) ? GLOW_STYLE_NEBULA : GLOW_STYLE_XIAOAI;
     }
 

@@ -256,7 +256,8 @@ final class GlowStyle {
             + "    return half4(rgb, 1.0);\n"
             + "}\n";
 
-    private static volatile String sStyle = Config.DEFAULT_GLOW_STYLE;
+    static volatile boolean inkShimmer;
+    private static volatile boolean sXiaoAi = Config.isXiaoAiGlow(Config.DEFAULT_GLOW_STYLE);
     private static final AtomicBoolean sSystemUiInitialized = new AtomicBoolean(false);
     private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
     private static final Executor sIoExecutor = Executors.newSingleThreadExecutor();
@@ -265,22 +266,24 @@ final class GlowStyle {
     private GlowStyle() {}
 
     static boolean isXiaoAi() {
-        return Config.isXiaoAiGlow(sStyle);
+        return sXiaoAi;
     }
 
     static String currentKey() {
-        return sStyle;
+        return sXiaoAi ? Config.GLOW_STYLE_XIAOAI : Config.GLOW_STYLE_NEBULA;
     }
 
     static String displayLabel(String styleKey) {
-        if (Config.GLOW_STYLE_INK.equals(styleKey)) return "字面反光";
         return Config.isXiaoAiGlow(styleKey) ? "超级小爱流光" : "星云极光";
     }
 
     static void setCurrent(String styleKey) {
-        String normalized = Config.sanitizeGlowStyle(styleKey);
-        if (normalized.equals(sStyle)) return;
-        sStyle = normalized;
+        setCurrent(Config.isXiaoAiGlow(styleKey));
+    }
+
+    static void setCurrent(boolean xiaoAi) {
+        if (sXiaoAi == xiaoAi) return;
+        sXiaoAi = xiaoAi;
         notifyListenersOnMain();
     }
 
@@ -344,6 +347,9 @@ final class GlowStyle {
                 @Override
                 public void onReceive(Context ctx, Intent intent) {
                     if (intent == null) return;
+                    if (intent.hasExtra(Config.KEY_INK_SHIMMER)) {
+                        inkShimmer = intent.getBooleanExtra(Config.KEY_INK_SHIMMER, false);
+                    }
                     String raw = intent.getStringExtra(Config.KEY_GLOW_STYLE);
                     if (raw != null) {
                         DiagnosticLog.i(TAG, "Live glow style switched to: " + raw);
@@ -359,6 +365,7 @@ final class GlowStyle {
             try {
                 Bundle cfg = ModuleMain.callProvider(receiverCtx, "get_config", null);
                 if (cfg != null && cfg.containsKey(Config.KEY_GLOW_STYLE)) {
+                    inkShimmer = cfg.getBoolean(Config.KEY_INK_SHIMMER);
                     String raw = cfg.getString(Config.KEY_GLOW_STYLE, Config.DEFAULT_GLOW_STYLE);
                     DiagnosticLog.i(TAG, "Loaded initial glow style: " + raw);
                     setCurrent(raw);

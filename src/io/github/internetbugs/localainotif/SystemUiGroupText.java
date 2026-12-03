@@ -1720,7 +1720,7 @@ final class SystemUiGroupText {
             boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
 
             if (thinkingMode) {
-                if (Config.GLOW_STYLE_INK.equals(GlowStyle.currentKey())) {
+                if (GlowStyle.inkShimmer) {
                     getLocationInWindow(origin);
                     for (int i = 0; i < inkRows.size(); i++) {
                         TextView row = inkRows.get(i).get();

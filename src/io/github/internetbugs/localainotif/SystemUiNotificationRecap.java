@@ -1034,7 +1034,7 @@ final class SystemUiNotificationRecap {
         @Override
         public void draw(Canvas canvas) {
             android.graphics.Rect b = getBounds();
-            if (Config.GLOW_STYLE_INK.equals(GlowStyle.currentKey())) {
+            if (GlowStyle.inkShimmer) {
                 TextView body = bodyRef == null ? null : bodyRef.get();
                 if (body != null) ink.draw(canvas, body, phase, fadeAlpha, darkSurface);
                 return;

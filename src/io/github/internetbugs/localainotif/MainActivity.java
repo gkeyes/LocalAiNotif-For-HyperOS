@@ -80,6 +80,8 @@ public final class MainActivity extends Activity implements ModelDownloadManager
     private boolean mGlowStyleBusy;
     private int mRecapMinLength = Config.DEFAULT_RECAP_MIN_LENGTH;
     private String mInferenceBackend = Config.DEFAULT_INFERENCE_BACKEND;
+    private HyperSettingsUi.NavRowParts inkRow;
+    private boolean inkActive, inkBusy;
     private String mGlowStyle = Config.DEFAULT_GLOW_STYLE;
     private boolean mEngineReceiverRegistered;
     private boolean mReduceReceiverRegistered;
@@ -580,6 +582,11 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         otherCard.addView(mGlowStyleRow.row);
         otherCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
 
+        inkRow = HyperSettingsUi.createDropdownRow(this, mPalette, "摘要文字动效",
+                "生成分组摘要和单条概括时显示", "默认扫光", false, false);
+        inkRow.row.setOnClickListener(v -> showInkMenu());
+        otherCard.addView(inkRow.row);
+        otherCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
         HyperSettingsUi.NavRowParts aboutRow = HyperSettingsUi.createNavRow(
                 this,
                 mPalette,
@@ -993,21 +1000,36 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         mMnnBackendRow.summary.setVisibility(View.VISIBLE);
     }
 
+    private void showInkMenu() {
+        if (inkBusy) return;
+        List<HyperSettingsUi.ChoiceItem> items = Arrays.asList(
+                new HyperSettingsUi.ChoiceItem("默认扫光", "沿用当前光效风格"),
+                new HyperSettingsUi.ChoiceItem("字面反光", "小爱四色柔光沿原文字形掠过"));
+        HyperSettingsUi.showChoiceMenu(this, mPalette, inkRow.row, items, inkActive ? 1 : 0, index -> {
+            if (inkBusy || (index == 1) == inkActive) return;
+            inkBusy = true;
+            Bundle input = new Bundle();
+            input.putBoolean(Config.KEY_INK_SHIMMER, index == 1);
+            HyperSettingsUi.saveConfigAsync(this, OPTION_IO, null, input, result -> {
+                inkBusy = false;
+                applyConfigBundle(result, true);
+            }, () -> inkBusy = false, "无法保存摘要文字动效");
+        });
+    }
+
     private void showGlowStyleMenu() {
         if (mGlowStyleBusy || mGlowStyleRow == null) return;
-        String[] styles = {Config.GLOW_STYLE_XIAOAI, Config.GLOW_STYLE_NEBULA, Config.GLOW_STYLE_INK};
-        int selected = Arrays.asList(styles).indexOf(mGlowStyle);
+        int selected = Config.isXiaoAiGlow(mGlowStyle) ? 0 : 1;
         List<HyperSettingsUi.ChoiceItem> items = Arrays.asList(
                 new HyperSettingsUi.ChoiceItem(
                         "超级小爱流光",
                         "暖橙、粉红与电光紫蓝霓虹光效"),
                 new HyperSettingsUi.ChoiceItem(
                         "星云极光",
-                        "经典天青、晴空蓝与冰紫液态玻璃"),
-                new HyperSettingsUi.ChoiceItem("字面反光", "等待摘要时，一束柔光沿原文字形掠过")
+                        "经典天青、晴空蓝与冰紫液态玻璃")
         );
         HyperSettingsUi.showChoiceMenu(this, mPalette, mGlowStyleRow.row, items, selected, index -> {
-            String target = styles[index];
+            String target = index == 0 ? Config.GLOW_STYLE_XIAOAI : Config.GLOW_STYLE_NEBULA;
             if (target.equals(mGlowStyle)) return;
             String previous = mGlowStyle;
             setGlowStyleVisual(target, true);
@@ -1301,6 +1323,10 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                     Config.KEY_MNN_BACKEND, Config.DEFAULT_MNN_BACKEND));
         } else {
             renderMnnBackendSubtitle();
+        }
+        if (!inkBusy && inkRow != null) {
+            inkActive = config.getBoolean(Config.KEY_INK_SHIMMER);
+            inkRow.value.setText(inkActive ? "字面反光" : "默认扫光");
         }
         if (!mGlowStyleBusy) {
             String glowStyle = Config.sanitizeGlowStyle(

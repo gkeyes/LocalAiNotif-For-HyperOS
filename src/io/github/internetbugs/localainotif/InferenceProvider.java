@@ -374,6 +374,8 @@ public final class InferenceProvider extends ContentProvider {
         out.putBoolean(Config.KEY_HEXAGON_SUPPORTED, !mimoBackend && LlmEngine.hasHexagonSkel(context, hexArch));
         out.putBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS, prefs.getBoolean(
                 Config.KEY_SHOW_IN_SYSTEM_SETTINGS, Config.DEFAULT_SHOW_IN_SYSTEM_SETTINGS));
+        out.putBoolean(Config.KEY_INK_SHIMMER, prefs.getBoolean(Config.KEY_INK_SHIMMER,
+                "ink_shimmer".equals(prefs.getString(Config.KEY_GLOW_STYLE, ""))));
         out.putString(Config.KEY_GLOW_STYLE, Config.sanitizeGlowStyle(
                 prefs.getString(Config.KEY_GLOW_STYLE, Config.DEFAULT_GLOW_STYLE)));
         boolean mimoReady = mimoBackend && mMiMoBroker != null && mMiMoBroker.isWorkerReady();
@@ -553,6 +555,11 @@ public final class InferenceProvider extends ContentProvider {
                     input.getBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS));
             changed = true;
         }
+        boolean inkChanged = input.containsKey(Config.KEY_INK_SHIMMER);
+        if (inkChanged) {
+            editor.putBoolean(Config.KEY_INK_SHIMMER, input.getBoolean(Config.KEY_INK_SHIMMER));
+            changed = true;
+        }
         String newGlowStyle = null;
         if (input.containsKey(Config.KEY_GLOW_STYLE)) {
             newGlowStyle = Config.sanitizeGlowStyle(input.getString(Config.KEY_GLOW_STYLE));
@@ -565,6 +572,11 @@ public final class InferenceProvider extends ContentProvider {
         }
         if (!editor.commit()) {
             return error("could not save settings");
+        }
+        if (inkChanged) {
+            context.sendBroadcast(new Intent(Config.ACTION_GLOW_STYLE_CHANGED)
+                    .setPackage("com.android.systemui")
+                    .putExtra(Config.KEY_INK_SHIMMER, input.getBoolean(Config.KEY_INK_SHIMMER)));
         }
         if (newGlowStyle != null) {
             context.sendBroadcast(new Intent(Config.ACTION_GLOW_STYLE_CHANGED)
