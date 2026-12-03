@@ -405,7 +405,7 @@ final class MiMoWorker {
             if (body != null) {
                 Object value = invoke(body, "getString",
                         new Class<?>[]{String.class, String.class}, "ans", "");
-                if (value != null) fragment = new String(value.toString());
+                if (value != null) fragment = value.toString();
                 bodyStatus = number(invoke(body, "getInt",
                         new Class<?>[]{String.class, int.class}, "status", -1));
                 bodyCode = number(invoke(body, "getInt",

@@ -5,6 +5,7 @@ import android.os.StatFs;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.nio.file.Files;
@@ -108,9 +109,14 @@ final class ModelCatalog {
 
     static boolean isNpuBodyGraph(File graph) {
         if (graph.length() != 2_603_920L) return false;
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(graph.toPath()));
-            return NPU_BODY_SHA256.equals(HexFormat.of().formatHex(digest));
+        try (InputStream input = Files.newInputStream(graph.toPath())) {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                digest.update(buffer, 0, count);
+            }
+            return NPU_BODY_SHA256.equals(HexFormat.of().formatHex(digest.digest()));
         } catch (IOException | NoSuchAlgorithmException e) {
             return false;
         }
