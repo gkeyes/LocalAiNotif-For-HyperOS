@@ -256,7 +256,7 @@ final class GlowStyle {
             + "    return half4(rgb, 1.0);\n"
             + "}\n";
 
-    private static volatile boolean sXiaoAi = Config.isXiaoAiGlow(Config.DEFAULT_GLOW_STYLE);
+    private static volatile String sStyle = Config.DEFAULT_GLOW_STYLE;
     private static final AtomicBoolean sSystemUiInitialized = new AtomicBoolean(false);
     private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
     private static final Executor sIoExecutor = Executors.newSingleThreadExecutor();
@@ -265,24 +265,22 @@ final class GlowStyle {
     private GlowStyle() {}
 
     static boolean isXiaoAi() {
-        return sXiaoAi;
+        return Config.isXiaoAiGlow(sStyle);
     }
 
     static String currentKey() {
-        return sXiaoAi ? Config.GLOW_STYLE_XIAOAI : Config.GLOW_STYLE_NEBULA;
+        return sStyle;
     }
 
     static String displayLabel(String styleKey) {
+        if (Config.GLOW_STYLE_INK.equals(styleKey)) return "字面反光";
         return Config.isXiaoAiGlow(styleKey) ? "超级小爱流光" : "星云极光";
     }
 
     static void setCurrent(String styleKey) {
-        setCurrent(Config.isXiaoAiGlow(styleKey));
-    }
-
-    static void setCurrent(boolean xiaoAi) {
-        if (sXiaoAi == xiaoAi) return;
-        sXiaoAi = xiaoAi;
+        String normalized = Config.sanitizeGlowStyle(styleKey);
+        if (normalized.equals(sStyle)) return;
+        sStyle = normalized;
         notifyListenersOnMain();
     }
 

@@ -551,8 +551,14 @@ final class SystemUiGroupText {
 
         if (resolved.mode == Mode.THINKING) {
             // Keep original single-line notifications completely readable underneath the scan wave.
+            state.view.inkRows.clear();
             for (int i = 0; i < children.size(); i++) {
-                restoreSingleLine((View) getSingleLine.invoke(children.get(i)));
+                View hybrid = (View) getSingleLine.invoke(children.get(i));
+                restoreSingleLine(hybrid);
+                if (i < slots && hybrid != null) {
+                    TextView text = activeInnerText(hybrid);
+                    if (text != null) state.view.inkRows.add(new WeakReference<>(text));
+                }
             }
             state.rawText = null;
             if (state.view.length() != 0) state.view.setText(null);
@@ -1371,6 +1377,9 @@ final class SystemUiGroupText {
                 new NebulaSummaryVisuals.WaveWashRenderer();
         private final Consumer<Canvas> superDrawer = c -> super.onDraw(c);
 
+        private final ArrayList<WeakReference<TextView>> inkRows = new ArrayList<>();
+        private final GlyphShimmer ink = new GlyphShimmer();
+        private final int[] origin = new int[2], rowPosition = new int[2];
         private boolean thinkingMode;
         private boolean darkSurface = true;
         private boolean xiaoAiStyle = GlowStyle.isXiaoAi();
@@ -1694,6 +1703,14 @@ final class SystemUiGroupText {
             super.onDetachedFromWindow();
         }
 
+        private boolean isInSameGroup(View row) {
+            ViewParent container = getParent();
+            for (ViewParent p = row.getParent(); p != null; p = p.getParent()) {
+                if (p == container) return true;
+            }
+            return false;
+        }
+
         @Override
         protected void onDraw(Canvas canvas) {
             float w = getWidth();
@@ -1703,6 +1720,20 @@ final class SystemUiGroupText {
             boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
 
             if (thinkingMode) {
+                if (Config.GLOW_STYLE_INK.equals(GlowStyle.currentKey())) {
+                    getLocationInWindow(origin);
+                    for (int i = 0; i < inkRows.size(); i++) {
+                        TextView row = inkRows.get(i).get();
+                        if (row == null || !row.isShown() || row.getWindowToken() != getWindowToken()
+                                || !isInSameGroup(row)) continue;
+                        row.getLocationInWindow(rowPosition);
+                        int save = canvas.save();
+                        canvas.translate(rowPosition[0] - origin[0], rowPosition[1] - origin[1]);
+                        ink.draw(canvas, row, thinkingPhase, thinkingFadeAlpha, darkSurface);
+                        canvas.restoreToCount(save);
+                    }
+                    return;
+                }
                 washRenderer.drawThinking(canvas, 0f, 0f, w, h, density, rtl,
                         thinkingFadeAlpha, thinkingPhase, darkSurface, xiaoAiStyle);
                 return;

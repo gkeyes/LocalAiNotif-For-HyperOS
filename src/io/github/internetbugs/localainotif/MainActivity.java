@@ -995,17 +995,19 @@ public final class MainActivity extends Activity implements ModelDownloadManager
 
     private void showGlowStyleMenu() {
         if (mGlowStyleBusy || mGlowStyleRow == null) return;
-        int selected = Config.isXiaoAiGlow(mGlowStyle) ? 0 : 1;
+        String[] styles = {Config.GLOW_STYLE_XIAOAI, Config.GLOW_STYLE_NEBULA, Config.GLOW_STYLE_INK};
+        int selected = Arrays.asList(styles).indexOf(mGlowStyle);
         List<HyperSettingsUi.ChoiceItem> items = Arrays.asList(
                 new HyperSettingsUi.ChoiceItem(
                         "超级小爱流光",
                         "暖橙、粉红与电光紫蓝霓虹光效"),
                 new HyperSettingsUi.ChoiceItem(
                         "星云极光",
-                        "经典天青、晴空蓝与冰紫液态玻璃")
+                        "经典天青、晴空蓝与冰紫液态玻璃"),
+                new HyperSettingsUi.ChoiceItem("字面反光", "等待摘要时，一束柔光沿原文字形掠过")
         );
         HyperSettingsUi.showChoiceMenu(this, mPalette, mGlowStyleRow.row, items, selected, index -> {
-            String target = index == 0 ? Config.GLOW_STYLE_XIAOAI : Config.GLOW_STYLE_NEBULA;
+            String target = styles[index];
             if (target.equals(mGlowStyle)) return;
             String previous = mGlowStyle;
             setGlowStyleVisual(target, true);

@@ -775,6 +775,7 @@ final class SystemUiNotificationRecap {
                 scanOverlay = new ScanOverlayDrawable(body.getResources().getDisplayMetrics().density);
             }
             scanOverlay.updateStyle(darkSurface, xiaoAiStyle);
+            scanOverlay.bodyRef = thinkingViewRef;
             scanOverlay.setBounds(0, 0, body.getWidth(), body.getHeight());
             body.getOverlay().remove(scanOverlay);
             body.getOverlay().add(scanOverlay);
@@ -1001,6 +1002,8 @@ final class SystemUiNotificationRecap {
     // ---------------------------------------------------------------- optical overlays
 
     private static final class ScanOverlayDrawable extends Drawable {
+        private WeakReference<TextView> bodyRef;
+        private final GlyphShimmer ink = new GlyphShimmer();
         private final float density;
         private final NebulaSummaryVisuals.WaveWashRenderer renderer =
                 new NebulaSummaryVisuals.WaveWashRenderer();
@@ -1031,6 +1034,11 @@ final class SystemUiNotificationRecap {
         @Override
         public void draw(Canvas canvas) {
             android.graphics.Rect b = getBounds();
+            if (Config.GLOW_STYLE_INK.equals(GlowStyle.currentKey())) {
+                TextView body = bodyRef == null ? null : bodyRef.get();
+                if (body != null) ink.draw(canvas, body, phase, fadeAlpha, darkSurface);
+                return;
+            }
             renderer.drawThinking(canvas, b.left, b.top, b.right, b.bottom, density, rtl,
                     fadeAlpha, phase, darkSurface, xiaoAiStyle);
         }
