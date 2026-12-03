@@ -15,17 +15,19 @@ import android.widget.TextView;
 final class GlyphShimmer {
     private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Matrix transform = new Matrix();
-    private final LinearGradient light = band(0xff9065cb, 0xffffac82);
-    private final LinearGradient dark = band(0xffc4abff, 0xffffeddb);
+    private final LinearGradient light = band(GlowStyle.XIAOAI_LIGHT_ORANGE, GlowStyle.XIAOAI_LIGHT_ROSE,
+            GlowStyle.XIAOAI_LIGHT_VIOLET, GlowStyle.XIAOAI_LIGHT_BLUE);
+    private final LinearGradient dark = band(GlowStyle.XIAOAI_DARK_ORANGE, GlowStyle.XIAOAI_DARK_ROSE,
+            GlowStyle.XIAOAI_DARK_VIOLET, GlowStyle.XIAOAI_DARK_BLUE);
 
     GlyphShimmer() {
         ink.setBlendMode(BlendMode.SRC_IN);
     }
 
-    private static LinearGradient band(int edge, int center) {
+    private static LinearGradient band(int orange, int rose, int violet, int blue) {
         return new LinearGradient(0, 0, 1, 0,
-                new int[]{edge & 0xffffff, edge, center, edge, edge & 0xffffff},
-                new float[]{0, .33f, .5f, .67f, 1}, Shader.TileMode.CLAMP);
+                new int[]{orange & 0xffffff, orange, rose, violet, blue, blue & 0xffffff},
+                new float[]{0, .19f, .39f, .61f, .81f, 1}, Shader.TileMode.CLAMP);
     }
 
     void draw(Canvas canvas, TextView view, float phase, float alpha, boolean darkSurface) {
@@ -36,7 +38,7 @@ final class GlyphShimmer {
         int bottom = view.getHeight() - view.getExtendedPaddingBottom();
         int width = right - left;
         if (width <= 0 || bottom <= top) return;
-        float bandWidth = Math.max(24 * view.getResources().getDisplayMetrics().density, width * .34f);
+        float bandWidth = Math.max(24 * view.getResources().getDisplayMetrics().density, width * .48f);
         float progress = view.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? 1f - phase : phase;
         float x = left - bandWidth + progress * (width + bandWidth);
         float start = Math.max(left, x), end = Math.min(right, x + bandWidth);
@@ -56,7 +58,7 @@ final class GlyphShimmer {
         transform.postTranslate(x, 0);
         gradient.setLocalMatrix(transform);
         ink.setShader(gradient);
-        ink.setAlpha(Math.round(220 * alpha));
+        ink.setAlpha(Math.round(245 * alpha));
         canvas.drawRect(start, top, end, bottom, ink);
         canvas.restoreToCount(layer);
         canvas.restoreToCount(save);
