@@ -344,6 +344,7 @@ public final class ModuleMain extends XposedModule {
                         DiagnosticLog.e(TAG, "Provider still restarting after max retries on '" + method + "'");
                         return null;
                     }
+                    if (MiMoProtocol.STATUS_RETRY.equals(reply.getString("status"))) return null;
                     return reply;
                 }
                 if (attempt < PROVIDER_RETRY_DELAYS_MS.length) {

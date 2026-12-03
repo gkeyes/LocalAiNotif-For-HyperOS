@@ -302,7 +302,7 @@ final class NotificationSummaries {
         }
         updateModelKeepAlive(shouldKeepModelAlive(currentSettings));
         boolean enabled = currentSettings.getBoolean(Config.KEY_PRIORITY_ENABLED, Config.DEFAULT_PRIORITY_ENABLED);
-        boolean ready = currentSettings.getBoolean(Config.KEY_MODEL_READY);
+        boolean ready = canAttemptInference(currentSettings);
         if ((enabled && !priorityEnabled) || (ready && !modelReady)) {
             attempted.clear();
             submittedItems.clear();
@@ -318,6 +318,10 @@ final class NotificationSummaries {
             if (!filter) clearPromotions();
         }
         scheduler.refresh();
+    }
+
+    private static boolean canAttemptInference(Bundle settings) {
+        return settings.getBoolean(Config.KEY_MODEL_READY) || settings.getBoolean(MiMoProtocol.KEY_CONNECTED);
     }
 
     private static boolean shouldKeepModelAlive(Bundle settings) {
@@ -727,7 +731,7 @@ final class NotificationSummaries {
             boolean canApply = !recap.isBlank()
                     && generation == recapGeneration
                     && currentSettings.getBoolean(Config.KEY_NOTIFICATION_RECAP, Config.DEFAULT_NOTIFICATION_RECAP)
-                    && currentSettings.getBoolean(Config.KEY_MODEL_READY)
+                    && canAttemptInference(currentSettings)
                     && java.util.Objects.equals(recapModelPath, currentSettings.getString(
                             Config.KEY_MODEL_PATH, Config.DEFAULT_MODEL_PATH));
             int currentMinLength = Config.sanitizeRecapMinLength(
@@ -865,7 +869,7 @@ final class NotificationSummaries {
 
     private boolean isClassifyEnabled(Bundle settings) {
         boolean reduceActive = reduceController != null && reduceController.isActive();
-        return (priorityEnabled || reduceActive) && settings != null && settings.getBoolean(Config.KEY_MODEL_READY)
+        return (priorityEnabled || reduceActive) && settings != null && canAttemptInference(settings)
                 && settings.getBoolean(Config.KEY_CLASSIFY_ENABLED, DEFAULT_CLASSIFY_ENABLED);
     }
 

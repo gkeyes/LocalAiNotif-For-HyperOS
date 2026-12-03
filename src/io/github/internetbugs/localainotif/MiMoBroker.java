@@ -61,6 +61,11 @@ public final class MiMoBroker {
     private final Semaphore synchronousWaiters = new Semaphore(MAX_SYNCHRONOUS_WAITERS, true);
     private volatile int aiServiceUid;
     private volatile long lastWorkerContactElapsedMs;
+    private volatile boolean generationVerified;
+
+    boolean isGenerationVerified() {
+        return isWorkerReady() && generationVerified;
+    }
 
     public MiMoBroker(Context value) {
         if (value == null) throw new IllegalArgumentException("context == null");
@@ -89,12 +94,25 @@ public final class MiMoBroker {
      * Dispatches one private worker call. InferenceProvider.call should route matching methods here
      * before its public inference switch. ACL enforcement remains inside this class.
      */
-    public Bundle handleWorkerCall(String method, String arg, Bundle extras) {
+    public Bundle handleWorkerCall(String method, String arg, Bundle extras, boolean enabled) {
         enforceAiServiceCaller();
+        if (!enabled && MiMoProtocol.METHOD_CLAIM.equals(method)) {
+            lastWorkerContactElapsedMs = 0L;
+            generationVerified = false;
+            Bundle reply = new Bundle();
+            reply.putBoolean(MiMoProtocol.KEY_PAUSED, true);
+            return reply;
+        }
+        if (!isWorkerReady()) generationVerified = false;
+        lastWorkerContactElapsedMs = SystemClock.elapsedRealtime();
         if (MiMoProtocol.METHOD_CLAIM.equals(method)) return claimTrusted(arg, extras);
         if (MiMoProtocol.METHOD_RENEW.equals(method)) return renewTrusted(extras);
-        if (MiMoProtocol.METHOD_COMPLETE.equals(method)) return finishTrusted(true, arg, extras);
-        if (MiMoProtocol.METHOD_FAIL.equals(method)) return finishTrusted(false, arg, extras);
+        boolean complete = MiMoProtocol.METHOD_COMPLETE.equals(method);
+        if (complete || MiMoProtocol.METHOD_FAIL.equals(method)) {
+            Bundle reply = finishTrusted(complete, arg, extras);
+            if (reply.getBoolean(MiMoProtocol.KEY_FOUND)) generationVerified = complete;
+            return reply;
+        }
         if (MiMoProtocol.METHOD_RELEASE.equals(method)) return releaseTrusted(extras);
         return error("unknown MiMo worker method");
     }
@@ -464,7 +482,6 @@ public final class MiMoBroker {
                 || !uidContainsPackage(callingUid, MiMoProtocol.AI_SERVICE_PACKAGE)) {
             throw new SecurityException("Caller is not Xiaomi AIService");
         }
-        lastWorkerContactElapsedMs = SystemClock.elapsedRealtime();
     }
 
     private int resolveAiServiceUid() {

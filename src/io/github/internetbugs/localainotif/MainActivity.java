@@ -1409,10 +1409,12 @@ public final class MainActivity extends Activity implements ModelDownloadManager
             mModelRow.statusDot.setColor(ready ? mPalette.statusReady : mPalette.statusWarn);
             mModelRow.value.setVisibility(View.VISIBLE);
             mModelRow.value.setTextColor(ready ? mPalette.textSecondary : mPalette.accent);
-            mModelRow.value.setText(ready ? "可用" : "待连接");
+            boolean connected = mLastConfig != null && mLastConfig.getBoolean(MiMoProtocol.KEY_CONNECTED);
+            mModelRow.value.setText(ready ? "已验证" : connected ? "已连接" : "待连接");
             mModelRow.summary.setVisibility(View.VISIBLE);
             mModelRow.summary.setText(ready
-                    ? "使用 HyperOS 内置小米 MiMo，无需下载模型。"
+                    ? "系统 MiMo 已成功返回推理结果。"
+                    : connected ? "服务已连接，等待通知推理成功以验证模型。"
                     : "正在等待系统 MiMo 服务就绪，无需下载 MNN 模型。");
             return;
         }

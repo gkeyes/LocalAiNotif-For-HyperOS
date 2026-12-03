@@ -124,7 +124,12 @@ public final class MiMoWorkerContractTest {
         require("lost lease discards output and pauses while vendor is active",
                 active.draining && active.answer.length() == 0 && !MiMoWorker.canRetire(active)
                         && !MiMoWorker.shouldApplyOutput(active, active, 999L));
-        active.vendorInFlight = false;
+        MiMoWorker.detachExpiredVendor(active);
+        require("missing vendor terminal cannot strand the queue past the deadline",
+                MiMoWorker.canRetire(active));
+        require("late vendor data cannot enter the next notification",
+                !MiMoWorker.shouldApplyOutput(stale, active, 900L)
+                        && MiMoWorker.shouldApplyOutput(stale, stale, 900L));
         require("state retires only after broker and vendor are terminal",
                 MiMoWorker.canRetire(active));
 

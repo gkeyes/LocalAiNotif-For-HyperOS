@@ -1,6 +1,9 @@
 package io.github.internetbugs.localainotif;
 
 import android.app.Application;
+import android.content.BroadcastReceiver;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.Context;
 import android.net.Uri;
 import android.os.Bundle;
@@ -64,6 +67,7 @@ final class MiMoWorker {
     private final ClassLoader appLoader;
     private final Handler handler;
     private final Uri brokerUri;
+    private final Runnable pollTask = this::poll;
     private Context context;
     private RequestState current;
     private Object kit;
@@ -102,6 +106,13 @@ final class MiMoWorker {
         }
         Context app = found.getApplicationContext();
         context = app != null ? app : found;
+        context.registerReceiver(new BroadcastReceiver() {
+            @Override public void onReceive(Context receiverContext, Intent intent) {
+                if (MiMoProtocol.AUTHORITY.equals(getSentFromPackage() + ".provider")) {
+                    schedulePoll(0L);
+                }
+            }
+        }, new IntentFilter(MiMoProtocol.ACTION_RECHECK), null, handler, Context.RECEIVER_EXPORTED);
         Log.i(TAG, "AIService MiMo worker started");
         schedulePoll(0L);
     }
@@ -120,7 +131,8 @@ final class MiMoWorker {
     }
 
     private void schedulePoll(long delayMs) {
-        handler.postDelayed(this::poll, delayMs);
+        handler.removeCallbacks(pollTask);
+        handler.postDelayed(pollTask, delayMs);
     }
 
     private void scheduleIdlePoll() {
@@ -140,6 +152,7 @@ final class MiMoWorker {
             request.putString(MiMoProtocol.KEY_WORKER, WORKER);
             request.putLong(MiMoProtocol.KEY_LEASE_MS, LEASE_MS);
             Bundle claim = brokerCall(MiMoProtocol.METHOD_CLAIM, null, request);
+            if (claim != null && claim.getBoolean(MiMoProtocol.KEY_PAUSED)) return;
             if (claim == null || !claim.getBoolean(MiMoProtocol.KEY_OK, false)) {
                 scheduleIdlePoll();
                 return;
@@ -162,13 +175,13 @@ final class MiMoWorker {
                     parseGenerationOptions(requestJson), deadlineAt);
             current = state;
             Log.i(TAG, "Claimed MiMo request " + state.id);
+            scheduleDeadline(state);
             if (deadlineExpired(state, System.currentTimeMillis())) {
                 enterDrain(state, "请求截止时间已过");
                 return;
             }
             beginInit(state);
             scheduleRenew(state, ACTIVE_RENEW_MS);
-            scheduleDeadline(state);
         } catch (Throwable t) {
             logErrorRateLimited("Broker poll or LLMKit submission failed", t);
             RequestState state = current;
@@ -195,8 +208,8 @@ final class MiMoWorker {
         state.initCallback = callback;
         invoke(initTask, "setCallback$llm_release", new Class<?>[]{callbackClass}, callback);
         state.vendorPhase = PHASE_INIT;
-        state.vendorInFlight = true;
         invoke(kit, "init", new Class<?>[]{cls("com.xiaomi.taiyi.sdk.llm.data.LLMTask")}, initTask);
+        state.vendorInFlight = true;
         Log.i(TAG, "LLMKit init submitted for " + state.id);
     }
 
@@ -371,10 +384,10 @@ final class MiMoWorker {
         Object callback = newCallback(state, false, callbackClass);
         state.chatCallback = callback;
         state.vendorPhase = PHASE_CHAT;
-        state.vendorInFlight = true;
         invoke(kit, "postChat", new Class<?>[]{requestClass, callbackClass,
                         cls("com.xiaomi.taiyi.sdk.llm.data.LLMSettings")},
                 chat, callback, settings);
+        state.vendorInFlight = true;
         Log.i(TAG, "LLMKit postChat submitted for " + state.id);
     }
 
@@ -544,7 +557,18 @@ final class MiMoWorker {
             handler.postDelayed(() -> enforceDeadline(state), remaining);
             return;
         }
+        // The SDK may never send a terminal callback. Detach the expired session;
+        // callbacks retain the old RequestState and cannot mutate its successor.
+        kit = null;
+        settings = null;
+        aiHost = null;
+        detachExpiredVendor(state);
         enterDrain(state, "请求超过截止时间");
+        if (owns(state)) {
+            // The lease has expired even if the broker is temporarily unreachable.
+            state.brokerTerminalSettled = true;
+            maybeRetire(state);
+        }
     }
 
     private void enterDrain(RequestState state, String reason) {
@@ -582,6 +606,11 @@ final class MiMoWorker {
             long nowMs) {
         return currentState != null && currentState == callbackState && !callbackState.closed
                 && !callbackState.draining && !deadlineExpired(callbackState, nowMs);
+    }
+
+    static void detachExpiredVendor(RequestState state) {
+        discardOutput(state);
+        state.vendorInFlight = false;
     }
 
     static boolean canRetire(RequestState state) {

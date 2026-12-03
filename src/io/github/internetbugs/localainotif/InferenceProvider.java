@@ -250,7 +250,9 @@ public final class InferenceProvider extends ContentProvider {
         MiMoBroker broker = mMiMoBroker;
         if (broker != null && broker.handles(method)) {
             boolean wasReady = broker.isWorkerReady();
-            Bundle result = broker.handleWorkerCall(method, arg, extras);
+            boolean wasVerified = broker.isGenerationVerified();
+            Bundle result = broker.handleWorkerCall(method, arg, extras, !isMnnBackend());
+            if (wasVerified != broker.isGenerationVerified()) notifyEngineStateChanged();
             if (!wasReady && broker.isWorkerReady()) notifyMiMoWorkerReady();
             return result;
         }
@@ -380,8 +382,10 @@ public final class InferenceProvider extends ContentProvider {
                 prefs.getString(Config.KEY_GLOW_STYLE, Config.DEFAULT_GLOW_STYLE)));
         boolean mimoReady = mimoBackend && mMiMoBroker != null && mMiMoBroker.isWorkerReady();
         if (mimoBackend && mMiMoBroker != null && !mimoReady) wakeMiMoWorker();
+        out.putBoolean(MiMoProtocol.KEY_CONNECTED, mimoReady);
+        boolean verified = mimoReady && mMiMoBroker.isGenerationVerified();
         out.putBoolean(Config.KEY_MODEL_READY, mimoBackend
-                ? mimoReady : ModelCatalog.isModelDirValid(new File(modelPath)));
+                ? verified : ModelCatalog.isModelDirValid(new File(modelPath)));
         out.putBoolean(Config.KEY_SYSTEM_HOOK_ACTIVE, mLastSystemServerContactMs > 0L);
         out.putInt(Config.KEY_SYSTEM_HOOK_VERSION_CODE, mSystemHookVersionCode);
         out.putString(Config.KEY_SYSTEM_HOOK_FRAMEWORK, mSystemHookFramework);
@@ -394,7 +398,7 @@ public final class InferenceProvider extends ContentProvider {
                 autoTargetsHexagon = mEngine.autoTargetsHexagon();
             }
             out.putBoolean(Config.KEY_ENGINE_LOADED,
-                    mimoBackend ? mimoReady : mEngine != null && mEngine.isOpen());
+                    mimoBackend ? verified : mEngine != null && mEngine.isOpen());
             out.putBoolean(Config.KEY_ENGINE_LOADING, !mimoBackend && mEngineLoading);
         }
         out.putString(Config.KEY_ACTIVE_BACKEND, activeBackend);
@@ -585,6 +589,12 @@ public final class InferenceProvider extends ContentProvider {
         }
         if (hardwareBackend != null) {
             LlmEngine.onBackendPreferenceChanged(context, hardwareBackend);
+        }
+        if (backendChanged) {
+            android.app.BroadcastOptions options = android.app.BroadcastOptions.makeBasic();
+            options.setShareIdentityEnabled(true);
+            context.sendBroadcast(new Intent(MiMoProtocol.ACTION_RECHECK)
+                    .setPackage(MiMoProtocol.AI_SERVICE_PACKAGE), null, options.toBundle());
         }
         if (backendReloadNeeded && Config.INFERENCE_BACKEND_MNN.equals(newBackend)) {
             resetEngineSync();
@@ -1118,18 +1128,32 @@ public final class InferenceProvider extends ContentProvider {
             GenerationBudget budget) {
         if (Config.INFERENCE_BACKEND_MIMO.equals(backend)) {
             MiMoBroker broker = mMiMoBroker;
-            if (broker == null) return null;
+            if (broker == null) {
+                budget.retryNeeded = true;
+                return null;
+            }
             return (systemPrompt, userPrompt, maxTokens) -> {
                 long remainingMs = budget.remainingMs();
-                if (remainingMs < MiMoProtocol.MIN_WAIT_MS) return "";
+                if (budget.retryNeeded || remainingMs < MiMoProtocol.MIN_WAIT_MS) {
+                    budget.retryNeeded = true;
+                    return "";
+                }
                 wakeMiMoWorker();
-                Bundle result = broker.enqueueAndAwait(systemPrompt, userPrompt,
-                        temperature, maxTokens, false, remainingMs, requestId);
+                Bundle result;
+                try {
+                    result = broker.enqueueAndAwait(systemPrompt, userPrompt,
+                            temperature, maxTokens, false, remainingMs, requestId);
+                } catch (RuntimeException failure) {
+                    budget.retryNeeded = true;
+                    Log.w(TAG, "MiMo queue unavailable for request " + requestId, failure);
+                    return "";
+                }
                 if (result != null && result.getBoolean(MiMoProtocol.KEY_OK, false)) {
                     return result.getString(MiMoProtocol.KEY_RESULT, "");
                 }
                 String state = result == null ? "no-response"
                         : result.getString(MiMoProtocol.KEY_STATE, "unknown");
+                budget.retryNeeded = true;
                 Log.e(TAG, "MiMo generation failed request=" + requestId + " state=" + state);
                 return "";
             };
@@ -1163,10 +1187,11 @@ public final class InferenceProvider extends ContentProvider {
                     backend, base + "-recap-1", MIMO_RECAP_TEMPERATURE, budget);
             restarting = restartingIfWedged("recap_load");
             if (restarting != null) return restarting;
-            if (firstGenerator == null) return error("model unavailable");
+            if (firstGenerator == null) return budget.retryNeeded ? retryReply() : error("model unavailable");
             String recap = finalizeRecap(firstGenerator.generate(RECAP_SYSTEM_PROMPT,
                     source + "\n只写一至两句，总长不超过28个汉字或12个英文词。"
                             + "删掉客套话，使用最短的措辞。" + NO_THINK, 128), title, body);
+            if (budget.retryNeeded) return retryReply();
             restarting = restartingIfWedged("recap_gen");
             if (restarting != null) return restarting;
             if (recap.isEmpty() || displayUnits(recap) > RECAP_MAX_BODY_UNITS) {
@@ -1180,6 +1205,7 @@ public final class InferenceProvider extends ContentProvider {
                                         + "不得逐项罗列全部内容，中文严格最多24字，英文最多10词。"
                                         + NO_THINK, 80),
                         title, body);
+                if (budget.retryNeeded) return retryReply();
                 restarting = restartingIfWedged("recap_retry");
                 if (restarting != null) return restarting;
                 if (!shorter.isEmpty() && displayUnits(shorter) <= RECAP_MAX_BODY_UNITS) {
@@ -1257,6 +1283,7 @@ public final class InferenceProvider extends ContentProvider {
                             DiagnosticLog.e(TAG, "Single summary generation failed");
                         }
                     }
+                    if (budget.retryNeeded) return retryReply();
                     restarting = restartingIfWedged("summarize_single");
                     if (restarting != null) return restarting;
                     outputs.add(generated != null ? generated : "");
@@ -1279,6 +1306,7 @@ public final class InferenceProvider extends ContentProvider {
                         DiagnosticLog.e(TAG, "Group summary generation failed");
                     }
                 }
+                if (budget.retryNeeded) return retryReply();
                 restarting = restartingIfWedged("summarize_group");
                 if (restarting != null) return restarting;
                 // Authentic-only contract: never fabricate extractive truncation disguised as an AI summary.
@@ -1314,6 +1342,7 @@ public final class InferenceProvider extends ContentProvider {
                     backend, base + "-classify", MIMO_CLASSIFY_TEMPERATURE, budget);
             predictions = generator == null ? null
                     : Classifier.llm(generator, titles, messages, packages, channels);
+            if (budget.retryNeeded) return retryReply();
             restarting = restartingIfWedged("classify_gen");
             if (restarting != null) return restarting;
         } finally {
@@ -2513,7 +2542,14 @@ public final class InferenceProvider extends ContentProvider {
         return name.isEmpty() ? "应用" : name;
     }
 
+    private static Bundle retryReply() {
+        Bundle result = new Bundle();
+        result.putString(OUT_STATUS, MiMoProtocol.STATUS_RETRY);
+        return result;
+    }
+
     private static final class GenerationBudget {
+        boolean retryNeeded;
         private final long deadlineElapsedMs = safeDeadlineElapsed();
 
         long remainingMs() {

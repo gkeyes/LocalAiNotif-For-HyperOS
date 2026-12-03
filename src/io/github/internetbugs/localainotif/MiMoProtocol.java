@@ -10,6 +10,11 @@ public final class MiMoProtocol {
     public static final String AUTHORITY = Config.AUTHORITY;
     public static final String URI = "content://" + AUTHORITY;
 
+    static final String ACTION_RECHECK = AUTHORITY + ".MIMO_RECHECK";
+    static final String KEY_PAUSED = "mimoPaused";
+    static final String KEY_CONNECTED = "mimoConnected";
+    static final String STATUS_RETRY = "mimo_retry";
+
     public static final String METHOD_CLAIM = "claim";
     public static final String METHOD_RENEW = "renew";
     public static final String METHOD_COMPLETE = "complete";

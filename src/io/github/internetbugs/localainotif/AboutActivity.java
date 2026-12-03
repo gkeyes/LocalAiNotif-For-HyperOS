@@ -684,6 +684,12 @@ public final class AboutActivity extends Activity {
         mModelStatusRow.value.setVisibility(View.VISIBLE);
         mModelStatusRow.summary.setVisibility(View.VISIBLE);
 
+        if (mLastConfig != null && Config.isMimoBackend(mLastConfig.getString(Config.KEY_INFERENCE_BACKEND))) {
+            mModelStatusRow.value.setText("系统 MiMo");
+            mModelStatusRow.statusDot.setColor(ready ? mPalette.statusReady : mPalette.statusWarn);
+            mModelStatusRow.summary.setText(buildBackendDiagnosticsSummary());
+            return;
+        }
         if (ready) {
             String displayName = matched != null ? matched.displayName : dir.getName();
             String activeBackend = mLastConfig != null
@@ -1529,7 +1535,9 @@ public final class AboutActivity extends Activity {
     private String buildBackendDiagnosticsSummary() {
         if (mLastConfig == null) return "未知";
         if (Config.isMimoBackend(mLastConfig.getString(Config.KEY_INFERENCE_BACKEND))) {
-            return mLastConfig.getBoolean(Config.KEY_MODEL_READY) ? "系统 MiMo（已就绪）" : "系统 MiMo（等待连接）";
+            return mLastConfig.getBoolean(Config.KEY_MODEL_READY) ? "系统 MiMo（推理已验证）"
+                    : mLastConfig.getBoolean(MiMoProtocol.KEY_CONNECTED) ? "系统 MiMo（已连接，待验证）"
+                    : "系统 MiMo（等待连接）";
         }
         String pref = Config.sanitizeMnnBackend(
                 mLastConfig.getString(Config.KEY_MNN_BACKEND, Config.DEFAULT_MNN_BACKEND));
