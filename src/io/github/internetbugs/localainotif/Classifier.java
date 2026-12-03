@@ -1,7 +1,6 @@
 package io.github.internetbugs.localainotif;
 
-import android.util.Log;
-
+import org.json.JSONException;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -42,6 +41,9 @@ final class Classifier {
     /** 每条预留的输出 token 数(含 JSON 括号开销)。 */
     private static final int TOKENS_PER_ITEM = 24;
     private static final int MAX_OUTPUT_TOKENS = 320;
+
+    private static final java.util.regex.Pattern ITEMS_ENVELOPE =
+            java.util.regex.Pattern.compile("\\{\\s*\"items\"\\s*:\\s*\\[");
 
     private Classifier() {}
 
@@ -94,27 +96,23 @@ final class Classifier {
         return sb.toString();
     }
 
-    /**
-     * 从原始输出中截取首个 '{' 到末个 '}' 的 JSON 并逐项填充;
-     * 解析到哪条填哪条,缺失/非法项保持 null 由调用方按未分类处理。
-     */
     static void parseJson(String raw, String[][] result) {
         if (raw == null) return;
-        int start = raw.indexOf('{');
-        if (start < 0) return;
-        int end = raw.lastIndexOf('}');
-        // 清理 think 块截断后残留;没有闭合括号时保留原文交给抢救解析
-        String body = end > start ? raw.substring(start, end + 1) : raw.substring(start);
-        JSONArray items;
-        try {
-            items = new JSONObject(body).optJSONArray("items");
-        } catch (Throwable t) {
-            // 流式早停(拦下贪婪自增 id 续写)或达 token 上限时外层括号未闭合,抢救已闭合的条目对象。
-            items = salvageItems(body);
-            if (items.length() < result.length) {
-                DiagnosticLog.w(TAG, "classify JSON truncated, salvaged " + items.length()
-                        + "/" + result.length + " items");
+        int close = raw.lastIndexOf("</think>");
+        if (close >= 0) raw = raw.substring(close + "</think>".length());
+        if (raw.contains("<think>")) return;
+        JSONArray items = null;
+        for (int start = raw.indexOf('{'); start >= 0; ) {
+            int end = objectEnd(raw, start);
+            String body = raw.substring(start, end);
+            try {
+                items = new JSONObject(body).optJSONArray("items");
+            } catch (JSONException malformed) {
+                // Salvage only an identifiable items envelope, never unrelated prose.
+                if (ITEMS_ENVELOPE.matcher(body).lookingAt()) items = salvageItems(body);
             }
+            if (items != null) break;
+            start = raw.indexOf('{', end);
         }
         if (items == null) return;
         boolean[] seen = new boolean[result.length];
@@ -138,6 +136,20 @@ final class Classifier {
             result[idx][0] = cls;
             result[idx][1] = vip ? "true" : "false";
         }
+    }
+
+    /** Exclusive end of one object, or the end of a truncated response. */
+    private static int objectEnd(String raw, int start) {
+        boolean quoted = false;
+        int depth = 0;
+        for (int i = start; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (quoted && c == '\\') i++;
+            else if (c == '"') quoted = !quoted;
+            else if (!quoted && c == '{') depth++;
+            else if (!quoted && c == '}' && --depth == 0) return i + 1;
+        }
+        return raw.length();
     }
 
     /** 从截断的条目数组里取出已闭合的对象,忽略尾部半截项;字符串内的括号不计数。 */
