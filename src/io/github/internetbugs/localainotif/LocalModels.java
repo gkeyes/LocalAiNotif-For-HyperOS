@@ -14,11 +14,14 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 final class LocalModels {
@@ -39,7 +42,12 @@ final class LocalModels {
                 if (ModelCatalog.isModelDirValid(child)) models.add(child);
             }
         }
-        models.sort(Comparator.comparing(File::getName, String.CASE_INSENSITIVE_ORDER)
+        Map<File, Integer> presetOrder = new HashMap<>();
+        for (File model : models) {
+            presetOrder.put(model, ModelCatalog.presetOrder(context, model));
+        }
+        models.sort(Comparator.<File>comparingInt(model -> presetOrder.getOrDefault(model, ModelCatalog.PRESETS.size()))
+                .thenComparing(File::getName, String.CASE_INSENSITIVE_ORDER)
                 .thenComparing(File::getPath));
         return models;
     }
@@ -72,7 +80,7 @@ final class LocalModels {
             File configFile = new File(staging, "config.json");
             if (!ModelCatalog.isModelDirValid(staging) || configFile.length() > 2 * 1024 * 1024)
                 throw new IOException("缺少有效的 MNN 模型图或配置");
-            JSONObject config = new JSONObject(Files.readString(configFile.toPath()));
+            JSONObject config = new JSONObject(new String(Files.readAllBytes(configFile.toPath()), StandardCharsets.UTF_8));
             for (String[] asset : List.of(new String[]{"llm_model", "llm.mnn"},
                     new String[]{"llm_weight", "llm.mnn.weight"},
                     new String[]{"tokenizer_file", "tokenizer.txt"},
@@ -86,7 +94,7 @@ final class LocalModels {
                     .anyMatch(grant -> grant.isReadPermission() && tree.equals(grant.getUri()));
             resolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
             try {
-                Files.writeString(new File(staging, SOURCE).toPath(), tree.toString());
+                Files.write(new File(staging, SOURCE).toPath(), tree.toString().getBytes(StandardCharsets.UTF_8));
                 Files.move(staging.toPath(), target.toPath());
             } catch (IOException | RuntimeException error) {
                 if (!alreadyGranted) releaseGrant(context, tree);
@@ -104,7 +112,7 @@ final class LocalModels {
         try {
             File marker = new File(dir, SOURCE);
             if (!marker.isFile() || marker.length() > 32768) return null;
-            Uri source = Uri.parse(Files.readString(marker.toPath()).trim());
+            Uri source = Uri.parse(new String(Files.readAllBytes(marker.toPath()), StandardCharsets.UTF_8).trim());
             return "file".equals(source.getScheme()) || DocumentsContract.isTreeUri(source) ? source : null;
         } catch (IOException | RuntimeException error) {
             return null;

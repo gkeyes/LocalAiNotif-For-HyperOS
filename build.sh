@@ -174,8 +174,8 @@ mkdir -p "$JNI_OUT"
 import pathlib, sys
 binary = pathlib.Path(sys.argv[1]).read_bytes()
 if any(marker not in binary for marker in (
-        b'LocalAiNotif: Hexagon projection backend active',
-        b'LocalAiNotif: Hexagon GatedRMSNorm backend active', b'vkCreateInstance')) or b'libOpenCL.so' in binary:
+        b'enableLocalAiHexagonBody', b'localai_greedy_top1',
+        b'LocalAiNotif: required Hexagon body op unavailable', b'vkCreateInstance')) or b'libOpenCL.so' in binary:
     sys.exit('libMNN.so must match the Hexagon and Vulkan build configuration.')
 EOF
 cp "$HEXAGON_OPS_DIR/libMNN_htpops.so" "$HEXAGON_OPS_DIR"/libMNN_htpops_skelV[0-9][0-9].so "$JNI_OUT/"
@@ -187,7 +187,7 @@ cp "$HEXAGON_OPS_DIR/libMNN_htpops.so" "$HEXAGON_OPS_DIR"/libMNN_htpops_skelV[0-
     -I "$BUILD_DIR/generated-native" \
     "$PROJECT_DIR/jni/localai_llm_jni.cpp" \
     -L "$MNN_LIB_DIR" -lMNN -ldl \
-    "-Wl,-z,max-page-size=16384" \
+    "-Wl,-z,max-page-size=16384" -Wl,--no-undefined \
     -o "$JNI_OUT/liblocalai_llm.so" || exit 1
 cp "$MNN_LIB" "$JNI_OUT/libMNN.so"
 CXX_SHARED="$(find "$NDK_POSIX/toolchains/llvm/prebuilt/$HOST_TAG/sysroot/usr/lib" -name libc++_shared.so -path '*aarch64-linux-android*' | head -1)"

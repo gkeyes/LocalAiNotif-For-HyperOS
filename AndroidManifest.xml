@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.internetbugs.localainotif"
-    android:versionCode="32"
-    android:versionName="2.1.2.1">
+    android:versionCode="33"
+    android:versionName="2.2.1.1">
 
     <uses-sdk
         android:minSdkVersion="34"
@@ -102,5 +102,11 @@
             android:process=":inference">
             <grant-uri-permission android:path="/_mimo_visibility" />
         </provider>
+
+        <provider
+            android:name=".LogShareProvider"
+            android:authorities="io.github.internetbugs.localainotif.logprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

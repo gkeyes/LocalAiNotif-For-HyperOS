@@ -69,7 +69,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: build/mnn-hexagon/libMNN.so
-          key: mnn-arm64-${{ env.MNN_COMMIT }}-${{ env.NDK_VERSION }}-${{ hashFiles('jni/MnnHexagon.cmake', 'jni/HexagonProjectionFactory.cpp', 'build.sh') }}
+          key: mnn-arm64-${{ env.MNN_COMMIT }}-${{ env.NDK_VERSION }}-${{ hashFiles('jni/MnnHexagon.cmake', 'jni/Hexagon*.cpp', 'jni/Hexagon*.hpp', 'jni/Hexagon*.patch', 'build.sh') }}
       - name: Checkout the upstream pinned MNN revision
         run: |
           set -euo pipefail

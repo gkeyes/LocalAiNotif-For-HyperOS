@@ -5,6 +5,7 @@ import android.animation.AnimatorListenerAdapter;
 import android.animation.ArgbEvaluator;
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.app.Application;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.res.Configuration;
@@ -14,6 +15,7 @@ import android.graphics.ColorFilter;
 import android.graphics.Insets;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
@@ -32,8 +34,11 @@ import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -43,6 +48,7 @@ import android.view.animation.PathInterpolator;
 import android.widget.Checkable;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.PopupWindow;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -57,6 +63,7 @@ import java.util.function.Consumer;
 final class HyperSettingsUi {
     static final Uri PROVIDER = Uri.parse("content://" + Config.AUTHORITY);
     private static final PathInterpolator HYPER_EASE = new PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f);
+    private static final PathInterpolator MENU_EXIT_EASE = new PathInterpolator(0.4f, 0f, 1f, 1f);
 
     private HyperSettingsUi() {}
 
@@ -632,16 +639,9 @@ final class HyperSettingsUi {
         return makePressStates(normal, pressed);
     }
 
-    static Drawable createDialogRowBackground(
-            Context context,
-            Palette palette,
-            float radiusDp,
-            boolean roundTop,
-            boolean roundBottom) {
-        float topR = roundTop ? dpF(context, radiusDp) : 0f;
-        float bottomR = roundBottom ? dpF(context, radiusDp) : 0f;
-        SquircleDrawable normal = new SquircleDrawable(Color.TRANSPARENT, topR, bottomR, 0, 0f);
-        SquircleDrawable pressed = new SquircleDrawable(palette.cardPressed, topR, bottomR, 0, 0f);
+    private static Drawable createMenuRowBackground(Palette palette) {
+        ColorDrawable normal = new ColorDrawable(Color.TRANSPARENT);
+        ColorDrawable pressed = new ColorDrawable(palette.dark ? 0x16FFFFFF : 0x0F000000);
         return makePressStates(normal, pressed);
     }
 
@@ -659,6 +659,7 @@ final class HyperSettingsUi {
         StateListDrawable states = new StateListDrawable();
         states.setExitFadeDuration(120);
         states.addState(new int[]{android.R.attr.state_pressed, android.R.attr.state_enabled}, pressed);
+        states.addState(new int[]{android.R.attr.state_activated, android.R.attr.state_enabled}, pressed);
         states.addState(new int[]{android.R.attr.state_focused, android.R.attr.state_enabled}, pressed);
         states.addState(new int[]{}, normal);
         return states;
@@ -821,7 +822,7 @@ final class HyperSettingsUi {
         final TextView summary;
         final StatusDotView statusDot;
         final TextView value;
-        final ChevronView chevron;
+        final View chevron;
 
         NavRowParts(
                 LinearLayout row,
@@ -829,7 +830,7 @@ final class HyperSettingsUi {
                 TextView summary,
                 StatusDotView statusDot,
                 TextView value,
-                ChevronView chevron) {
+                View chevron) {
             this.row = row;
             this.title = title;
             this.summary = summary;
@@ -848,6 +849,37 @@ final class HyperSettingsUi {
             boolean withStatusDot,
             boolean roundTop,
             boolean roundBottom) {
+        return createIndicatorRow(
+                context, palette, titleText, summaryText, valueText,
+                withStatusDot, roundTop, roundBottom, false);
+    }
+
+    /**
+     * HyperOS 4 dropdown preference row with trailing current value and up/down double chevron.
+     */
+    static NavRowParts createDropdownRow(
+            Context context,
+            Palette palette,
+            String titleText,
+            String summaryText,
+            String valueText,
+            boolean roundTop,
+            boolean roundBottom) {
+        return createIndicatorRow(
+                context, palette, titleText, summaryText, valueText,
+                false, roundTop, roundBottom, true);
+    }
+
+    private static NavRowParts createIndicatorRow(
+            Context context,
+            Palette palette,
+            String titleText,
+            String summaryText,
+            String valueText,
+            boolean withStatusDot,
+            boolean roundTop,
+            boolean roundBottom,
+            boolean dropdown) {
         int minH = summaryText != null && !summaryText.isEmpty() ? 72 : 58;
         LinearLayout row = createInteractiveRow(context, palette, roundTop, roundBottom, minH);
         TextView[] texts = addRowTextColumn(context, palette, row, titleText, summaryText, true, 12);
@@ -876,15 +908,25 @@ final class HyperSettingsUi {
         valueLp.setMarginEnd(dp(context, 6));
         row.addView(value, valueLp);
 
-        ChevronView chevron = new ChevronView(context, palette.textTertiary);
-        row.addView(chevron, new LinearLayout.LayoutParams(dp(context, 16), dp(context, 16)));
+        View indicator;
+        if (dropdown) {
+            indicator = new DropdownChevronView(context, palette.textTertiary);
+            row.addView(indicator, new LinearLayout.LayoutParams(dp(context, 16), dp(context, 18)));
+        } else {
+            indicator = new ChevronView(context, palette.textTertiary);
+            row.addView(indicator, new LinearLayout.LayoutParams(dp(context, 16), dp(context, 16)));
+        }
 
-        return new NavRowParts(row, texts[0], texts[1], dot, value, chevron);
+        return new NavRowParts(row, texts[0], texts[1], dot, value, indicator);
     }
 
     static final class ChoiceItem {
         final String label;
         final String subtitle;
+
+        ChoiceItem(String label) {
+            this(label, null);
+        }
 
         ChoiceItem(String label, String subtitle) {
             this.label = label;
@@ -897,44 +939,81 @@ final class HyperSettingsUi {
     }
 
     /**
-     * HyperOS floating bottom-anchored single-choice sheet dialog.
+     * HyperOS 4 native floating anchored dropdown option menu (no dim scrim, no header/cancel,
+     * right-aligned to the 28dp content edge, auto-flips upward near the bottom edge, and keeps
+     * the anchor row highlighted while open).
      */
-    static Dialog showChoiceDialog(
+    static PopupWindow showChoiceMenu(
             Activity activity,
             Palette palette,
-            String titleText,
+            View anchor,
             List<ChoiceItem> items,
             int selectedIndex,
             IntSelectionCallback callback) {
-        Dialog dialog = createBottomSheetDialog(activity, palette);
-        LinearLayout sheet = createDialogCard(activity, palette);
+        if (activity == null || anchor == null || items == null || items.isEmpty()
+                || activity.isFinishing() || activity.isDestroyed()
+                || !anchor.isAttachedToWindow() || anchor.getWindowToken() == null
+                || anchor.isActivated()) {
+            return null;
+        }
 
-        TextView title = new TextView(activity);
-        title.setText(titleText);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
-        title.setTypeface(typeface(500));
-        title.setTextColor(palette.textPrimary);
-        title.setGravity(Gravity.CENTER);
-        title.setIncludeFontPadding(false);
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        titleLp.setMargins(dp(activity, 20), dp(activity, 20), dp(activity, 20), dp(activity, 14));
-        sheet.addView(title, titleLp);
+        boolean hasSubtitles = false;
+        for (ChoiceItem item : items) {
+            if (item.subtitle != null && !item.subtitle.isEmpty()) {
+                hasSubtitles = true;
+                break;
+            }
+        }
+
+        FrameLayout backdrop = new FrameLayout(activity);
+        backdrop.setClipChildren(false);
+        backdrop.setClipToPadding(false);
+        backdrop.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+
+        SquircleMenuCard card = new SquircleMenuCard(activity, palette, 20f);
+        card.setClickable(true);
+        card.setVisibility(View.INVISIBLE);
+
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+
+        LinearLayout list = new LinearLayout(activity);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        backdrop.addView(card, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.LEFT));
+
+        AnimatedMenuPopup popup = new AnimatedMenuPopup(activity, anchor, backdrop, card);
+
+        int padStart = dp(activity, 20);
+        int padEnd = dp(activity, 18);
+        int textCheckGap = dp(activity, 16);
+        int checkSize = dp(activity, 18);
+        int chromeWidthPx = padStart + textCheckGap + checkSize + padEnd + dp(activity, 4);
+        float maxNaturalRowWidthPx = 0f;
 
         for (int i = 0; i < items.size(); i++) {
-            if (i > 0) {
-                sheet.addView(createInsetDivider(activity, palette));
-            }
             final int index = i;
             ChoiceItem item = items.get(i);
             boolean selected = i == selectedIndex;
+            boolean isFirst = i == 0;
+            boolean isLast = i == items.size() - 1;
+            boolean itemHasSub = item.subtitle != null && !item.subtitle.isEmpty();
 
             LinearLayout row = new LinearLayout(activity);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setBackground(createDialogRowBackground(activity, palette, 12f, false, false));
-            row.setPadding(dp(activity, 20), dp(activity, 14), dp(activity, 20), dp(activity, 14));
-            row.setMinimumHeight(dp(activity, item.subtitle != null ? 62 : 52));
+            row.setBackground(createMenuRowBackground(palette));
+            int padTop = dp(activity, (itemHasSub ? 11 : 13) + (isFirst ? 6 : 0));
+            int padBottom = dp(activity, (itemHasSub ? 11 : 13) + (isLast ? 6 : 0));
+            row.setPadding(padStart, padTop, padEnd, padBottom);
+            row.setMinimumHeight(dp(activity,
+                    (itemHasSub ? 56 : 48) + (isFirst ? 6 : 0) + (isLast ? 6 : 0)));
             row.setClickable(true);
             row.setFocusable(true);
 
@@ -943,52 +1022,212 @@ final class HyperSettingsUi {
 
             TextView label = new TextView(activity);
             label.setText(item.label);
-            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, hasSubtitles ? 15.5f : 16f);
             label.setTypeface(typeface(selected ? 500 : 400));
             label.setTextColor(selected ? palette.accent : palette.textPrimary);
             label.setIncludeFontPadding(false);
             col.addView(label);
 
-            if (item.subtitle != null && !item.subtitle.isEmpty()) {
+            float textW = label.getPaint().measureText(item.label);
+
+            if (itemHasSub) {
                 TextView sub = new TextView(activity);
                 sub.setText(item.subtitle);
                 sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
                 sub.setTypeface(typeface(400));
                 sub.setTextColor(palette.textSecondary);
+                sub.setLineSpacing(dp(activity, 2), 1.0f);
                 LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                subLp.topMargin = dp(activity, 4);
+                subLp.topMargin = dp(activity, 3);
                 col.addView(sub, subLp);
+                textW = Math.max(textW, sub.getPaint().measureText(item.subtitle));
             }
+
+            maxNaturalRowWidthPx = Math.max(maxNaturalRowWidthPx, textW + chromeWidthPx);
 
             LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            colLp.setMarginEnd(dp(activity, 12));
+            colLp.setMarginEnd(textCheckGap);
             row.addView(col, colLp);
 
             CheckMarkView check = new CheckMarkView(activity, palette.accent);
             check.setVisibility(selected ? View.VISIBLE : View.INVISIBLE);
-            row.addView(check, new LinearLayout.LayoutParams(dp(activity, 18), dp(activity, 18)));
+            row.addView(check, new LinearLayout.LayoutParams(checkSize, checkSize));
+
+            row.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                @Override
+                @SuppressWarnings("deprecation")
+                public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                    super.onInitializeAccessibilityNodeInfo(host, info);
+                    info.setCheckable(true);
+                    info.setChecked(selected);
+                }
+            });
 
             row.setOnClickListener(v -> {
+                if (popup.isDismissing()) return;
                 v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-                dialog.dismiss();
+                popup.dismiss();
                 if (callback != null) callback.onSelected(index);
             });
-            sheet.addView(row, new LinearLayout.LayoutParams(
+            list.addView(row, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
-        TextView cancelBtn = createSheetButton(activity, palette, "取消", CapsuleStyle.SECONDARY_GRAY);
-        cancelBtn.setOnClickListener(v -> dialog.dismiss());
-        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 46));
-        cancelLp.setMargins(dp(activity, 20), dp(activity, 12), dp(activity, 20), dp(activity, 20));
-        sheet.addView(cancelBtn, cancelLp);
+        backdrop.setOnTouchListener((v, event) -> {
+            if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                popup.dismiss();
+                return true;
+            }
+            return false;
+        });
 
-        attachBottomSheetContent(activity, dialog, sheet);
-        dialog.show();
-        return dialog;
+        final boolean menuHasSubtitles = hasSubtitles;
+        final float desiredNaturalWidthPx = maxNaturalRowWidthPx;
+        backdrop.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                if (!popup.isShowing()) {
+                    if (backdrop.getViewTreeObserver().isAlive()) {
+                        backdrop.getViewTreeObserver().removeOnPreDrawListener(this);
+                    }
+                    return true;
+                }
+                int backdropW = backdrop.getWidth();
+                int backdropH = backdrop.getHeight();
+                if (backdropW <= 0 || backdropH <= 0) {
+                    return true;
+                }
+                if (backdrop.getViewTreeObserver().isAlive()) {
+                    backdrop.getViewTreeObserver().removeOnPreDrawListener(this);
+                }
+
+                int[] rootLoc = new int[2];
+                int[] anchorLoc = new int[2];
+                int[] decorLoc = new int[2];
+                backdrop.getLocationOnScreen(rootLoc);
+                anchor.getLocationOnScreen(anchorLoc);
+                View decor = activity.getWindow().getDecorView();
+                decor.getLocationOnScreen(decorLoc);
+
+                WindowInsets rootInsets = decor.getRootWindowInsets();
+                Insets bars = rootInsets != null
+                        ? rootInsets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout())
+                        : Insets.NONE;
+                int edgePad = dp(activity, 12);
+                int safeLeft = Math.max(edgePad, (decorLoc[0] + bars.left) - rootLoc[0] + edgePad);
+                int safeTop = Math.max(edgePad, (decorLoc[1] + bars.top) - rootLoc[1] + edgePad);
+                int safeRight = Math.min(backdropW - edgePad,
+                        (decorLoc[0] + decor.getWidth() - bars.right) - rootLoc[0] - edgePad);
+                int safeBottom = Math.min(backdropH - edgePad,
+                        (decorLoc[1] + decor.getHeight() - bars.bottom) - rootLoc[1] - edgePad);
+                if (safeRight <= safeLeft) {
+                    safeLeft = edgePad;
+                    safeRight = Math.max(edgePad + dp(activity, 160), backdropW - edgePad);
+                }
+                if (safeBottom <= safeTop) {
+                    safeTop = edgePad;
+                    safeBottom = Math.max(edgePad + dp(activity, 120), backdropH - edgePad);
+                }
+
+                int availW = safeRight - safeLeft;
+                int minW = dp(activity, menuHasSubtitles ? 224 : 200);
+                int maxW = Math.min(dp(activity, menuHasSubtitles ? 280 : 264), availW);
+                int cardW = Math.min(maxW, Math.max(Math.min(minW, maxW), (int) Math.ceil(desiredNaturalWidthPx)));
+
+                list.measure(
+                        View.MeasureSpec.makeMeasureSpec(cardW, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                int naturalH = list.getMeasuredHeight();
+
+                int anchorRight = (anchorLoc[0] - rootLoc[0]) + anchor.getWidth();
+                int anchorTop = anchorLoc[1] - rootLoc[1];
+                int anchorH = Math.max(1, anchor.getHeight());
+                int anchorBottom = anchorTop + anchorH;
+
+                int desiredLeft = anchorRight - dp(activity, 16) - cardW;
+                int popupLeft = Math.max(safeLeft, Math.min(desiredLeft, safeRight - cardW));
+
+                int overlapInset = Math.min(dp(activity, 15), Math.round(anchorH * 0.28f));
+                int downTop = anchorTop + overlapInset;
+                int upBottom = anchorBottom - overlapInset;
+                int spaceBelow = Math.max(0, safeBottom - downTop);
+                int spaceAbove = Math.max(0, upBottom - safeTop);
+                int maxSafeH = Math.max(dp(activity, 100), safeBottom - safeTop);
+
+                boolean openUpward;
+                int finalH;
+                int popupTop;
+                if (naturalH <= spaceBelow) {
+                    openUpward = false;
+                    finalH = naturalH;
+                    popupTop = downTop;
+                } else if (naturalH <= spaceAbove) {
+                    openUpward = true;
+                    finalH = naturalH;
+                    popupTop = upBottom - finalH;
+                } else {
+                    openUpward = spaceAbove > spaceBelow;
+                    int bestSpace = Math.max(spaceBelow, spaceAbove);
+                    finalH = Math.min(naturalH, Math.min(maxSafeH, Math.max(dp(activity, 120), bestSpace)));
+                    popupTop = openUpward ? (upBottom - finalH) : downTop;
+                }
+                popupTop = Math.max(safeTop, Math.min(popupTop, safeBottom - finalH));
+
+                FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                        cardW, finalH, Gravity.TOP | Gravity.LEFT);
+                cardLp.leftMargin = popupLeft;
+                cardLp.topMargin = popupTop;
+                card.setLayoutParams(cardLp);
+                popup.setOpenUpward(openUpward);
+                card.setVisibility(View.VISIBLE);
+
+                card.setPivotX(Math.max(cardW * 0.5f, cardW - dpF(activity, 24f)));
+                card.setPivotY(openUpward
+                        ? Math.max(0f, finalH - dpF(activity, 20f))
+                        : Math.min(finalH, dpF(activity, 20f)));
+
+                if (ValueAnimator.areAnimatorsEnabled()) {
+                    card.setAlpha(0f);
+                    card.setScaleX(0.84f);
+                    card.setScaleY(0.84f);
+                    card.setTranslationY(dpF(activity, openUpward ? 8f : -8f));
+                    card.animate()
+                            .alpha(1f)
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .translationY(0f)
+                            .setDuration(220L)
+                            .setInterpolator(HYPER_EASE)
+                            .start();
+                } else {
+                    card.setAlpha(1f);
+                    card.setScaleX(1f);
+                    card.setScaleY(1f);
+                    card.setTranslationY(0f);
+                }
+
+                if (finalH < naturalH && selectedIndex >= 0 && selectedIndex < list.getChildCount()) {
+                    scroll.post(() -> {
+                        View sel = list.getChildAt(selectedIndex);
+                        if (sel != null) {
+                            scroll.scrollTo(0, Math.max(0, sel.getTop() - dp(activity, 12)));
+                        }
+                    });
+                }
+                return false;
+            }
+        });
+
+        anchor.setActivated(true);
+        try {
+            popup.showAtLocation(anchor, Gravity.NO_GRAVITY, 0, 0);
+        } catch (RuntimeException ignored) {
+            popup.dismissImmediately();
+            return null;
+        }
+        return popup;
     }
 
     /**
@@ -1344,6 +1583,231 @@ final class HyperSettingsUi {
             mPath.lineTo(cx + dx, cy);
             mPath.lineTo(cx - dx, cy + dy);
             canvas.drawPath(mPath, mPaint);
+        }
+    }
+
+    /**
+     * HyperOS 4 stacked up/down double chevron indicator for dropdown preference rows.
+     */
+    static final class DropdownChevronView extends View {
+        private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path mPath = new Path();
+
+        DropdownChevronView(Context context, int color) {
+            super(context);
+            mPaint.setStyle(Paint.Style.STROKE);
+            mPaint.setColor(color);
+            mPaint.setStrokeWidth(dpF(context, 1.55f));
+            mPaint.setStrokeCap(Paint.Cap.ROUND);
+            mPaint.setStrokeJoin(Paint.Join.ROUND);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0f || h <= 0f) return;
+            float cx = w * 0.5f;
+            float cy = h * 0.5f;
+            float dx = dpF(getContext(), 3.8f);
+            float dy = dpF(getContext(), 3.5f);
+            float gapHalf = dpF(getContext(), 2.5f);
+            mPath.reset();
+            mPath.moveTo(cx - dx, cy - gapHalf);
+            mPath.lineTo(cx, cy - gapHalf - dy);
+            mPath.lineTo(cx + dx, cy - gapHalf);
+            mPath.moveTo(cx - dx, cy + gapHalf);
+            mPath.lineTo(cx, cy + gapHalf + dy);
+            mPath.lineTo(cx + dx, cy + gapHalf);
+            canvas.drawPath(mPath, mPaint);
+        }
+    }
+
+    /**
+     * Floating continuous-curvature squircle surface for HyperOS 4 anchored dropdown menus,
+     * pairing hardware elevation shadow with exact squircle child clipping and a subtle hairline rim.
+     */
+    private static final class SquircleMenuCard extends FrameLayout {
+        private final float mRadiusPx;
+        private final Paint mFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path mClipPath = new Path();
+        private final Path mStrokePath = new Path();
+        private final RectF mBoundsF = new RectF();
+
+        SquircleMenuCard(Context context, Palette palette, float radiusDp) {
+            super(context);
+            mRadiusPx = dpF(context, radiusDp);
+            mFillPaint.setStyle(Paint.Style.FILL);
+            mFillPaint.setColor(palette.dark ? 0xFF2B2B2E : palette.dialogBackground);
+            mStrokePaint.setStyle(Paint.Style.STROKE);
+            mStrokePaint.setColor(palette.dark ? 0x1FFFFFFF : 0x0C000000);
+            mStrokePaint.setStrokeWidth(dpF(context, palette.dark ? 0.7f : 0.65f));
+            setWillNotDraw(false);
+            setElevation(dpF(context, palette.dark ? 22f : 20f));
+            setOutlineAmbientShadowColor(palette.dark ? 0xFF000000 : 0xD0000000);
+            setOutlineSpotShadowColor(palette.dark ? 0xFF000000 : 0x7A000000);
+            setOutlineProvider(new ViewOutlineProvider() {
+                @Override
+                public void getOutline(View view, Outline outline) {
+                    int w = view.getWidth();
+                    int h = view.getHeight();
+                    if (w > 0 && h > 0) {
+                        outline.setRoundRect(0, 0, w, h, mRadiusPx);
+                        outline.setAlpha(1f);
+                    }
+                }
+            });
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            if (w <= 0 || h <= 0) {
+                mClipPath.reset();
+                mStrokePath.reset();
+                return;
+            }
+            mBoundsF.set(0f, 0f, w, h);
+            buildSquirclePath(mBoundsF, mRadiusPx, mClipPath);
+            float inset = mStrokePaint.getStrokeWidth() * 0.5f;
+            mBoundsF.set(inset, inset, w - inset, h - inset);
+            buildSquirclePath(mBoundsF, Math.max(0f, mRadiusPx - inset), mStrokePath);
+            invalidateOutline();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            if (!mClipPath.isEmpty()) {
+                canvas.drawPath(mClipPath, mFillPaint);
+            }
+        }
+
+        @Override
+        protected void dispatchDraw(Canvas canvas) {
+            if (mClipPath.isEmpty()) {
+                super.dispatchDraw(canvas);
+                return;
+            }
+            int save = canvas.save();
+            canvas.clipPath(mClipPath);
+            super.dispatchDraw(canvas);
+            canvas.restoreToCount(save);
+            if (!mStrokePath.isEmpty()) {
+                canvas.drawPath(mStrokePath, mStrokePaint);
+            }
+        }
+    }
+
+    /**
+     * Lifecycle-safe HyperOS 4 dropdown popup with spring-eased collapse animation and
+     * automatic anchor highlight synchronization.
+     */
+    private static final class AnimatedMenuPopup extends PopupWindow {
+        private final Activity mActivity;
+        private final View mAnchor;
+        private final View mCard;
+        private final Application.ActivityLifecycleCallbacks mLifecycleCallbacks;
+        private boolean mOpenUpward;
+        private boolean mDismissing;
+        private boolean mCallbackRegistered;
+
+        AnimatedMenuPopup(Activity activity, View anchor, View backdrop, View card) {
+            super(backdrop, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, true);
+            mActivity = activity;
+            mAnchor = anchor;
+            mCard = card;
+            setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            setFocusable(true);
+            setTouchable(true);
+            setOutsideTouchable(true);
+            setTouchModal(true);
+            setClippingEnabled(true);
+            setIsLaidOutInScreen(true);
+            setAnimationStyle(0);
+
+            mLifecycleCallbacks = new Application.ActivityLifecycleCallbacks() {
+                @Override public void onActivityCreated(Activity a, Bundle b) {}
+                @Override public void onActivityStarted(Activity a) {}
+                @Override public void onActivityResumed(Activity a) {}
+                @Override public void onActivityPaused(Activity a) {}
+                @Override public void onActivityStopped(Activity a) {}
+                @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
+
+                @Override
+                public void onActivityPreDestroyed(Activity a) {
+                    if (a == mActivity) {
+                        dismissImmediately();
+                    }
+                }
+
+                @Override
+                public void onActivityDestroyed(Activity a) {
+                    if (a == mActivity) {
+                        dismissImmediately();
+                    }
+                }
+            };
+            activity.registerActivityLifecycleCallbacks(mLifecycleCallbacks);
+            mCallbackRegistered = true;
+
+            setOnDismissListener(() -> {
+                mAnchor.setActivated(false);
+                if (mCallbackRegistered) {
+                    mCallbackRegistered = false;
+                    mActivity.unregisterActivityLifecycleCallbacks(mLifecycleCallbacks);
+                }
+            });
+        }
+
+        void setOpenUpward(boolean openUpward) {
+            mOpenUpward = openUpward;
+        }
+
+        boolean isDismissing() {
+            return mDismissing;
+        }
+
+        void dismissImmediately() {
+            mDismissing = true;
+            mCard.animate().cancel();
+            mAnchor.setActivated(false);
+            if (isShowing()) {
+                super.dismiss();
+            } else if (mCallbackRegistered) {
+                mCallbackRegistered = false;
+                mActivity.unregisterActivityLifecycleCallbacks(mLifecycleCallbacks);
+            }
+        }
+
+        @Override
+        public void dismiss() {
+            if (mDismissing) return;
+            mDismissing = true;
+            mAnchor.setActivated(false);
+            if (!isShowing() || !ValueAnimator.areAnimatorsEnabled() || !mCard.isAttachedToWindow()) {
+                mCard.animate().cancel();
+                if (isShowing()) {
+                    super.dismiss();
+                }
+                return;
+            }
+            float endShift = dpF(mActivity, mOpenUpward ? 6f : -6f);
+            mCard.animate().cancel();
+            mCard.animate()
+                    .alpha(0f)
+                    .scaleX(0.88f)
+                    .scaleY(0.88f)
+                    .translationY(endShift)
+                    .setDuration(135L)
+                    .setInterpolator(MENU_EXIT_EASE)
+                    .withEndAction(() -> {
+                        if (isShowing()) {
+                            AnimatedMenuPopup.super.dismiss();
+                        }
+                    })
+                    .start();
         }
     }
 

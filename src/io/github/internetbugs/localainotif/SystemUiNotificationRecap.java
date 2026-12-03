@@ -104,9 +104,9 @@ final class SystemUiNotificationRecap {
     static void install(ModuleMain module, ClassLoader loader) {
         try {
             new SystemUiNotificationRecap(module, loader);
-            module.log(Log.INFO, TAG, "Installed notification recap presentation");
+            DiagnosticLog.xposed(module, Log.INFO, TAG, "Installed notification recap presentation");
         } catch (Exception exception) {
-            module.log(Log.WARN, TAG, "Failed to install notification recap presentation", exception);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to install notification recap presentation", exception);
         }
     }
 
@@ -145,7 +145,7 @@ final class SystemUiNotificationRecap {
                 try {
                     update((View) chain.getThisObject());
                 } catch (Exception exception) {
-                    module.log(Log.WARN, TAG, "Failed to render notification recap", exception);
+                    DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to render notification recap", exception);
                 }
                 return result;
             });

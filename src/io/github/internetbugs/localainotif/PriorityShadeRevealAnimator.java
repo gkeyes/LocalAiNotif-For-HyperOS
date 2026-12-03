@@ -354,7 +354,7 @@ final class PriorityShadeRevealAnimator {
         });
 
         sInstance = this;
-        module.log(Log.INFO, TAG, "Hooked HyperOS panel folme repair and priority layered reveal");
+        DiagnosticLog.xposed(module, Log.INFO, TAG, "Hooked HyperOS panel folme repair and priority layered reveal");
     }
 
     /** True while the notification shade is actively opening/pulling down (not yet settled). */
@@ -885,7 +885,7 @@ final class PriorityShadeRevealAnimator {
     private void logOnce(String msg, Throwable t) {
         if (warnedOnce) return;
         warnedOnce = true;
-        Log.w(TAG, msg, t);
+        DiagnosticLog.w(TAG, msg, t);
     }
 
     // ---------------------------------------------------------------- Pure-Java State Machine

@@ -80,7 +80,7 @@ final class SystemUiPromotions {
         try {
             new SystemUiPromotions(module, loader);
         } catch (ReflectiveOperationException | RuntimeException error) {
-            module.log(Log.WARN, TAG, "Could not attach promotion notifications", error);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Could not attach promotion notifications", error);
         }
     }
 
@@ -192,7 +192,7 @@ final class SystemUiPromotions {
                     beginPass((Collection<?>) chain.getArg(0), sbn);
                 } catch (ReflectiveOperationException | RuntimeException error) {
                     relevant = false;
-                    Log.w(TAG, "Could not inspect shade notifications", error);
+                    DiagnosticLog.w(TAG, "Could not inspect shade notifications", error);
                 }
             }
             if (!relevant || filters != finalizeFilters.get(chain.getThisObject())) return chain.proceed();
@@ -202,7 +202,7 @@ final class SystemUiPromotions {
             try {
                 finishPass();
             } catch (ReflectiveOperationException | RuntimeException error) {
-                Log.w(TAG, "Could not update promotion entrance", error);
+                DiagnosticLog.w(TAG, "Could not update promotion entrance", error);
             }
             return result;
         });
@@ -226,7 +226,7 @@ final class SystemUiPromotions {
             try {
                 start.invoke(starter.get(current), intent, true);
             } catch (ReflectiveOperationException | RuntimeException error) {
-                Log.w(TAG, "Could not open promotion settings", error);
+                DiagnosticLog.w(TAG, "Could not open promotion settings", error);
             }
             return null;
         });
@@ -237,7 +237,7 @@ final class SystemUiPromotions {
             try {
                 if (builder != null) rebuild.invoke(builder, 3);
             } catch (ReflectiveOperationException error) {
-                Log.w(TAG, "Could not refresh promotion notifications", error);
+                DiagnosticLog.w(TAG, "Could not refresh promotion notifications", error);
             }
         });
     }
@@ -311,7 +311,7 @@ final class SystemUiPromotions {
         try {
             backToShade.invoke(manager, true);
         } catch (ReflectiveOperationException error) {
-            Log.w(TAG, "Could not return from promotions", error);
+            DiagnosticLog.w(TAG, "Could not return from promotions", error);
         }
     }
 
@@ -331,7 +331,7 @@ final class SystemUiPromotions {
             main.post(() -> {
                 if (requested == target) requested = null;
             });
-            Log.w(TAG, "Could not publish promotion entrance", error);
+            DiagnosticLog.w(TAG, "Could not publish promotion entrance", error);
         }
     }
 

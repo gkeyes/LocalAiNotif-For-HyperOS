@@ -47,7 +47,7 @@ final class KeyguardZenRow {
                 // Branch zero updates the view, posts its native animation and returns Unit synchronously.
                 render.invoke(row, !active, null);
             } catch (Throwable error) {
-                Log.w("LocalAiNotif", "Could not refresh keyguard DND row", error);
+                DiagnosticLog.w("LocalAiNotif", "Could not refresh keyguard DND row", error);
             }
         }
     }

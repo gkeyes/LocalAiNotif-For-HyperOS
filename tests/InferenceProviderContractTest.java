@@ -11,6 +11,14 @@ public final class InferenceProviderContractTest {
     }
 
     public static void main(String[] args) {
+        if (Config.KEY_INFERENCE_BACKEND.equals(Config.KEY_MNN_BACKEND)
+                || !Config.isMimoBackend(null)
+                || Config.isMimoBackend("mnn")
+                || !Config.BACKEND_AUTO.equals(Config.sanitizeMnnBackend("mimo"))
+                || !Config.BACKEND_HEXAGON.equals(Config.sanitizeMnnBackend("hexagon"))) {
+            throw new AssertionError("Personal engine and MNN hardware preferences must be independent");
+        }
+
         String title = "登录验证更新";
         String body = "旧验证码123456已失效，新验证码839201，10分钟内有效，请使用新验证码完成登录。";
         require("latest verification code is accepted",

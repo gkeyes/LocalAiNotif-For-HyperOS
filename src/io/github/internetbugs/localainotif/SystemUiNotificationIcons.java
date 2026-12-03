@@ -84,7 +84,7 @@ final class SystemUiNotificationIcons {
                     publish();
                 }
             } catch (ReflectiveOperationException error) {
-                Log.w("LocalAiNotif", "Could not update status bar notification icons", error);
+                DiagnosticLog.w("LocalAiNotif", "Could not update status bar notification icons", error);
             }
             return result;
         });
@@ -101,7 +101,7 @@ final class SystemUiNotificationIcons {
                         inputs[0] = iconFlow;
                     }
                 } catch (ReflectiveOperationException error) {
-                    Log.w("LocalAiNotif", "Could not attach status bar icon filter", error);
+                    DiagnosticLog.w("LocalAiNotif", "Could not attach status bar icon filter", error);
                 }
             }
             return result;
@@ -113,7 +113,7 @@ final class SystemUiNotificationIcons {
         try {
             publish();
         } catch (ReflectiveOperationException error) {
-            Log.w("LocalAiNotif", "Could not apply status bar icon filter", error);
+            DiagnosticLog.w("LocalAiNotif", "Could not apply status bar icon filter", error);
         }
     }
 

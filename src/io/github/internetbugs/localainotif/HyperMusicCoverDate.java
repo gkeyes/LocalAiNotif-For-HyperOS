@@ -112,7 +112,7 @@ final class HyperMusicCoverDate {
             refresh();
         } catch (ReflectiveOperationException | RuntimeException e) {
             unbind(dateObserver);
-            Log.w("LocalAiNotif", "Could not synchronize HyperMusicCover's keyguard date", e);
+            DiagnosticLog.w("LocalAiNotif", "Could not synchronize HyperMusicCover's keyguard date", e);
         }
     }
 

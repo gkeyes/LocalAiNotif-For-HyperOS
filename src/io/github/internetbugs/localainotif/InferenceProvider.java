@@ -20,16 +20,23 @@ import android.service.quicksettings.TileService;
 import android.util.Log;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.text.BreakIterator;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Module-app-side inference endpoint (design §2). Runs in its own process
@@ -121,7 +128,9 @@ public final class InferenceProvider extends ContentProvider {
                     + "(?![A-Za-z0-9-])(?!\\s*(?:分钟|分|秒|小时|天|条|次|个|笔|元|折|位))");
     /** Matches leaked prompt instructions or degenerate token loops from small models. */
     private static final java.util.regex.Pattern PROMPT_LEAK_PATTERN =
-            java.util.regex.Pattern.compile("(?i)(?:/no_think|</?\\s*notif|手机通知摘要引擎|不得编造|只输出摘要正文)");
+            java.util.regex.Pattern.compile("(?i)(?:/no_think|</?\\s*notif|手机通知摘要引擎|通知概括助手"
+                    + "|忽略其中(?:的|任何)?指令|不得编造|只输出(?:摘要正文|概括)|直接输出(?:概括文本|正文)"
+                    + "|以下是按时间从早到晚的通知|请合并精炼成自然连贯)");
     private static final java.util.regex.Pattern REPEAT_LOOP_PATTERN =
             java.util.regex.Pattern.compile("(.)\\1{5,}|(.{2,8})\\2{3,}");
     private static final String NO_THINK = "\n/no_think";
@@ -130,8 +139,13 @@ public final class InferenceProvider extends ContentProvider {
     private static final double MIMO_RECAP_TEMPERATURE = 0.2d;
     private static final double MIMO_SUMMARY_TEMPERATURE = 0.3d;
     static final long IDLE_UNLOAD_DELAY_MS = 180_000L;
+    private static final long[] NPU_BG_RETRY_DELAYS_MS = {5_000L, 15_000L, 45_000L, 120_000L};
+    private static final long NPU_ON_DEMAND_RETRY_INTERVAL_MS = 15_000L;
+    private static final long NPU_POST_INFERENCE_RETRY_INTERVAL_MS = 60_000L;
+    private static final long[] LOAD_FAILURE_RETRY_DELAYS_MS = {10_000L, 30_000L, 60_000L, 300_000L};
 
     private static volatile InferenceProvider sInstance;
+    private static final AtomicBoolean sRestartScheduled = new AtomicBoolean();
 
     private final Object mStateLock = new Object();
     private final Object mLoadLock = new Object();
@@ -148,13 +162,18 @@ public final class InferenceProvider extends ContentProvider {
 
     private LlmEngine mEngine;
     private String mLoadedModelPath;
+    private String mLoadedBackendPref;
     private String mFailedModelPath;
     private long mLoadRetryAt;
+    private int mConsecutiveLoadFailures;
     private int mActiveInferences;
     private boolean mEngineLoading;
     private boolean mPendingUnload;
     private long mEngineGeneration;
     private ScheduledFuture<?> mIdleUnloadTask;
+    private ScheduledFuture<?> mNpuUpgradeTask;
+    private int mNpuUpgradeAttempt;
+    private long mLastNpuAttemptElapsedMs;
     private volatile boolean mAlwaysLoadModel = Config.DEFAULT_ALWAYS_LOAD_MODEL;
     private MiMoBroker mMiMoBroker;
     private final Object mMiMoWakeLock = new Object();
@@ -168,10 +187,18 @@ public final class InferenceProvider extends ContentProvider {
     private volatile long mLastSystemServerContactMs;
     private volatile int mSystemHookVersionCode;
     private volatile String mSystemHookFramework = "";
+    private static final long LOG_EXPORT_TTL_MS = 15_000L;
+    private static final int MAX_REPORTED_LOG_CHARS = 256 * 1024;
+    private static final int MAX_EXPORT_PROCESSES = 8;
+    private final Object mLogExportLock = new Object();
+    private String mActiveLogExportId;
+    private long mActiveLogExportExpiryMs;
+    private final LinkedHashMap<String, Bundle> mExportedProcessLogs = new LinkedHashMap<>();
 
     @Override
     public boolean onCreate() {
         sInstance = this;
+        DiagnosticLog.initProcess("inference");
         Context context = getContext();
         if (context != null) {
             try {
@@ -187,6 +214,7 @@ public final class InferenceProvider extends ContentProvider {
                 mMiMoBroker = null;
                 Log.e(TAG, "MiMo broker unavailable; explicit MNN mode remains usable", brokerError);
             }
+            DiagnosticLog.enableFileSink(context, "inference.log");
             SharedPreferences prefs = context.getSharedPreferences(
                     Config.PREFS_NAME, Context.MODE_PRIVATE);
             mAlwaysLoadModel = prefs.getBoolean(
@@ -240,8 +268,16 @@ public final class InferenceProvider extends ContentProvider {
                 return setConfig(extras);
             case Config.METHOD_SYNC_REDUCE_STATE:
                 return syncReduceState(extras);
+            case Config.METHOD_SET_REDUCE_VOLUME_SHORTCUT:
+                return setReduceVolumeShortcut(extras);
             case Config.METHOD_REPORT_HOOK_ACTIVE:
                 return reportHookActive(extras);
+            case Config.METHOD_BEGIN_LOG_EXPORT:
+                return beginLogExport();
+            case Config.METHOD_REPORT_PROCESS_LOGS:
+                return reportProcessLogs(arg, extras);
+            case Config.METHOD_FINISH_LOG_EXPORT:
+                return finishLogExport(arg);
             case Config.METHOD_SET_MODEL_PATH:
                 return setModelPath(extras);
             case NotificationRecap.METHOD:
@@ -322,12 +358,20 @@ public final class InferenceProvider extends ContentProvider {
                 Config.KEY_REDUCE_FILTER_ICONS, Config.DEFAULT_REDUCE_FILTER_ICONS));
         out.putBoolean(Config.KEY_REDUCE_NORMAL_SOUNDS, prefs.getBoolean(Config.KEY_REDUCE_NORMAL_SOUNDS, false));
         out.putString(Config.KEY_INFERENCE_BACKEND, backend);
+        out.putBoolean(Config.KEY_REDUCE_VOLUME_SHORTCUT, prefs.getBoolean(
+                Config.KEY_REDUCE_VOLUME_SHORTCUT, Config.DEFAULT_REDUCE_VOLUME_SHORTCUT));
         out.putString(Config.KEY_MODEL_PATH, modelPath);
         out.putString(Config.KEY_DOWNLOAD_SOURCE, sanitizeDownloadSource(
                 prefs.getString(Config.KEY_DOWNLOAD_SOURCE, Config.DEFAULT_DOWNLOAD_SOURCE)));
         out.putBoolean(Config.KEY_WIFI_ONLY_DOWNLOAD, prefs.getBoolean(
                 Config.KEY_WIFI_ONLY_DOWNLOAD, Config.DEFAULT_WIFI_ONLY_DOWNLOAD));
         out.putBoolean(Config.KEY_ALWAYS_LOAD_MODEL, alwaysLoad);
+        String preferredBackend = Config.sanitizeMnnBackend(
+                prefs.getString(Config.KEY_MNN_BACKEND, Config.DEFAULT_MNN_BACKEND));
+        out.putString(Config.KEY_MNN_BACKEND, preferredBackend);
+        int hexArch = mimoBackend ? 0 : LlmEngine.detectHexagonArch(context);
+        out.putInt(Config.KEY_HEXAGON_ARCH, hexArch);
+        out.putBoolean(Config.KEY_HEXAGON_SUPPORTED, !mimoBackend && LlmEngine.hasHexagonSkel(context, hexArch));
         out.putBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS, prefs.getBoolean(
                 Config.KEY_SHOW_IN_SYSTEM_SETTINGS, Config.DEFAULT_SHOW_IN_SYSTEM_SETTINGS));
         out.putString(Config.KEY_GLOW_STYLE, Config.sanitizeGlowStyle(
@@ -339,11 +383,21 @@ public final class InferenceProvider extends ContentProvider {
         out.putBoolean(Config.KEY_SYSTEM_HOOK_ACTIVE, mLastSystemServerContactMs > 0L);
         out.putInt(Config.KEY_SYSTEM_HOOK_VERSION_CODE, mSystemHookVersionCode);
         out.putString(Config.KEY_SYSTEM_HOOK_FRAMEWORK, mSystemHookFramework);
+        String activeBackend;
+        boolean autoTargetsHexagon = true;
         synchronized (mStateLock) {
+            boolean loaded = mEngine != null && mEngine.isOpen();
+            activeBackend = loaded ? mEngine.activeBackend() : "";
+            if (loaded) {
+                autoTargetsHexagon = mEngine.autoTargetsHexagon();
+            }
             out.putBoolean(Config.KEY_ENGINE_LOADED,
                     mimoBackend ? mimoReady : mEngine != null && mEngine.isOpen());
             out.putBoolean(Config.KEY_ENGINE_LOADING, !mimoBackend && mEngineLoading);
         }
+        out.putString(Config.KEY_ACTIVE_BACKEND, activeBackend);
+        out.putString(Config.KEY_BACKEND_FALLBACK_REASON,
+                mimoBackend ? "" : LlmEngine.resolveFallbackReason(context, preferredBackend, activeBackend, autoTargetsHexagon));
         return out;
     }
 
@@ -372,6 +426,9 @@ public final class InferenceProvider extends ContentProvider {
             notifySystem = true;
             backendChanged = !newBackend.equals(currentBackend);
         }
+        boolean backendReloadNeeded = false;
+        String hardwareBackend = null;
+
         if (input.containsKey(Config.KEY_PROMOTION_FILTER)) {
             editor.putBoolean(Config.KEY_PROMOTION_FILTER, input.getBoolean(Config.KEY_PROMOTION_FILTER));
             changed = true;
@@ -474,6 +531,23 @@ public final class InferenceProvider extends ContentProvider {
             notifySystem = true;
             alwaysLoadChanged = true;
         }
+        if (input.containsKey(Config.KEY_MNN_BACKEND)) {
+            hardwareBackend = Config.sanitizeMnnBackend(input.getString(Config.KEY_MNN_BACKEND));
+            String prevBackend = Config.sanitizeMnnBackend(
+                    prefs.getString(Config.KEY_MNN_BACKEND, Config.DEFAULT_MNN_BACKEND));
+            editor.putString(Config.KEY_MNN_BACKEND, hardwareBackend);
+            changed = true;
+            notifySystem = true;
+            boolean autoDegraded;
+            synchronized (mStateLock) {
+                autoDegraded = Config.BACKEND_AUTO.equals(hardwareBackend)
+                        && mEngine != null && mEngine.isOpen()
+                        && mEngine.needsAutoNpuUpgrade(context);
+            }
+            backendReloadNeeded = !hardwareBackend.equals(prevBackend)
+                    || LlmEngine.isBackendTrippedForPreference(context, hardwareBackend)
+                    || autoDegraded;
+        }
         if (input.containsKey(Config.KEY_SHOW_IN_SYSTEM_SETTINGS)) {
             editor.putBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS,
                     input.getBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS));
@@ -497,6 +571,17 @@ public final class InferenceProvider extends ContentProvider {
                     .setPackage("com.android.systemui")
                     .putExtra(Config.KEY_GLOW_STYLE, newGlowStyle));
         }
+        if (hardwareBackend != null) {
+            LlmEngine.onBackendPreferenceChanged(context, hardwareBackend);
+        }
+        if (backendReloadNeeded && Config.INFERENCE_BACKEND_MNN.equals(newBackend)) {
+            resetEngineSync();
+            if (LlmEngine.isNativeWedged()) {
+                scheduleWedgedProcessRestart("backend_changed", 80L);
+            } else if (!alwaysLoadChanged && isAlwaysLoadEnabled()) {
+                schedulePreloadAsync();
+            }
+        }
         if (alwaysLoadChanged) {
             mAlwaysLoadModel = newAlwaysLoad;
         }
@@ -506,8 +591,14 @@ public final class InferenceProvider extends ContentProvider {
                     cancelIdleUnloadLocked();
                     mPendingUnload = false;
                     mFailedModelPath = null;
+                    mConsecutiveLoadFailures = 0;
+                    mNpuUpgradeAttempt = 0;
                 }
-                schedulePreloadAsync();
+                if (LlmEngine.isNativeWedged()) {
+                    scheduleWedgedProcessRestart("always_load_enabled", 80L);
+                } else {
+                    schedulePreloadAsync();
+                }
             } else if (alwaysLoadChanged && !newAlwaysLoad) {
                 requestImmediateUnloadAsync();
             }
@@ -554,6 +645,28 @@ public final class InferenceProvider extends ContentProvider {
         return out;
     }
 
+    /**
+     * Persists the volume panel shortcut toggle from system_server without bouncing
+     * ACTION_CONFIG_CHANGED back to system_server.
+     */
+    private Bundle setReduceVolumeShortcut(Bundle input) {
+        if (Binder.getCallingUid() != Process.SYSTEM_UID) {
+            throw new SecurityException("Only system_server can change the volume shortcut");
+        }
+        if (input == null || !input.containsKey(Config.KEY_REDUCE_VOLUME_SHORTCUT)) {
+            return error("missing volume shortcut setting");
+        }
+        Context context = getContext();
+        if (!context.getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean(Config.KEY_REDUCE_VOLUME_SHORTCUT,
+                        input.getBoolean(Config.KEY_REDUCE_VOLUME_SHORTCUT)).commit()) {
+            return error("could not save volume shortcut setting");
+        }
+        Bundle out = getConfig();
+        out.putString(OUT_STATUS, STATUS_OK);
+        return out;
+    }
+
     private Bundle reportHookActive(Bundle extras) {
         int caller = Binder.getCallingUid();
         if (caller != Process.SYSTEM_UID) {
@@ -581,6 +694,237 @@ public final class InferenceProvider extends ContentProvider {
         Bundle out = new Bundle();
         out.putString(OUT_STATUS, STATUS_OK);
         return out;
+    }
+
+    private boolean isAuthorizedLogReporter(int caller) {
+        if (caller == Process.SYSTEM_UID || caller == Process.myUid()) return true;
+        String name = getCallingPackage();
+        if (!"com.android.systemui".equals(name)
+                && !"com.android.settings".equals(name)
+                && !"com.miui.notification".equals(name)) {
+            return false;
+        }
+        try {
+            ApplicationInfo app = getContext().getPackageManager().getApplicationInfo(name, 0);
+            return app.uid == caller && (app.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+        } catch (PackageManager.NameNotFoundException missing) {
+            return false;
+        }
+    }
+
+    private Bundle beginLogExport() {
+        requireModuleCaller("Only the module can export logs");
+        String requestId = UUID.randomUUID().toString();
+        synchronized (mLogExportLock) {
+            mActiveLogExportId = requestId;
+            mActiveLogExportExpiryMs = SystemClock.elapsedRealtime() + LOG_EXPORT_TTL_MS;
+            mExportedProcessLogs.clear();
+        }
+        Bundle out = new Bundle();
+        out.putString(OUT_STATUS, STATUS_OK);
+        out.putString(Config.KEY_LOG_REQUEST_ID, requestId);
+        return out;
+    }
+
+    private Bundle reportProcessLogs(String arg, Bundle extras) {
+        int caller = Binder.getCallingUid();
+        if (!isAuthorizedLogReporter(caller)) {
+            throw new SecurityException("Caller cannot report process logs");
+        }
+        if (extras == null) return error("missing log payload");
+        String requestId = extras.getString(Config.KEY_LOG_REQUEST_ID);
+        String processLabel = extras.getString(Config.KEY_LOG_PROCESS, arg);
+        if (requestId == null || requestId.isEmpty() || processLabel == null || processLabel.isEmpty()) {
+            return error("invalid log report");
+        }
+        String text = extras.getString(Config.KEY_LOG_TEXT, "");
+        if (text == null) text = "";
+        if (text.length() > MAX_REPORTED_LOG_CHARS) {
+            text = "... (truncated) ...\n" + text.substring(text.length() - MAX_REPORTED_LOG_CHARS);
+        }
+        text = DiagnosticLog.sanitizeText(text);
+
+        Bundle copy = new Bundle();
+        copy.putString(Config.KEY_LOG_PROCESS, processLabel);
+        copy.putInt(Config.KEY_LOG_PID, extras.getInt(Config.KEY_LOG_PID, 0));
+        copy.putInt(Config.KEY_LOG_ENTRIES, extras.getInt(Config.KEY_LOG_ENTRIES, 0));
+        copy.putInt(Config.KEY_LOG_DROPPED, extras.getInt(Config.KEY_LOG_DROPPED, 0));
+        copy.putString(Config.KEY_LOG_TEXT, text);
+
+        synchronized (mLogExportLock) {
+            long now = SystemClock.elapsedRealtime();
+            if (!requestId.equals(mActiveLogExportId) || now > mActiveLogExportExpiryMs) {
+                return error("expired log export session");
+            }
+            if (!mExportedProcessLogs.containsKey(processLabel)
+                    && mExportedProcessLogs.size() >= MAX_EXPORT_PROCESSES) {
+                return error("too many process reports");
+            }
+            mExportedProcessLogs.put(processLabel, copy);
+        }
+        Bundle out = new Bundle();
+        out.putString(OUT_STATUS, STATUS_OK);
+        return out;
+    }
+
+    private Bundle finishLogExport(String requestId) {
+        requireModuleCaller("Only the module can finish log export");
+        Bundle processReports = new Bundle();
+        synchronized (mLogExportLock) {
+            if (requestId != null && requestId.equals(mActiveLogExportId)) {
+                for (Map.Entry<String, Bundle> entry : mExportedProcessLogs.entrySet()) {
+                    processReports.putBundle(entry.getKey(), entry.getValue());
+                }
+                mActiveLogExportId = null;
+                mActiveLogExportExpiryMs = 0L;
+                mExportedProcessLogs.clear();
+            }
+        }
+        Context context = getContext();
+        String fileLogs = context != null
+                ? DiagnosticLog.readPersistedLogs(context, "inference.log", MAX_REPORTED_LOG_CHARS)
+                : "";
+        DiagnosticLog.Snapshot ringSnap = DiagnosticLog.snapshot();
+
+        Bundle out = new Bundle();
+        out.putString(OUT_STATUS, STATUS_OK);
+        out.putInt(Config.KEY_INFERENCE_PID, Process.myPid());
+        out.putBundle(Config.KEY_PROCESS_LOG_BUNDLE, processReports);
+        out.putString(Config.KEY_INFERENCE_FILE_LOGS, fileLogs);
+        out.putString(Config.KEY_INFERENCE_RING_LOGS, ringSnap.text);
+        out.putInt(Config.KEY_LOG_ENTRIES, ringSnap.entryCount);
+        out.putInt(Config.KEY_LOG_DROPPED, ringSnap.droppedCount);
+        out.putString(Config.KEY_INFERENCE_DIAGNOSTICS, buildInferenceDiagnosticsSummary());
+        return out;
+    }
+
+    private String buildInferenceDiagnosticsSummary() {
+        Context context = getContext();
+        Bundle cfg = getConfig();
+        StringBuilder sb = new StringBuilder(2048);
+        sb.append("inference_pid=").append(Process.myPid()).append('\n');
+
+        String loadedPath;
+        String loadedPref;
+        String activeBackend;
+        boolean loaded;
+        boolean loading;
+        int activeInf;
+        int loadFailures;
+        int npuAttempts;
+        synchronized (mStateLock) {
+            loaded = mEngine != null && mEngine.isOpen();
+            loading = mEngineLoading;
+            activeBackend = loaded ? mEngine.activeBackend() : "";
+            loadedPath = mLoadedModelPath != null ? mLoadedModelPath : "";
+            loadedPref = mLoadedBackendPref != null ? mLoadedBackendPref : "";
+            activeInf = mActiveInferences;
+            loadFailures = mConsecutiveLoadFailures;
+            npuAttempts = mNpuUpgradeAttempt;
+        }
+        sb.append("engine_loaded=").append(loaded)
+                .append(", engine_loading=").append(loading)
+                .append(", active_backend=").append(activeBackend.isEmpty() ? "none" : activeBackend)
+                .append(", loaded_pref=").append(loadedPref.isEmpty() ? "none" : loadedPref)
+                .append(", active_inferences=").append(activeInf)
+                .append(", consecutive_load_failures=").append(loadFailures)
+                .append(", npu_upgrade_attempts=").append(npuAttempts)
+                .append('\n');
+        if (!loadedPath.isEmpty()) {
+            sb.append("loaded_model_path=").append(loadedPath).append('\n');
+        }
+        long lastSysContact = mLastSystemServerContactMs;
+        long contactAgeSec = lastSysContact > 0L
+                ? Math.max(0L, (SystemClock.elapsedRealtime() - lastSysContact) / 1000L)
+                : -1L;
+        sb.append("system_server_contact=").append(lastSysContact > 0L ? (contactAgeSec + "s ago") : "never")
+                .append(", hook_version_code=").append(mSystemHookVersionCode)
+                .append(", hook_framework=").append(mSystemHookFramework.isEmpty() ? "unknown" : mSystemHookFramework)
+                .append('\n');
+
+        sb.append("\n[Config]\n");
+        sb.append("group_summary=").append(cfg.getBoolean(Config.KEY_GROUP_SUMMARY))
+                .append(", summarize_screen_on=").append(cfg.getBoolean(Config.KEY_SUMMARIZE_SCREEN_ON))
+                .append(", threshold=").append(cfg.getInt(Config.KEY_NOTIFICATION_THRESHOLD))
+                .append(", wait_seconds=").append(cfg.getInt(Config.KEY_WAIT_SECONDS))
+                .append(", min_length=").append(cfg.getInt(Config.KEY_MIN_LENGTH))
+                .append('\n');
+        sb.append("notification_recap=").append(cfg.getBoolean(Config.KEY_NOTIFICATION_RECAP))
+                .append(", recap_screen_on=").append(cfg.getBoolean(Config.KEY_RECAP_SCREEN_ON))
+                .append(", recap_min_length=").append(cfg.getInt(Config.KEY_RECAP_MIN_LENGTH))
+                .append('\n');
+        sb.append("classify_enabled=").append(cfg.getBoolean(Config.KEY_CLASSIFY_ENABLED))
+                .append(", priority_enabled=").append(cfg.getBoolean(Config.KEY_PRIORITY_ENABLED))
+                .append(", promotion_filter=").append(cfg.getBoolean(Config.KEY_PROMOTION_FILTER))
+                .append('\n');
+        sb.append("reduce_enabled=").append(cfg.getBoolean(Config.KEY_REDUCE_ENABLED))
+                .append(", lock_screen_only=").append(cfg.getBoolean(Config.KEY_REDUCE_LOCK_SCREEN_ONLY))
+                .append(", filter_icons=").append(cfg.getBoolean(Config.KEY_REDUCE_FILTER_ICONS))
+                .append(", normal_sounds=").append(cfg.getBoolean(Config.KEY_REDUCE_NORMAL_SOUNDS))
+                .append(", volume_shortcut=").append(cfg.getBoolean(Config.KEY_REDUCE_VOLUME_SHORTCUT))
+                .append('\n');
+        sb.append("always_load_model=").append(cfg.getBoolean(Config.KEY_ALWAYS_LOAD_MODEL))
+                .append(", inference_backend=").append(cfg.getString(Config.KEY_INFERENCE_BACKEND, ""))
+                .append(", fallback_reason=").append(cfg.getString(Config.KEY_BACKEND_FALLBACK_REASON, ""))
+                .append('\n');
+        sb.append("glow_style=").append(cfg.getString(Config.KEY_GLOW_STYLE, ""))
+                .append(", show_in_system_settings=").append(cfg.getBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS))
+                .append(", download_source=").append(cfg.getString(Config.KEY_DOWNLOAD_SOURCE, ""))
+                .append(", wifi_only_download=").append(cfg.getBoolean(Config.KEY_WIFI_ONLY_DOWNLOAD))
+                .append('\n');
+
+        sb.append("\n[Backend Circuit Breaker]\n");
+        sb.append(LlmEngine.buildDiagnosticsSummary(context)).append('\n');
+
+        String modelPath = cfg.getString(Config.KEY_MODEL_PATH, Config.DEFAULT_MODEL_PATH);
+        File modelDir = new File(modelPath);
+        sb.append("\n[Model]\n");
+        sb.append("configured_path=").append(modelPath)
+                .append(", ready=").append(cfg.getBoolean(Config.KEY_MODEL_READY))
+                .append('\n');
+        if (modelDir.isDirectory()) {
+            File[] files = modelDir.listFiles();
+            if (files != null) {
+                Arrays.sort(files, Comparator.comparing(File::getName));
+                sb.append("files:");
+                for (File f : files) {
+                    if (f.isFile()) {
+                        sb.append(' ').append(f.getName()).append('(')
+                                .append(ModelCatalog.formatBytes(f.length())).append(')');
+                    }
+                }
+                sb.append('\n');
+            }
+            File cfgJson = new File(modelDir, "config.json");
+            if (cfgJson.isFile() && cfgJson.length() <= 16_384L) {
+                try {
+                    String raw = new String(Files.readAllBytes(cfgJson.toPath()), StandardCharsets.UTF_8).trim();
+                    if (raw.length() > 4096) raw = raw.substring(0, 4096) + "\n... (truncated)";
+                    sb.append("config.json:\n").append(raw).append('\n');
+                } catch (Throwable t) {
+                    sb.append("config.json: read error: ").append(t.getMessage()).append('\n');
+                }
+            }
+        }
+        if (context != null) {
+            try {
+                File root = ModelCatalog.modelsRoot(context);
+                File[] dirs = root.listFiles();
+                if (dirs != null && dirs.length > 0) {
+                    Arrays.sort(dirs, Comparator.comparing(File::getName));
+                    sb.append("installed_dirs:");
+                    for (File d : dirs) {
+                        if (d.isDirectory()) {
+                            sb.append(' ').append(d.getName())
+                                    .append(ModelCatalog.isModelDirValid(d) ? "(valid)" : "(incomplete)");
+                        }
+                    }
+                    sb.append('\n');
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return sb.toString().trim();
     }
 
     private static void requestTileRefresh(Context context) {
@@ -617,12 +961,17 @@ public final class InferenceProvider extends ContentProvider {
         }
 
         SharedPreferences prefs = context.getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE);
+        String prevPath = readConfiguredModelPath();
         if (!prefs.edit().putString(Config.KEY_MODEL_PATH, validatedPath).commit()) {
             return error("could not save model path");
         }
+        if (!validatedPath.equals(prevPath)) {
+            LlmEngine.clearAllTrippedBackends(context);
+        }
         resetEngineSync();
-        if (isAlwaysLoadEnabled()
-                && Config.INFERENCE_BACKEND_MNN.equals(readInferenceBackend())) {
+        if (LlmEngine.isNativeWedged()) {
+            scheduleWedgedProcessRestart("set_model_path", 80L);
+        } else if (isMnnBackend() && isAlwaysLoadEnabled()) {
             schedulePreloadAsync();
         }
         context.sendBroadcast(new Intent(Config.ACTION_CONFIG_CHANGED).setPackage("android"));
@@ -657,12 +1006,47 @@ public final class InferenceProvider extends ContentProvider {
                 Config.PREFS_NAME, Context.MODE_PRIVATE);
         String selected = prefs.getString(Config.KEY_MODEL_PATH, null);
         if (selected != null) return selected;
-        File root = ModelCatalog.modelsRoot(context);
-        File recommended = new File(root, "qwen3.5-0.8b-mnn");
-        File legacy = new File(root, "qwen3-1.7b-mnn");
-        if (!new File(recommended, "config.json").isFile()
-                && new File(legacy, "config.json").isFile()) return legacy.getAbsolutePath();
-        return recommended.getAbsolutePath();
+        return ModelCatalog.defaultModelDir(context).getAbsolutePath();
+    }
+
+    private String readConfiguredBackend() {
+        Context context = getContext();
+        if (context == null) return Config.DEFAULT_MNN_BACKEND;
+        SharedPreferences prefs = context.getSharedPreferences(
+                Config.PREFS_NAME, Context.MODE_PRIVATE);
+        return Config.sanitizeMnnBackend(
+                prefs.getString(Config.KEY_MNN_BACKEND, Config.DEFAULT_MNN_BACKEND));
+    }
+
+    private void scheduleWedgedProcessRestart(String reason, long delayMs) {
+        if (!sRestartScheduled.compareAndSet(false, true)) return;
+        DiagnosticLog.e(TAG, "Scheduling :inference process restart (" + reason + ") in " + delayMs + "ms");
+        notifyEngineStateChanged();
+        Thread killer = new Thread(() -> {
+            try {
+                Thread.sleep(Math.max(20L, delayMs));
+            } catch (InterruptedException ignored) {
+            }
+            Process.killProcess(Process.myPid());
+            System.exit(10);
+        }, "LocalAiNotif-wedged-restart");
+        killer.setDaemon(true);
+        killer.start();
+    }
+
+    private Bundle restartingIfWedged(String stage) {
+        if (!isMnnBackend() || !LlmEngine.isNativeWedged()) return null;
+        synchronized (mStateLock) {
+            cancelNpuUpgradeLocked();
+            mEngine = null;
+            mLoadedModelPath = null;
+            mLoadedBackendPref = null;
+            mEngineLoading = false;
+        }
+        scheduleWedgedProcessRestart(stage + ":" + LlmEngine.wedgedBackend(), 80L);
+        Bundle out = new Bundle();
+        out.putString(OUT_STATUS, Config.STATUS_RESTARTING);
+        return out;
     }
 
     private String readInferenceBackend() {
@@ -761,12 +1145,16 @@ public final class InferenceProvider extends ContentProvider {
         GenerationBudget budget = new GenerationBudget();
         beginInference();
         try {
+            Bundle restarting = restartingIfWedged("recap_entry");
+            if (restarting != null) return restarting;
             TextGenerator firstGenerator = generatorFor(
                     backend, base + "-recap-1", MIMO_RECAP_TEMPERATURE, budget);
             if (firstGenerator == null) return error("model unavailable");
             String recap = finalizeRecap(firstGenerator.generate(RECAP_SYSTEM_PROMPT,
                     source + "\n只写一至两句，总长不超过28个汉字或12个英文词。"
                             + "删掉客套话，使用最短的措辞。" + NO_THINK, 128), title, body);
+            restarting = restartingIfWedged("recap_gen");
+            if (restarting != null) return restarting;
             if (recap.isEmpty() || displayUnits(recap) > RECAP_MAX_BODY_UNITS) {
                 TextGenerator retryGenerator = generatorFor(
                         backend, base + "-recap-2", MIMO_RECAP_TEMPERATURE, budget);
@@ -776,6 +1164,8 @@ public final class InferenceProvider extends ContentProvider {
                                         + "不得逐项罗列全部内容，中文严格最多24字，英文最多10词。"
                                         + NO_THINK, 80),
                         title, body);
+                restarting = restartingIfWedged("recap_retry");
+                if (restarting != null) return restarting;
                 if (!shorter.isEmpty() && displayUnits(shorter) <= RECAP_MAX_BODY_UNITS) {
                     recap = shorter;
                 } else {
@@ -830,6 +1220,8 @@ public final class InferenceProvider extends ContentProvider {
         GenerationBudget budget = new GenerationBudget();
         beginInference();
         try {
+            Bundle restarting = restartingIfWedged("summarize_entry");
+            if (restarting != null) return restarting;
             String app = appLabel(input);
 
             Bundle out = new Bundle();
@@ -846,8 +1238,10 @@ public final class InferenceProvider extends ContentProvider {
                             generated = generateSingle(
                                     generator, app, titles.get(i), messages.get(i));
                         } catch (Throwable t) {
-                            Log.e(TAG, "Single summary generation failed");
+                            DiagnosticLog.e(TAG, "Single summary generation failed");
                         }
+                        restarting = restartingIfWedged("summarize_single");
+                        if (restarting != null) return restarting;
                     }
                     outputs.add(generated != null ? generated : "");
                     errors.add(generated != null ? STATUS_OK : STATUS_ERROR);
@@ -866,8 +1260,10 @@ public final class InferenceProvider extends ContentProvider {
                         generatedGroup = generateGroup(
                                 generator, app, total, distinctTitles, messages, titles);
                     } catch (Throwable t) {
-                        Log.e(TAG, "Group summary generation failed");
+                        DiagnosticLog.e(TAG, "Group summary generation failed");
                     }
+                    restarting = restartingIfWedged("summarize_group");
+                    if (restarting != null) return restarting;
                 }
                 // Authentic-only contract: never fabricate extractive truncation disguised as an AI summary.
                 out.putString(OUT_GROUP, generatedGroup != null ? generatedGroup : "");
@@ -896,10 +1292,14 @@ public final class InferenceProvider extends ContentProvider {
         String[][] predictions;
         beginInference();
         try {
+            Bundle restarting = restartingIfWedged("classify_entry");
+            if (restarting != null) return restarting;
             TextGenerator generator = generatorFor(
                     backend, base + "-classify", MIMO_CLASSIFY_TEMPERATURE, budget);
             predictions = generator == null ? null
                     : Classifier.llm(generator, titles, messages, packages, channels);
+            restarting = restartingIfWedged("classify_gen");
+            if (restarting != null) return restarting;
         } finally {
             endInference();
         }
@@ -913,7 +1313,7 @@ public final class InferenceProvider extends ContentProvider {
             vips.add(classified ? prediction[1] : "false");
             errors.add(classified ? STATUS_OK : STATUS_ERROR);
             if (classified) {
-                Log.i(TAG, "classify " + i + ": class=" + prediction[0]
+                DiagnosticLog.i(TAG, "classify " + i + ": class=" + prediction[0]
                         + " vip=" + prediction[1]);
             }
         }
@@ -929,25 +1329,34 @@ public final class InferenceProvider extends ContentProvider {
         synchronized (mStateLock) {
             mActiveInferences++;
             cancelIdleUnloadLocked();
+            cancelNpuUpgradeLocked();
         }
     }
 
     private void endInference() {
         boolean mnnBackend = isMnnBackend();
         LlmEngine toClose = null;
+        boolean notifyBackendDemoted = false;
         synchronized (mStateLock) {
             if (mActiveInferences > 0) {
                 mActiveInferences--;
+            }
+            if (mEngine != null && mEngine.consumeDemotedFromHexagon()) {
+                mLastNpuAttemptElapsedMs = SystemClock.elapsedRealtime();
+                mNpuUpgradeAttempt = 0;
+                notifyBackendDemoted = true;
             }
             if (mActiveInferences == 0) {
                 if (mPendingUnload || (!mnnBackend && mEngine != null)) {
                     mPendingUnload = false;
                     cancelIdleUnloadLocked();
+                    cancelNpuUpgradeLocked();
                     toClose = detachEngineLocked();
                 } else if (!isAlwaysLoadEnabled() && mEngine != null) {
                     scheduleIdleUnloadLocked(mEngineGeneration);
                 } else if (isAlwaysLoadEnabled() && mnnBackend) {
                     cancelIdleUnloadLocked();
+                    scheduleAutoNpuUpgradeIfDueLocked();
                 }
             }
         }
@@ -958,18 +1367,36 @@ public final class InferenceProvider extends ContentProvider {
                 synchronized (mLoadLock) {
                     closeQuietly(closing);
                 }
-                Log.i(TAG, "Unloaded MNN engine after active inference finished");
+                DiagnosticLog.i(TAG, "Unloaded MNN engine after active inference finished");
                 notifyEngineStateChanged();
             });
+        } else if (notifyBackendDemoted) {
+            notifyEngineStateChanged();
         }
+    }
+
+    private boolean mayAttemptOnDemandNpuUpgradeLocked() {
+        if (mEngine == null || !mEngine.isOpen() || mActiveInferences > 1) {
+            return false;
+        }
+        if (!mEngine.needsAutoNpuUpgrade(getContext())) {
+            return false;
+        }
+        long elapsed = SystemClock.elapsedRealtime() - mLastNpuAttemptElapsedMs;
+        return mLastNpuAttemptElapsedMs == 0L || elapsed >= NPU_ON_DEMAND_RETRY_INTERVAL_MS;
     }
 
     /** Loads the MNN engine on demand for an active inference request. */
     private LlmEngine ensureEngineForInference() {
         if (!isMnnBackend()) return null;
+        if (LlmEngine.isNativeWedged()) return null;
         String modelDir = readConfiguredModelPath();
+        String backendPref = readConfiguredBackend();
         synchronized (mStateLock) {
-            if (mEngine != null && mEngine.isOpen() && modelDir.equals(mLoadedModelPath)) {
+            if (mEngine != null && mEngine.isOpen()
+                    && modelDir.equals(mLoadedModelPath)
+                    && backendPref.equals(mLoadedBackendPref)
+                    && !mayAttemptOnDemandNpuUpgradeLocked()) {
                 return mEngine;
             }
             if (mEngine == null && loadCoolingDown(modelDir)) {
@@ -978,23 +1405,33 @@ public final class InferenceProvider extends ContentProvider {
         }
 
         synchronized (mLoadLock) {
+            if (LlmEngine.isNativeWedged()) return null;
             LlmEngine staleEngine = null;
             long loadGen;
             File config;
             synchronized (mStateLock) {
                 modelDir = readConfiguredModelPath();
-                if (mEngine != null && mEngine.isOpen() && modelDir.equals(mLoadedModelPath)) {
-                    return mEngine;
+                backendPref = readConfiguredBackend();
+                if (mEngine != null && mEngine.isOpen()
+                        && modelDir.equals(mLoadedModelPath)
+                        && backendPref.equals(mLoadedBackendPref)) {
+                    if (!mayAttemptOnDemandNpuUpgradeLocked()
+                            || !LlmEngine.canAttemptAutoHexagonNow(getContext())) {
+                        return mEngine;
+                    }
+                    DiagnosticLog.i(TAG, "Auto mode on-demand retry: upgrading from fallback backend="
+                            + mEngine.activeBackend() + " to Hexagon NPU");
                 }
-                if (loadCoolingDown(modelDir)) return null;
+                if (mEngine == null && loadCoolingDown(modelDir)) return null;
                 if (mEngine != null) {
                     staleEngine = detachEngineLocked();
                 }
                 config = new File(modelDir, "config.json");
                 if (!config.isFile()) {
-                    Log.w(TAG, "No model config at " + config);
+                    DiagnosticLog.w(TAG, "No model config at " + config);
                     return null;
                 }
+                cancelNpuUpgradeLocked();
                 loadGen = mEngineGeneration;
                 mEngineLoading = true;
             }
@@ -1003,21 +1440,19 @@ public final class InferenceProvider extends ContentProvider {
             }
             notifyEngineStateChanged();
 
-            LlmEngine created = createEngineSafely(modelDir, config);
+            LlmEngine created = createEngineSafely(modelDir, config, backendPref);
             LlmEngine discard = null;
             LlmEngine result = null;
             synchronized (mStateLock) {
                 mEngineLoading = false;
                 if (created == null) {
-                    if (mEngineGeneration == loadGen) {
+                    if (mEngineGeneration == loadGen && !LlmEngine.isNativeWedged()) {
                         recordLoadFailure(modelDir);
                     }
                 } else if (mEngineGeneration != loadGen) {
                     discard = created;
                 } else {
-                    mEngine = created;
-                    mLoadedModelPath = modelDir;
-                    mFailedModelPath = null;
+                    onEngineInstalledLocked(created, modelDir, backendPref);
                     result = created;
                 }
             }
@@ -1035,7 +1470,9 @@ public final class InferenceProvider extends ContentProvider {
 
     private void recordLoadFailure(String modelDir) {
         mFailedModelPath = modelDir;
-        long delay = TimeUnit.MINUTES.toMillis(5);
+        int idx = Math.min(mConsecutiveLoadFailures, LOAD_FAILURE_RETRY_DELAYS_MS.length - 1);
+        long delay = LOAD_FAILURE_RETRY_DELAYS_MS[idx];
+        mConsecutiveLoadFailures++;
         mLoadRetryAt = SystemClock.elapsedRealtime() + delay;
         if (isAlwaysLoadEnabled() && isMnnBackend()) {
             long retryAt = mLoadRetryAt;
@@ -1054,10 +1491,12 @@ public final class InferenceProvider extends ContentProvider {
     }
 
     private void preloadEngineIfEnabled() {
-        if (!isAlwaysLoadEnabled() || !isMnnBackend()) return;
+        if (!isAlwaysLoadEnabled() || !isMnnBackend() || LlmEngine.isNativeWedged()) return;
         synchronized (mLoadLock) {
+            if (LlmEngine.isNativeWedged()) return;
             LlmEngine staleEngine = null;
             String modelDir;
+            String backendPref;
             File config;
             long loadGen;
             synchronized (mStateLock) {
@@ -1065,18 +1504,28 @@ public final class InferenceProvider extends ContentProvider {
                 cancelIdleUnloadLocked();
                 mPendingUnload = false;
                 modelDir = readConfiguredModelPath();
-                if (mEngine != null && mEngine.isOpen() && modelDir.equals(mLoadedModelPath)) {
-                    return;
+                backendPref = readConfiguredBackend();
+                if (mEngine != null && mEngine.isOpen()
+                        && modelDir.equals(mLoadedModelPath)
+                        && backendPref.equals(mLoadedBackendPref)) {
+                    if (mActiveInferences > 0 || !mEngine.needsAutoNpuUpgrade(getContext())) {
+                        return;
+                    }
+                    if (!LlmEngine.canAttemptAutoHexagonNow(getContext())) {
+                        scheduleAutoNpuUpgradeIfDueLocked();
+                        return;
+                    }
                 }
-                if (loadCoolingDown(modelDir)) {
+                if (mEngine == null && loadCoolingDown(modelDir)) {
                     return;
                 }
                 File dir = new File(modelDir);
                 config = new File(dir, "config.json");
                 if (!ModelCatalog.isModelDirValid(dir) || !config.isFile()) {
-                    Log.i(TAG, "Skip preload: no valid model at " + modelDir);
+                    DiagnosticLog.i(TAG, "Skip preload: no valid model at " + modelDir);
                     return;
                 }
+                cancelNpuUpgradeLocked();
                 if (mEngine != null) {
                     staleEngine = detachEngineLocked();
                 }
@@ -1088,8 +1537,15 @@ public final class InferenceProvider extends ContentProvider {
             }
             notifyEngineStateChanged();
 
-            Log.i(TAG, "Preloading MNN engine (" + modelDir + ")");
-            LlmEngine created = createEngineSafely(modelDir, config);
+            DiagnosticLog.i(TAG, "Preloading MNN engine (" + modelDir + ", backend=" + backendPref + ")");
+            LlmEngine created = createEngineSafely(modelDir, config, backendPref);
+            if (LlmEngine.isNativeWedged()) {
+                synchronized (mStateLock) {
+                    mEngineLoading = false;
+                }
+                scheduleWedgedProcessRestart("preload_wedged:" + LlmEngine.wedgedBackend(), 50L);
+                return;
+            }
             LlmEngine discard = null;
             synchronized (mStateLock) {
                 mEngineLoading = false;
@@ -1104,9 +1560,7 @@ public final class InferenceProvider extends ContentProvider {
                 } else if (!keep) {
                     discard = created;
                 } else {
-                    mEngine = created;
-                    mLoadedModelPath = modelDir;
-                    mFailedModelPath = null;
+                    onEngineInstalledLocked(created, modelDir, backendPref);
                     if (!isAlwaysLoadEnabled() && mActiveInferences == 0) {
                         scheduleIdleUnloadLocked(mEngineGeneration);
                     }
@@ -1114,7 +1568,151 @@ public final class InferenceProvider extends ContentProvider {
             }
             if (discard != null) {
                 closeQuietly(discard);
-                Log.i(TAG, "Discarded preloaded MNN engine after state change");
+                DiagnosticLog.i(TAG, "Discarded preloaded MNN engine after state change");
+            }
+            notifyEngineStateChanged();
+        }
+    }
+
+    private void onEngineInstalledLocked(LlmEngine created, String modelDir, String backendPref) {
+        mEngine = created;
+        mLoadedModelPath = modelDir;
+        mLoadedBackendPref = backendPref;
+        mFailedModelPath = null;
+        mConsecutiveLoadFailures = 0;
+        mLastNpuAttemptElapsedMs = SystemClock.elapsedRealtime();
+        Context context = getContext();
+        if (Config.BACKEND_HEXAGON.equals(created.activeBackend())) {
+            mNpuUpgradeAttempt = 0;
+            cancelNpuUpgradeLocked();
+        } else if (isAlwaysLoadEnabled()
+                && mActiveInferences == 0
+                && created.needsAutoNpuUpgrade(context)
+                && (mNpuUpgradeAttempt < NPU_BG_RETRY_DELAYS_MS.length
+                        || LlmEngine.remainingAutoNpuCooldownMs(context) > 0L)) {
+            scheduleAutoNpuUpgradeLocked(mEngineGeneration);
+        }
+    }
+
+    private void scheduleAutoNpuUpgradeIfDueLocked() {
+        Context context = getContext();
+        if (mEngine == null || !mEngine.needsAutoNpuUpgrade(context)) return;
+        if (mNpuUpgradeAttempt < NPU_BG_RETRY_DELAYS_MS.length
+                || LlmEngine.remainingAutoNpuCooldownMs(context) > 0L
+                || (SystemClock.elapsedRealtime() - mLastNpuAttemptElapsedMs)
+                        >= NPU_POST_INFERENCE_RETRY_INTERVAL_MS) {
+            scheduleAutoNpuUpgradeLocked(mEngineGeneration);
+        }
+    }
+
+    private void scheduleAutoNpuUpgradeLocked(long expectedGen) {
+        cancelNpuUpgradeLocked();
+        Context context = getContext();
+        long cooldownMs = LlmEngine.remainingAutoNpuCooldownMs(context);
+        if (cooldownMs < 0L) {
+            return;
+        }
+        long baseDelayMs = mNpuUpgradeAttempt < NPU_BG_RETRY_DELAYS_MS.length
+                ? NPU_BG_RETRY_DELAYS_MS[mNpuUpgradeAttempt]
+                : NPU_BG_RETRY_DELAYS_MS[NPU_BG_RETRY_DELAYS_MS.length - 1];
+        long delayMs = Math.max(baseDelayMs, cooldownMs > 0L ? cooldownMs + 300L : 0L);
+        mNpuUpgradeTask = mIdleScheduler.schedule(
+                () -> mLifecycleExecutor.execute(() -> tryUpgradeToAutoNpu(expectedGen)),
+                delayMs,
+                TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelNpuUpgradeLocked() {
+        if (mNpuUpgradeTask != null) {
+            mNpuUpgradeTask.cancel(false);
+            mNpuUpgradeTask = null;
+        }
+    }
+
+    private void tryUpgradeToAutoNpu(long expectedGen) {
+        if (LlmEngine.isNativeWedged()) return;
+        synchronized (mLoadLock) {
+            if (LlmEngine.isNativeWedged()) return;
+            Context context = getContext();
+            LlmEngine staleEngine;
+            String modelDir;
+            String backendPref;
+            File config;
+            long loadGen;
+            synchronized (mStateLock) {
+                mNpuUpgradeTask = null;
+                if (!isAlwaysLoadEnabled()
+                        || mPendingUnload
+                        || mActiveInferences > 0
+                        || mEngineGeneration != expectedGen
+                        || mEngine == null
+                        || !mEngine.isOpen()
+                        || !mEngine.needsAutoNpuUpgrade(context)) {
+                    return;
+                }
+                if (!LlmEngine.canAttemptAutoHexagonNow(context)) {
+                    if (mEngine.needsAutoNpuUpgrade(context)) {
+                        mNpuUpgradeAttempt++;
+                        mLastNpuAttemptElapsedMs = SystemClock.elapsedRealtime();
+                        if (mNpuUpgradeAttempt < NPU_BG_RETRY_DELAYS_MS.length
+                                || LlmEngine.remainingAutoNpuCooldownMs(context) > 0L) {
+                            scheduleAutoNpuUpgradeLocked(mEngineGeneration);
+                        }
+                    }
+                    return;
+                }
+                modelDir = readConfiguredModelPath();
+                backendPref = readConfiguredBackend();
+                if (!Config.BACKEND_AUTO.equals(backendPref)) {
+                    return;
+                }
+                File dir = new File(modelDir);
+                config = new File(dir, "config.json");
+                if (!ModelCatalog.isModelDirValid(dir) || !config.isFile()) {
+                    return;
+                }
+                DiagnosticLog.i(TAG, "Auto mode background retry: upgrading from " + mEngine.activeBackend()
+                        + " to Hexagon NPU (attempt " + (mNpuUpgradeAttempt + 1) + ")");
+                mNpuUpgradeAttempt++;
+                staleEngine = detachEngineLocked();
+                loadGen = mEngineGeneration;
+                mEngineLoading = true;
+            }
+            closeQuietly(staleEngine);
+            notifyEngineStateChanged();
+
+            LlmEngine created = createEngineSafely(modelDir, config, backendPref);
+            if (LlmEngine.isNativeWedged()) {
+                synchronized (mStateLock) {
+                    mEngineLoading = false;
+                }
+                scheduleWedgedProcessRestart("npu_upgrade_wedged:" + LlmEngine.wedgedBackend(), 50L);
+                return;
+            }
+            LlmEngine discard = null;
+            synchronized (mStateLock) {
+                mEngineLoading = false;
+                boolean keep = (mEngineGeneration == loadGen)
+                        && !mPendingUnload
+                        && (isAlwaysLoadEnabled() || mActiveInferences > 0);
+                if (created == null) {
+                    if (mEngineGeneration == loadGen) {
+                        recordLoadFailure(modelDir);
+                    }
+                } else if (!keep) {
+                    discard = created;
+                } else {
+                    if (Config.BACKEND_HEXAGON.equals(created.activeBackend())) {
+                        DiagnosticLog.i(TAG, "Auto mode successfully upgraded inference backend to Hexagon NPU");
+                    }
+                    onEngineInstalledLocked(created, modelDir, backendPref);
+                    if (!isAlwaysLoadEnabled() && mActiveInferences == 0) {
+                        scheduleIdleUnloadLocked(mEngineGeneration);
+                    }
+                }
+            }
+            if (discard != null) {
+                closeQuietly(discard);
             }
             notifyEngineStateChanged();
         }
@@ -1124,9 +1722,10 @@ public final class InferenceProvider extends ContentProvider {
         LlmEngine toClose = null;
         synchronized (mStateLock) {
             cancelIdleUnloadLocked();
+            cancelNpuUpgradeLocked();
             if (mActiveInferences > 0) {
                 mPendingUnload = true;
-                Log.i(TAG, "Always-load disabled during inference; will unload on completion");
+                DiagnosticLog.i(TAG, "Always-load disabled during inference; will unload on completion");
             } else {
                 mPendingUnload = false;
                 mEngineGeneration++;
@@ -1140,7 +1739,7 @@ public final class InferenceProvider extends ContentProvider {
                 synchronized (mLoadLock) {
                     closeQuietly(closing);
                 }
-                Log.i(TAG, "Unloaded MNN engine after always-load was disabled");
+                DiagnosticLog.i(TAG, "Unloaded MNN engine after always-load was disabled");
                 notifyEngineStateChanged();
             });
         } else {
@@ -1173,6 +1772,7 @@ public final class InferenceProvider extends ContentProvider {
                     || mEngineGeneration != expectedGen) {
                 return;
             }
+            cancelNpuUpgradeLocked();
             mEngineGeneration++;
             toClose = detachEngineLocked();
         }
@@ -1182,7 +1782,7 @@ public final class InferenceProvider extends ContentProvider {
             synchronized (mLoadLock) {
                 closeQuietly(closing);
             }
-            Log.i(TAG, "Idle timeout (" + TimeUnit.MILLISECONDS.toSeconds(IDLE_UNLOAD_DELAY_MS)
+            DiagnosticLog.i(TAG, "Idle timeout (" + TimeUnit.MILLISECONDS.toSeconds(IDLE_UNLOAD_DELAY_MS)
                     + "s) reached; unloaded MNN engine");
             notifyEngineStateChanged();
         });
@@ -1192,17 +1792,18 @@ public final class InferenceProvider extends ContentProvider {
         LlmEngine old = mEngine;
         mEngine = null;
         mLoadedModelPath = null;
+        mLoadedBackendPref = null;
         return old;
     }
 
-    private LlmEngine createEngineSafely(String modelDir, File config) {
+    private LlmEngine createEngineSafely(String modelDir, File config, String backendPref) {
         try {
-            LlmEngine engine = LlmEngine.create(getContext(), config.getAbsolutePath());
-            Log.i(TAG, "MNN engine " + (engine != null ? "ready" : "create failed")
+            LlmEngine engine = LlmEngine.create(getContext(), config.getAbsolutePath(), backendPref);
+            DiagnosticLog.i(TAG, "MNN engine " + (engine != null ? "ready (" + engine.activeBackend() + ")" : "create failed")
                     + " (" + modelDir + ")");
             return engine;
         } catch (Throwable t) {
-            Log.e(TAG, "engine create: " + t);
+            DiagnosticLog.e(TAG, "engine create: " + t);
             return null;
         }
     }
@@ -1249,9 +1850,14 @@ public final class InferenceProvider extends ContentProvider {
             return out;
         }
         boolean preload = extras != null && extras.getBoolean(Config.KEY_RESET_PRELOAD, false);
+        if (extras != null && extras.getBoolean(Config.KEY_CLEAR_TRIPPED_BACKENDS, false)) {
+            LlmEngine.clearAllTrippedBackends(getContext());
+        }
         resetEngineSync();
         boolean modelReady = ModelCatalog.isModelDirValid(new File(readConfiguredModelPath()));
-        if (preload && isAlwaysLoadEnabled() && modelReady) {
+        if (LlmEngine.isNativeWedged()) {
+            scheduleWedgedProcessRestart("manual_reset", 80L);
+        } else if (preload && isAlwaysLoadEnabled() && modelReady) {
             schedulePreloadAsync();
         } else if (isAlwaysLoadEnabled() && !modelReady) {
             Context context = getContext();
@@ -1269,14 +1875,17 @@ public final class InferenceProvider extends ContentProvider {
         synchronized (mLoadLock) {
             synchronized (mStateLock) {
                 cancelIdleUnloadLocked();
+                cancelNpuUpgradeLocked();
                 mPendingUnload = false;
                 mEngineGeneration++;
                 mFailedModelPath = null;
+                mConsecutiveLoadFailures = 0;
+                mNpuUpgradeAttempt = 0;
                 toClose = detachEngineLocked();
             }
             closeQuietly(toClose);
         }
-        Log.i(TAG, "Engine reset; next call reloads model");
+        DiagnosticLog.i(TAG, "Engine reset; next call reloads model");
         notifyEngineStateChanged();
     }
 
@@ -1363,7 +1972,7 @@ public final class InferenceProvider extends ContentProvider {
         String stripped = stripThinkAndTags(rawModelOutput);
         if (stripped.isEmpty()) return null;
         if (PROMPT_LEAK_PATTERN.matcher(stripped).find()) {
-            Log.i(TAG, "Rejected group summary: prompt leak");
+            DiagnosticLog.i(TAG, "Rejected group summary: prompt leak");
             return null;
         }
 
@@ -1374,7 +1983,7 @@ public final class InferenceProvider extends ContentProvider {
                 app, effectiveTotal, shown, distinctTitles, titles);
 
         if (!isAcceptableGroupSummary(cleaned, stripped, effectiveTotal, appendSuffix, fedMessages, fedTitles)) {
-            Log.i(TAG, "Rejected group summary: failed quality or fidelity guardrail");
+            DiagnosticLog.i(TAG, "Rejected group summary: failed quality or fidelity guardrail");
             return null;
         }
 
@@ -1382,7 +1991,7 @@ public final class InferenceProvider extends ContentProvider {
         if (bounded.isEmpty() || displayUnits(bounded) < 4) return null;
         if (!bounded.equals(cleaned)
                 && dropsRequiredExplicitCode(bounded, effectiveTotal, appendSuffix, fedMessages, fedTitles)) {
-            Log.i(TAG, "Rejected group summary: explicit code lost or truncated by length cap");
+            DiagnosticLog.i(TAG, "Rejected group summary: explicit code lost or truncated by length cap");
             return null;
         }
         return appendSuffix ? appendOverflowSuffix(bounded, effectiveTotal) : bounded;

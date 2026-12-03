@@ -13,11 +13,13 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -53,6 +55,10 @@ final class NotificationSummaries {
     private final AsyncConfig config;
     private final PowerManager power;
     private final Map<String, NotificationPresentation.Placement> presented = new HashMap<>();
+    private static final long TRANSIENT_RETRY_DELAY_MS = 15_000L;
+
+    private record PendingTransientRetry(long dueUptimeMillis, Runnable unlock) {}
+
     private final Map<String, Entry> entriesByKey = new HashMap<>();
     private final Map<String, String> attempted = new HashMap<>();
     private final Map<String, String> submittedItems = new HashMap<>();
@@ -62,6 +68,11 @@ final class NotificationSummaries {
     private final Set<String> classificationInFlight = new HashSet<>();
     private final Map<String, Long> promotionAttempts = new HashMap<>();
     private final Map<String, Object> recapAttempts = new HashMap<>();
+    private final Map<String, String> retriedTransientBatches = new HashMap<>();
+    private final Map<String, Object> retriedTransientRecaps = new HashMap<>();
+    private final Map<String, Long> retriedTransientPromotions = new HashMap<>();
+    private final ArrayDeque<PendingTransientRetry> pendingTransientRetries = new ArrayDeque<>();
+    private final Runnable delayedTransientRetryRunner = this::drainTransientRetries;
     private String recapModelPath;
     private long recapGeneration;
     private boolean recapInFlight;
@@ -86,12 +97,12 @@ final class NotificationSummaries {
     private final ServiceConnection keepAliveConnection = new ServiceConnection() {
         @Override
         public void onServiceConnected(ComponentName name, IBinder service) {
-            Log.i(TAG, "Model keep-alive service connected");
+            DiagnosticLog.i(TAG, "Model keep-alive service connected");
         }
 
         @Override
         public void onServiceDisconnected(ComponentName name) {
-            Log.w(TAG, "Model keep-alive service disconnected; waiting for reconnect");
+            DiagnosticLog.w(TAG, "Model keep-alive service disconnected; waiting for reconnect");
         }
 
         @Override
@@ -104,7 +115,7 @@ final class NotificationSummaries {
                     } catch (Throwable ignored) {
                     }
                 }
-                Log.w(TAG, "Model keep-alive binding died; scheduling rebind");
+                DiagnosticLog.w(TAG, "Model keep-alive binding died; scheduling rebind");
                 handler.removeCallbacks(retryKeepAlive);
                 if (configReady && shouldKeepModelAlive(settings())) {
                     handler.postDelayed(retryKeepAlive, 2000L);
@@ -145,7 +156,7 @@ final class NotificationSummaries {
         try {
             grouping = new PriorityGroups(module, service, lock, record, getSbn, listeners, notifyPosted);
         } catch (Exception e) {
-            Log.w(TAG, "Failed to set up native priority groups", e);
+            DiagnosticLog.w(TAG, "Failed to set up native priority groups", e);
         }
         priorityGroups = grouping;
         HandlerThread worker = new HandlerThread("LocalAiNotif-notifications");
@@ -157,7 +168,7 @@ final class NotificationSummaries {
                     lock, records, recordsByKey, listeners, getSbn, notifyPosted,
                     handler, this::dispatchPendingClassifications, this::onReduceStateMirrored);
         } catch (Exception e) {
-            Log.w(TAG, "Failed to initialize Reduce Interruptions controller", e);
+            DiagnosticLog.w(TAG, "Failed to initialize Reduce Interruptions controller", e);
         }
         reduceController = reduce;
         this.config = new AsyncConfig(handler, Executors.newSingleThreadExecutor(), config,
@@ -204,7 +215,7 @@ final class NotificationSummaries {
                             }
                         }
                     } catch (ReflectiveOperationException e) {
-                        Log.w(TAG, "Failed to match rendered notifications", e);
+                        DiagnosticLog.w(TAG, "Failed to match rendered notifications", e);
                     }
                 }
                 refresh();
@@ -295,12 +306,14 @@ final class NotificationSummaries {
         if ((enabled && !priorityEnabled) || (ready && !modelReady)) {
             attempted.clear();
             submittedItems.clear();
+            retriedTransientBatches.clear();
         }
         modelReady = ready;
         priorityEnabled = enabled;
         boolean filter = currentSettings.getBoolean(Config.KEY_PROMOTION_FILTER);
         if (promotionEnabled != filter) {
             promotionAttempts.clear();
+            retriedTransientPromotions.clear();
             promotionEnabled = filter;
             if (!filter) clearPromotions();
         }
@@ -325,7 +338,7 @@ final class NotificationSummaries {
                         keepAliveConnection,
                         Context.BIND_AUTO_CREATE | Context.BIND_NOT_FOREGROUND);
                 keepAliveBound = ok;
-                Log.i(TAG, "Model keep-alive bind " + (ok ? "active" : "failed"));
+                DiagnosticLog.i(TAG, "Model keep-alive bind " + (ok ? "active" : "failed"));
                 if (!ok) {
                     try {
                         context.unbindService(keepAliveConnection);
@@ -334,15 +347,15 @@ final class NotificationSummaries {
                 }
             } catch (Throwable t) {
                 keepAliveBound = false;
-                Log.w(TAG, "Failed to bind model keep-alive service", t);
+                DiagnosticLog.w(TAG, "Failed to bind model keep-alive service", t);
             }
         } else {
             keepAliveBound = false;
             try {
                 context.unbindService(keepAliveConnection);
-                Log.i(TAG, "Model keep-alive unbound");
+                DiagnosticLog.i(TAG, "Model keep-alive unbound");
             } catch (Throwable t) {
-                Log.w(TAG, "Failed to unbind model keep-alive service", t);
+                DiagnosticLog.w(TAG, "Failed to unbind model keep-alive service", t);
             }
         }
     }
@@ -472,6 +485,7 @@ final class NotificationSummaries {
         }
         if (listRevision.get() != revision) return List.of();
             promotionAttempts.keySet().retainAll(activeKeys);
+            retriedTransientPromotions.keySet().retainAll(activeKeys);
             submittedItems.keySet().retainAll(liveItems);
             priorityDecisions.keySet().retainAll(liveItems);
             presented.keySet().retainAll(activeKeys);
@@ -536,7 +550,7 @@ final class NotificationSummaries {
                             synchronized (lock) {
                                 if (!isCurrentSummary(summary, revision)) continue;
                                 setGroup(summary, batch.versionFingerprint, cached.summary);
-                                if (cached.pendingPresentation) Log.i(TAG, "Applied group summary");
+                                if (cached.pendingPresentation) DiagnosticLog.i(TAG, "Applied group summary");
                                 cached.pendingPresentation = false;
                             }
                         } else {
@@ -589,6 +603,7 @@ final class NotificationSummaries {
             }
             cachedGroups.keySet().retainAll(liveGroups);
             attempted.keySet().retainAll(liveBatches);
+            retriedTransientBatches.keySet().retainAll(liveBatches);
             return listRevision.get() == revision ? batches : List.of();
     }
 
@@ -617,8 +632,10 @@ final class NotificationSummaries {
                 recapModelPath = modelPath;
                 recapGeneration++;
                 recapAttempts.clear();
+                retriedTransientRecaps.clear();
             }
             recapAttempts.keySet().retainAll(recordsByKey.keySet());
+            retriedTransientRecaps.keySet().retainAll(recordsByKey.keySet());
             Entry next = null;
             String nextBody = "";
             for (Entry entry : snapshot) {
@@ -677,20 +694,31 @@ final class NotificationSummaries {
         int targetMinLength = recapMinLength;
         long targetGeneration = generation;
         executor.execute(() -> {
-            Bundle input = new Bundle();
-            input.putString(NotificationRecap.TITLE, LlmEngine.clip(target.title, 120));
-            input.putString(NotificationRecap.BODY, LlmEngine.clip(targetBody, NotificationRecap.MAX_INPUT_LENGTH));
-            input.putInt(NotificationRecap.MIN_LENGTH, targetMinLength);
-            Bundle reply = ModuleMain.callProvider(context, NotificationRecap.METHOD, input,
-                    () -> allowsPendingRecap(scope, target.sbn));
-            String recap = reply != null && "0".equals(reply.getString("status"))
-                    ? reply.getString(NotificationRecap.EXTRA, "") : "";
-            handler.post(() -> finishRecap(target, targetBody, targetGeneration, scope, recap));
+            String recap = "";
+            boolean transientFailure = false;
+            try {
+                Bundle input = new Bundle();
+                input.putString(NotificationRecap.TITLE, LlmEngine.clip(target.title, 120));
+                input.putString(NotificationRecap.BODY, LlmEngine.clip(targetBody, NotificationRecap.MAX_INPUT_LENGTH));
+                input.putInt(NotificationRecap.MIN_LENGTH, targetMinLength);
+                Bundle reply = ModuleMain.callProvider(context, NotificationRecap.METHOD, input,
+                        () -> allowsPendingRecap(scope, target.sbn));
+                transientFailure = (reply == null);
+                recap = reply != null && "0".equals(reply.getString("status"))
+                        ? reply.getString(NotificationRecap.EXTRA, "") : "";
+            } catch (Throwable t) {
+                transientFailure = true;
+                DiagnosticLog.e(TAG, "Recap request failed", t);
+            } finally {
+                String finalRecap = recap;
+                boolean finalTransient = transientFailure;
+                handler.post(() -> finishRecap(target, targetBody, targetGeneration, scope, finalRecap, finalTransient));
+            }
         });
     }
 
-    private void finishRecap(Entry requested, String body, long generation, NativeSummaryScope scope,
-            String recap) {
+    private void finishRecap(Entry requested, String body, long generation, NativeSummaryScope scope, String recap,
+            boolean transientFailure) {
         recapInFlight = false;
         recapInFlightKey = null;
         recapInFlightRecord = null;
@@ -718,14 +746,25 @@ final class NotificationSummaries {
                 if (!body.equals(latestBody)
                         || !requested.title.equals(GroupSummaryData.title(notification))) {
                     recapAttempts.remove(key, requested.record);
-                } else if (!NotificationRecap.isLong(latestBody, currentMinLength)
-                        || !allowsPendingRecap(scope, sbn)) {
+                    retriedTransientRecaps.remove(key, requested.record);
+                } else if (!NotificationRecap.isLong(latestBody, currentMinLength) || !allowsPendingRecap(scope, sbn)) {
                     recapAttempts.remove(key, requested.record);
-                } else if (canApply && !(promotionEnabled && PromotionNotification.isMarked(sbn))
+                    retriedTransientRecaps.remove(key, requested.record);
+                } else if (canApply
+                        && !(promotionEnabled && PromotionNotification.isMarked(sbn))
                         && notification.extras != null) {
+                    retriedTransientRecaps.remove(key);
                     notification.extras.putString(NotificationRecap.EXTRA, recap);
                     NotificationRecap.markSkipCompatibility(notification);
                     changed = true;
+                } else if (transientFailure && retriedTransientRecaps.get(key) != requested.record) {
+                    retriedTransientRecaps.put(key, requested.record);
+                    Object expectedRecord = requested.record;
+                    scheduleTransientRetry(() -> {
+                        synchronized (lock) {
+                            recapAttempts.remove(key, expectedRecord);
+                        }
+                    });
                 }
                 changed |= NotificationRecap.clearUnusedSkipCompatibility(notification.extras);
                 if (changed) {
@@ -733,7 +772,7 @@ final class NotificationSummaries {
                 }
             }
         } catch (Exception exception) {
-            Log.w(TAG, "Failed to apply notification recap", exception);
+            DiagnosticLog.w(TAG, "Failed to apply notification recap", exception);
         } finally {
             scheduler.refresh();
         }
@@ -801,7 +840,7 @@ final class NotificationSummaries {
                 }
             }
         } catch (Exception e) {
-            Log.e(TAG, "Failed to collect active notifications", e);
+            DiagnosticLog.e(TAG, "Failed to collect active notifications", e);
         }
         return null;
     }
@@ -820,7 +859,7 @@ final class NotificationSummaries {
                 executor.execute(() -> request(batch, needsSummary));
             }
         } catch (Exception e) {
-            Log.e(TAG, "Failed to dispatch summaries", e);
+            DiagnosticLog.e(TAG, "Failed to dispatch summaries", e);
         }
     }
 
@@ -838,11 +877,11 @@ final class NotificationSummaries {
                         StatusBarNotification item = (StatusBarNotification) getSbn.invoke(record);
                         updatePromotion(record, item, false);
                     } catch (ReflectiveOperationException | RuntimeException error) {
-                        Log.w(TAG, "Could not restore promotion notification", error);
+                        DiagnosticLog.w(TAG, "Could not restore promotion notification", error);
                     }
                 }
             } catch (ReflectiveOperationException error) {
-                Log.w(TAG, "Could not restore promotion notifications", error);
+                DiagnosticLog.w(TAG, "Could not restore promotion notifications", error);
             }
         }
     }
@@ -867,7 +906,7 @@ final class NotificationSummaries {
                     snapshot.add(entryFor(record, sbn, isPriorityEligible(sbn, settings())));
                 }
             } catch (Exception e) {
-                Log.e(TAG, "Failed to scan pending Reduce Interruptions notifications", e);
+                DiagnosticLog.e(TAG, "Failed to scan pending Reduce Interruptions notifications", e);
             }
         }
         try {
@@ -903,7 +942,7 @@ final class NotificationSummaries {
                     updatePromotion(entry.record, sbn, cached.promotion());
                     promotionAttempts.put(key, sbn.getPostTime());
                 } catch (ReflectiveOperationException error) {
-                    Log.w(TAG, "Failed to update promotion", error);
+                    DiagnosticLog.w(TAG, "Failed to update promotion", error);
                 }
             }
             if (reduce) reduceController.onClassifiedLocked(key, entry.fingerprint, true, cached.important(), entry.record, sbn);
@@ -921,13 +960,21 @@ final class NotificationSummaries {
             for (int start = 0; start < pendingEntries.size(); start += GroupSummaryData.MAX_ITEMS) {
                 int end = Math.min(start + GroupSummaryData.MAX_ITEMS, pendingEntries.size());
                 List<Entry> requested = pendingEntries.subList(start, end);
-                Bundle classification = classify(requested);
-                handler.post(() -> finishPendingClassification(requested, classification));
+                Bundle classification = null;
+                try {
+                    classification = classify(requested);
+                } catch (Throwable t) {
+                    DiagnosticLog.e(TAG, "Pending classification failed", t);
+                } finally {
+                    Bundle finalClassification = classification;
+                    handler.post(() -> finishPendingClassification(requested, finalClassification));
+                }
             }
         });
     }
 
     private void finishPendingClassification(List<Entry> items, Bundle classification) {
+        boolean transientFailure = (classification == null);
         boolean ok = classification != null && "0".equals(classification.getString("status"));
         ArrayList<String> classes = ok ? classification.getStringArrayList(PriorityNotification.CLASS_LIST) : null;
         ArrayList<String> vips = ok ? classification.getStringArrayList(PriorityNotification.VIP_LIST) : null;
@@ -957,6 +1004,7 @@ final class NotificationSummaries {
                                     sbn.getNotification().getChannelId());
 
                     if (itemClassified && sameContent) {
+                        retriedTransientPromotions.remove(key);
                         boolean promotion = Classifier.CLASS_NOISE.equals(classes.get(index));
                         priorityDecisions.put(key, new PriorityDecision(
                                 requested.fingerprint,
@@ -974,6 +1022,17 @@ final class NotificationSummaries {
                         if (changed && !breakthroughPending) {
                             PriorityNotification.notifyUpdated(listeners, notifyPosted, record, sbn);
                         }
+                    } else if (transientFailure && sameContent) {
+                        long postTime = requested.sbn.getPostTime();
+                        if (java.util.Objects.equals(promotionAttempts.get(key), postTime)
+                                && !java.util.Objects.equals(retriedTransientPromotions.get(key), postTime)) {
+                            retriedTransientPromotions.put(key, postTime);
+                            scheduleTransientRetry(() -> {
+                                synchronized (lock) {
+                                    promotionAttempts.remove(key, postTime);
+                                }
+                            });
+                        }
                     }
 
                     if (reduceController != null) {
@@ -986,7 +1045,7 @@ final class NotificationSummaries {
                                 sameContent ? sbn : null);
                     }
                 } catch (Exception e) {
-                    Log.e(TAG, "Failed to apply Reduce Interruptions classification", e);
+                    DiagnosticLog.e(TAG, "Failed to apply Reduce Interruptions classification", e);
                 }
             }
         }
@@ -1007,50 +1066,71 @@ final class NotificationSummaries {
         if (needsSummary) {
             markSummarizing(batch);
         }
-        // Pass1:仅对尚未分类的条目做一次分类;已分类条目与重要通知组不再重复分类,避免耗时与模型抖动导致退出重要通知。
-        Bundle classes = classify(batch.toClassify);
-        if (!batch.toClassify.isEmpty()) handler.post(() -> {
-            try {
-                if (classes != null) applyPriorityClassification(batch.toClassify, classes);
-            } finally {
-                for (Entry entry : batch.toClassify) classificationInFlight.remove(entry.classificationToken);
-                if (reduceController != null && reduceController.hasPendingNotifications()) {
-                    dispatchPendingClassifications();
-                }
-            }
-        });
-        boolean skipGroupSummaryForNewVip = batch.summary != null && !batch.priorityGroup
-                && priorityEnabled && containsImportantVip(classes);
         Bundle reply = null;
-        // 对齐 iOS 语义:单条通知不摘要、原文完整显示;只有成组批次才请求组摘要。
-        // 分类照常执行(单条噪音治理仍然生效),单条时 reply 为 null,finish() 只走静默路径。
-        if (needsSummary && !skipGroupSummaryForNewVip && allowsPendingGroupSummary(batch)) {
+        boolean skipGroupSummaryForNewVip = false;
+        boolean classifyTransientFailure = false;
+        boolean summaryTransientFailure = false;
+        try {
+            // Pass1:仅对尚未分类的条目做一次分类;已分类条目与重要通知组不再重复分类,避免耗时与模型抖动导致退出重要通知。
+            Bundle classes = null;
             try {
-                Bundle input = new Bundle();
-                ArrayList<String> messages = new ArrayList<>();
-                ArrayList<String> titles = new ArrayList<>();
-                for (Entry entry : batch.requested) {
-                    messages.add(entry.text);
-                    titles.add(entry.title);
+                classes = classify(batch.toClassify);
+            } finally {
+                if (!batch.toClassify.isEmpty()) {
+                    classifyTransientFailure = (classes == null);
+                    Bundle finalClasses = classes;
+                    handler.post(() -> {
+                        try {
+                            if (finalClasses != null) applyPriorityClassification(batch.toClassify, finalClasses);
+                        } finally {
+                            for (Entry entry : batch.toClassify) {
+                                classificationInFlight.remove(entry.classificationToken);
+                            }
+                            if (reduceController != null && reduceController.hasPendingNotifications()) {
+                                dispatchPendingClassifications();
+                            }
+                        }
+                    });
                 }
-                input.putStringArrayList("messageList", messages);
-                input.putStringArrayList("titles", titles);
-                String packageName = batch.children.get(0).sbn.getPackageName();
-                input.putString("package", packageName);
-                input.putString("appLabel", appLabel(packageName));
-                input.putInt("totalCount", batch.children.size());
-                input.putInt("distinctTitles", countDistinctTitles(batch.children));
-                input.putBoolean(Config.KEY_INCLUDE_ITEM_SUMMARIES, false);
-                Log.i(TAG, "Requesting group summary: " + batch.requested.size() + " notification(s)");
-                reply = ModuleMain.callProvider(context, "summarize_group", input,
-                        () -> allowsPendingGroupSummary(batch));
-            } catch (Exception e) {
-                Log.e(TAG, "Summary request failed", e);
             }
+            skipGroupSummaryForNewVip = batch.summary != null && !batch.priorityGroup
+                    && priorityEnabled && containsImportantVip(classes);
+            // 对齐 iOS 语义:单条通知不摘要、原文完整显示;只有成组批次才请求组摘要。
+            // 分类照常执行(单条噪音治理仍然生效),单条时 reply 为 null,finish() 只走静默路径。
+            if (needsSummary && !skipGroupSummaryForNewVip && allowsPendingGroupSummary(batch)) {
+                try {
+                    Bundle input = new Bundle();
+                    ArrayList<String> messages = new ArrayList<>();
+                    ArrayList<String> titles = new ArrayList<>();
+                    for (Entry entry : batch.requested) {
+                        messages.add(entry.text);
+                        titles.add(entry.title);
+                    }
+                    input.putStringArrayList("messageList", messages);
+                    input.putStringArrayList("titles", titles);
+                    String packageName = batch.children.get(0).sbn.getPackageName();
+                    input.putString("package", packageName);
+                    input.putString("appLabel", appLabel(packageName));
+                    input.putInt("totalCount", batch.children.size());
+                    input.putInt("distinctTitles", countDistinctTitles(batch.children));
+                    input.putBoolean(Config.KEY_INCLUDE_ITEM_SUMMARIES, false);
+                    DiagnosticLog.i(TAG, "Requesting group summary: " + batch.requested.size() + " notification(s)");
+                    reply = ModuleMain.callProvider(context, "summarize_group", input,
+                            () -> allowsPendingGroupSummary(batch));
+                    summaryTransientFailure = (reply == null);
+                } catch (Exception e) {
+                    summaryTransientFailure = true;
+                    DiagnosticLog.e(TAG, "Summary request failed", e);
+                }
+            }
+        } finally {
+            Bundle result = reply;
+            boolean skippedSummary = skipGroupSummaryForNewVip;
+            boolean finalClassifyTransient = classifyTransientFailure;
+            boolean finalSummaryTransient = summaryTransientFailure;
+            handler.post(() -> finish(batch, result, skippedSummary,
+                    finalClassifyTransient, finalSummaryTransient));
         }
-        Bundle result = reply;
-        boolean skippedSummary = skipGroupSummaryForNewVip;
-        handler.post(() -> finish(batch, result, skippedSummary));
     }
 
     private static int countDistinctTitles(List<Entry> children) {
@@ -1131,7 +1211,7 @@ final class NotificationSummaries {
                     }
                 }
             } catch (Exception e) {
-                Log.e(TAG, "Failed to apply priority classification", e);
+                DiagnosticLog.e(TAG, "Failed to apply priority classification", e);
             }
         }
     }
@@ -1155,15 +1235,17 @@ final class NotificationSummaries {
             input.putStringArrayList("titles", titles);
             input.putStringArrayList("packages", packages);
             input.putStringArrayList("channels", channels);
-            Log.i(TAG, "Requesting classification for " + items.size() + " notification(s)");
+            DiagnosticLog.i(TAG, "Requesting classification for " + items.size() + " notification(s)");
             return ModuleMain.callProvider(context, "classify", input);
         } catch (Exception e) {
-            Log.e(TAG, "Classification request failed; batch treated as normal", e);
+            DiagnosticLog.e(TAG, "Classification request failed; batch treated as normal", e);
             return null;
         }
     }
 
-    private void finish(Batch requested, Bundle reply, boolean skippedSummary) {
+    private void finish(Batch requested, Bundle reply, boolean skippedSummary,
+            boolean classifyTransientFailure, boolean summaryTransientFailure) {
+        inFlight.remove(requested.id);
         String summary = reply != null && "0".equals(reply.getString("status"))
                 ? reply.getString("group_summary", "") : "";
         boolean scopeChanged = requested.summary != null && !allowsPendingGroupSummary(requested);
@@ -1177,8 +1259,50 @@ final class NotificationSummaries {
             }
             clearSummarizing(requested);
         }
-        inFlight.remove(requested.id);
+        if ((classifyTransientFailure || summaryTransientFailure) && !skippedSummary) {
+            if (!requested.fingerprint.equals(retriedTransientBatches.get(requested.id))) {
+                retriedTransientBatches.put(requested.id, requested.fingerprint);
+                boolean retryClassify = classifyTransientFailure;
+                scheduleTransientRetry(() -> {
+                    attempted.remove(requested.id, requested.fingerprint);
+                    if (retryClassify) {
+                        for (Entry entry : requested.toClassify) {
+                            submittedItems.remove(entry.sbn.getKey(), entry.fingerprint);
+                        }
+                    }
+                });
+            }
+        } else if (!classifyTransientFailure && !summaryTransientFailure) {
+            retriedTransientBatches.remove(requested.id);
+        }
         refresh();
+    }
+
+    private void scheduleTransientRetry(Runnable unlock) {
+        boolean wasEmpty = pendingTransientRetries.isEmpty();
+        long due = SystemClock.uptimeMillis() + TRANSIENT_RETRY_DELAY_MS;
+        pendingTransientRetries.addLast(new PendingTransientRetry(due, unlock));
+        if (wasEmpty) {
+            handler.postDelayed(delayedTransientRetryRunner, TRANSIENT_RETRY_DELAY_MS);
+        }
+    }
+
+    private void drainTransientRetries() {
+        long now = SystemClock.uptimeMillis();
+        boolean unlocked = false;
+        while (!pendingTransientRetries.isEmpty()
+                && pendingTransientRetries.peekFirst().dueUptimeMillis <= now) {
+            PendingTransientRetry item = pendingTransientRetries.removeFirst();
+            item.unlock.run();
+            unlocked = true;
+        }
+        if (!pendingTransientRetries.isEmpty()) {
+            long delay = Math.max(1L, pendingTransientRetries.peekFirst().dueUptimeMillis - now);
+            handler.postDelayed(delayedTransientRetryRunner, delay);
+        }
+        if (unlocked) {
+            refresh();
+        }
     }
 
     private Entry entryFor(Object record, StatusBarNotification sbn, boolean eligible) {
@@ -1236,7 +1360,7 @@ final class NotificationSummaries {
                 extras.putString(GroupSummaryData.SUMMARIZING_FP, batch.versionFingerprint);
                 PriorityNotification.notifyUpdated(listeners, notifyPosted, record, sbn);
             } catch (Exception e) {
-                Log.w(TAG, "Failed to mark summarizing state", e);
+                DiagnosticLog.w(TAG, "Failed to mark summarizing state", e);
             }
         }
     }
@@ -1265,7 +1389,7 @@ final class NotificationSummaries {
                 extras.remove(GroupSummaryData.SUMMARIZING_FP);
                 PriorityNotification.notifyUpdated(listeners, notifyPosted, record, sbn);
             } catch (Exception e) {
-                Log.w(TAG, "Failed to clear summarizing state", e);
+                DiagnosticLog.w(TAG, "Failed to clear summarizing state", e);
             }
         }
     }

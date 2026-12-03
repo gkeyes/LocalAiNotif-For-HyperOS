@@ -13,6 +13,14 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import io.github.libxposed.api.XposedModule;
 
@@ -25,7 +33,8 @@ public final class ModuleMain extends XposedModule {
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
-        log(Log.INFO, TAG, "Loaded in process: " + param.getProcessName()
+        DiagnosticLog.initProcess(param.getProcessName());
+        DiagnosticLog.xposed(this, Log.INFO, TAG, "Loaded in process: " + param.getProcessName()
                 + " (isSystemServer=" + param.isSystemServer() + ")");
     }
 
@@ -64,11 +73,11 @@ public final class ModuleMain extends XposedModule {
                     "markActivated", String.class, String.class, int.class);
             mark.setAccessible(true);
             mark.invoke(null, getFrameworkName(), getFrameworkVersion(), getApiVersion());
-            log(Log.INFO, TAG, "Marked module self-status active ("
+            DiagnosticLog.xposed(this, Log.INFO, TAG, "Marked module self-status active ("
                     + getFrameworkName() + " " + getFrameworkVersion()
                     + ", API " + getApiVersion() + ")");
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Failed to mark module self-status", t);
+            DiagnosticLog.xposed(this, Log.ERROR, TAG, "Failed to mark module self-status", t);
         }
     }
 
@@ -80,7 +89,10 @@ public final class ModuleMain extends XposedModule {
             // Account state is never intercepted: the ROM decides whether the user is signed in.
             // checkAndDownloadModel(...) -> null: 禁走小米云端下载。
             Method getModelStatus = sysUtilsClass.getDeclaredMethod("getModelStatus", String.class, Context.class);
-            hook(getModelStatus).intercept(chain -> Boolean.TRUE);
+            hook(getModelStatus).intercept(chain -> {
+                DiagnosticLog.installDumpReceiverOnce((Context) chain.getArg(1), "com.miui.notification");
+                return Boolean.TRUE;
+            });
 
             Method checkAndDownloadModel = sysUtilsClass.getDeclaredMethod(
                     "checkAndDownloadModel",
@@ -91,7 +103,10 @@ public final class ModuleMain extends XposedModule {
             // 运行时把小米的端侧总结开关虚构成开启;停用/卸载模块后系统设置保持原值。
             Method isAiNotificationSettingOn =
                     sysUtilsClass.getDeclaredMethod("isAiNotificationSettingOn", Context.class);
-            hook(isAiNotificationSettingOn).intercept(chain -> Boolean.TRUE);
+            hook(isAiNotificationSettingOn).intercept(chain -> {
+                DiagnosticLog.installDumpReceiverOnce((Context) chain.getArg(0), "com.miui.notification");
+                return Boolean.TRUE;
+            });
 
             // updateAiNotificationSetting(context, value) -> 不落盘: 设置页开关、账号登录
             // 与模型下载回调都不再写系统设置,真实值保持用户原本状态。
@@ -99,9 +114,9 @@ public final class ModuleMain extends XposedModule {
                     sysUtilsClass.getDeclaredMethod("updateAiNotificationSetting", Context.class, int.class);
             hook(updateAiNotificationSetting).intercept(chain -> null);
 
-            log(Log.INFO, TAG, "Hooked com.miui.notification SystemUtils");
+            DiagnosticLog.xposed(this, Log.INFO, TAG, "Hooked com.miui.notification SystemUtils");
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Failed to hook com.miui.notification", t);
+            DiagnosticLog.xposed(this, Log.ERROR, TAG, "Failed to hook com.miui.notification", t);
         }
     }
     private void hookSettings(ClassLoader cl) {
@@ -109,9 +124,9 @@ public final class ModuleMain extends XposedModule {
             Class<?> notifSettingsClass = cl.loadClass("com.android.settings.NotificationStatusBarSettings");
             Method getAiPreSettings = notifSettingsClass.getDeclaredMethod("getAIPreSettings");
             hook(getAiPreSettings).intercept(chain -> Boolean.TRUE);
-            log(Log.INFO, TAG, "Hooked com.android.settings NotificationStatusBarSettings.getAIPreSettings");
+            DiagnosticLog.xposed(this, Log.INFO, TAG, "Hooked com.android.settings NotificationStatusBarSettings.getAIPreSettings");
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Failed to hook com.android.settings", t);
+            DiagnosticLog.xposed(this, Log.ERROR, TAG, "Failed to hook com.android.settings", t);
         }
     }
 
@@ -132,6 +147,7 @@ public final class ModuleMain extends XposedModule {
                 Field enabled = findField(hyper, "mNotificationEnabled");
                 if (enabled != null) enabled.setBoolean(sHyperNotifService, true);
                 refreshNativeSummaryApps(hyper);
+                DiagnosticLog.installDumpReceiverOnce((Context) chain.getArg(0), "system_server");
                 startSummaries(cl);
                 return result;
             });
@@ -181,9 +197,9 @@ public final class ModuleMain extends XposedModule {
                 return chain.proceed();
             });
             hookNativeSummaryAppsUpdates(hyper);
-            log(Log.INFO, TAG, "Hooked live notification grouping and native summary writeback");
+            DiagnosticLog.xposed(this, Log.INFO, TAG, "Hooked live notification grouping and native summary writeback");
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Failed to hook system_server", t);
+            DiagnosticLog.xposed(this, Log.ERROR, TAG, "Failed to hook system_server", t);
         }
     }
 
@@ -225,11 +241,12 @@ public final class ModuleMain extends XposedModule {
             // NMS.mContext field: "getContext" method is absent from the on-device NMS (dump verified).
             Context context = (Context) findField(sNotificationService.getClass(), "mContext")
                     .get(sNotificationService);
+            DiagnosticLog.installDumpReceiverOnce(context, "system_server");
             sSummaries = new NotificationSummaries(this, context, sNotificationService,
                     cl, () -> queryModuleConfig(context));
-            log(Log.INFO, TAG, "Notification summary controller ready");
+            DiagnosticLog.xposed(this, Log.INFO, TAG, "Notification summary controller ready");
         } catch (Exception e) {
-            log(Log.ERROR, TAG, "Failed to initialize notification summaries", e);
+            DiagnosticLog.xposed(this, Log.ERROR, TAG, "Failed to initialize notification summaries", e);
         }
     }
 
@@ -238,16 +255,56 @@ public final class ModuleMain extends XposedModule {
         if (summaries != null) summaries.refresh();
     }
 
-    private static final long[] PROVIDER_RETRY_DELAYS_MS = {150L, 300L};
+    private static final long[] PROVIDER_RETRY_DELAYS_MS = {150L, 450L, 1000L};
+    private static final int MAX_PROVIDER_RESTARTS = 2;
+    private static final long PROVIDER_RESTART_WAIT_MS = 700L;
+    private static final long PROVIDER_INFERENCE_TIMEOUT_MS = 100_000L;
+    private static final long PROVIDER_CONTROL_TIMEOUT_MS = 15_000L;
+    private static final AtomicInteger sIpcThreadSeq = new AtomicInteger();
+    private static final ThreadPoolExecutor PROVIDER_IPC_EXECUTOR = new ThreadPoolExecutor(
+            0, 6, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(), r -> {
+        Thread t = new Thread(r, "LocalAiNotif-ipc-" + sIpcThreadSeq.incrementAndGet());
+        t.setDaemon(true);
+        return t;
+    });
 
     private Bundle queryModuleConfig(Context ctx) {
         return callProvider(ctx, "get_config", null);
     }
 
+    private static boolean isInferenceMethod(String method) {
+        return "classify".equals(method)
+                || "summarize".equals(method)
+                || "summarize_group".equals(method)
+                || NotificationRecap.METHOD.equals(method);
+    }
+
+    private static Bundle callProviderOnceTimed(Context ctx, Uri uri, String method, Bundle input)
+            throws Throwable {
+        long timeoutMs = isInferenceMethod(method)
+                ? PROVIDER_INFERENCE_TIMEOUT_MS
+                : PROVIDER_CONTROL_TIMEOUT_MS;
+        Future<Bundle> future;
+        try {
+            future = PROVIDER_IPC_EXECUTOR.submit(
+                    () -> ctx.getContentResolver().call(uri, method, null, input));
+        } catch (RejectedExecutionException saturated) {
+            DiagnosticLog.w(TAG, "Provider IPC pool saturated on '" + method + "'; skipping call");
+            return null;
+        }
+        try {
+            return future.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException timeout) {
+            future.cancel(true);
+            throw new TimeoutException("Provider call '" + method + "' timed out after " + timeoutMs + "ms");
+        } catch (ExecutionException exec) {
+            throw exec.getCause() != null ? exec.getCause() : exec;
+        }
+    }
+
     /**
-     * Calls InferenceProvider with bounded retry to survive MIUI GreezeManager's
-     * frozen-binder race (first synchronous call can get BR_FROZEN_REPLY ~2ms before
-     * GreezeManager thaws the :inference process, causing ContentResolver.call to return null).
+     * Calls InferenceProvider with bounded IPC timeout, MIUI GreezeManager frozen-binder
+     * retry, and automatic recovery when :inference restarts after a wedged accelerator.
      */
     static Bundle callProvider(Context ctx, String method, Bundle input) {
         return callProvider(ctx, method, input, null);
@@ -264,21 +321,47 @@ public final class ModuleMain extends XposedModule {
                 request.putString(MiMoProtocol.KEY_CLIENT_REQUEST_ID, UUID.randomUUID().toString());
             }
         }
+        int restarts = 0;
         for (int attempt = 0; attempt <= PROVIDER_RETRY_DELAYS_MS.length; attempt++) {
             if (allowed != null && !allowed.getAsBoolean()) return null;
             try {
-                Bundle reply = ctx.getContentResolver().call(uri, method, null, request);
-                if (reply != null) return reply;
+                Bundle reply = callProviderOnceTimed(ctx, uri, method, request);
+                if (reply != null) {
+                    if (Config.STATUS_RESTARTING.equals(reply.getString("status"))) {
+                        if (restarts < MAX_PROVIDER_RESTARTS) {
+                            restarts++;
+                            DiagnosticLog.w(TAG, "Provider restarting after wedged backend on '" + method
+                                    + "' (restart " + restarts + "/" + MAX_PROVIDER_RESTARTS + "); retrying");
+                            try {
+                                Thread.sleep(PROVIDER_RESTART_WAIT_MS);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                return null;
+                            }
+                            attempt = -1;
+                            continue;
+                        }
+                        DiagnosticLog.e(TAG, "Provider still restarting after max retries on '" + method + "'");
+                        return null;
+                    }
+                    return reply;
+                }
                 if (attempt < PROVIDER_RETRY_DELAYS_MS.length) {
-                    Log.w(TAG, "Provider call '" + method + "' returned null (attempt "
+                    DiagnosticLog.w(TAG, "Provider call '" + method + "' returned null (attempt "
                             + (attempt + 1) + ", process may be thawing); retrying");
                 }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return null;
+            } catch (TimeoutException te) {
+                DiagnosticLog.e(TAG, te.getMessage());
+                return null;
             } catch (Throwable t) {
                 if (attempt >= PROVIDER_RETRY_DELAYS_MS.length) {
-                    Log.e(TAG, "Provider call '" + method + "' failed after retries", t);
+                    DiagnosticLog.e(TAG, "Provider call '" + method + "' failed after retries", t);
                     return null;
                 }
-                Log.w(TAG, "Provider call '" + method + "' threw on attempt "
+                DiagnosticLog.w(TAG, "Provider call '" + method + "' threw on attempt "
                         + (attempt + 1) + "; retrying: " + t.getMessage());
             }
             if (attempt < PROVIDER_RETRY_DELAYS_MS.length) {
@@ -290,7 +373,7 @@ public final class ModuleMain extends XposedModule {
                 }
             }
         }
-        Log.w(TAG, "Provider call '" + method + "' returned null after all retries");
+        DiagnosticLog.w(TAG, "Provider call '" + method + "' returned null after all retries");
         return null;
     }
 

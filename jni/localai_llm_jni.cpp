@@ -10,6 +10,7 @@
 #include <string>
 #include <MNN/expr/ExecutorScope.hpp>
 #include "llm/llm.hpp"
+#include "HexagonModelRoute.hpp"
 
 #if __has_include("localai_variant.h")
 #include "localai_variant.h"
@@ -219,7 +220,7 @@ static jint JNICALL nativeHexagonArch(JNIEnv* env, jclass type) {
 }
 
 static jlong JNICALL nativeCreate(JNIEnv* env, jclass, jbyteArray configPath,
-                                  jbyteArray backend, jbyteArray optionsJson) {
+                                  jbyteArray backend, jbyteArray optionsJson, jboolean npuBody) {
     try {
         std::string path = readBytes(env, configPath);
         if (env->ExceptionCheck() || path.empty()) return 0;
@@ -245,8 +246,14 @@ static jlong JNICALL nativeCreate(JNIEnv* env, jclass, jbyteArray configPath,
             int selected = -1;
             if (!probe || !probe->getInfo(MNN::Interpreter::BACKENDS, &selected) ||
                 selected != type || !runtimes.first.count(type)) return 0;
+            if (type == MNN_FORWARD_HEXAGON && npuBody) {
+                MNN::enableLocalAiHexagonBody(runtimes.first.at(type));
+            }
         }
         llm->set_config(settings);
+        llm->set_config(type == MNN_FORWARD_HEXAGON && npuBody
+                ? R"({"localai_hexagon_greedy":true,"all_logits":false,"speculative_type":"","hidden_states":false})"
+                : R"({"localai_hexagon_greedy":false})");
         // Greedy decoding: MNN defaults to mixed sampling at temperature 1.0, which makes
         // summaries drift from the source text and classification JSON unstable.
         // Must be set before load(), where the sampler is created.
@@ -318,7 +325,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     if (engine == nullptr) return JNI_ERR;
     const JNINativeMethod methods[] = {
             {"nativeHexagonArch", "()I", reinterpret_cast<void*>(nativeHexagonArch)},
-            {"nativeCreate", "([B[B[B)J", reinterpret_cast<void*>(nativeCreate)},
+            {"nativeCreate", "([B[B[BZ)J", reinterpret_cast<void*>(nativeCreate)},
             {"nativeGenerate", "(J[B[BII)[B", reinterpret_cast<void*>(nativeGenerate)},
             {"nativeDestroy", "(J)V", reinterpret_cast<void*>(nativeDestroy)},
     };

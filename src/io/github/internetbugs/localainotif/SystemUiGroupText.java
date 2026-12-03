@@ -140,9 +140,9 @@ final class SystemUiGroupText {
     static void install(ModuleMain module, ClassLoader loader) {
         try {
             new SystemUiGroupText(module, loader);
-            module.log(Log.INFO, TAG, "Hooked merged group summary view (Nebula Aurora)");
+            DiagnosticLog.xposed(module, Log.INFO, TAG, "Hooked merged group summary view (Nebula Aurora)");
         } catch (Exception e) {
-            module.log(Log.ERROR, TAG, "Failed to hook merged group summary view", e);
+            DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed to hook merged group summary view", e);
         }
     }
 
@@ -243,7 +243,7 @@ final class SystemUiGroupText {
                     }
                 }
             } catch (Throwable e) {
-                module.log(Log.WARN, TAG, "Failed to live-refresh group summary glow style", e);
+                DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to live-refresh group summary glow style", e);
             }
         }
     }
@@ -292,7 +292,7 @@ final class SystemUiGroupText {
                         startExpandFade(state, true);
                     }
                 } catch (Exception e) {
-                    module.log(Log.ERROR, TAG, "Failed to sync hybrid transition", e);
+                    DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed to sync hybrid transition", e);
                 }
                 return result;
             });
@@ -322,7 +322,7 @@ final class SystemUiGroupText {
                             }
                         }
                     } catch (Exception e) {
-                        module.log(Log.ERROR, TAG, "Failed pre-measuring adaptive summary height", e);
+                        DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed pre-measuring adaptive summary height", e);
                     }
                 }
                 Object result = chain.proceed();
@@ -354,7 +354,7 @@ final class SystemUiGroupText {
                         default -> update(containingRow.get(container));
                     }
                 } catch (Exception e) {
-                    module.log(Log.ERROR, TAG, "Failed in container hook: " + name, e);
+                    DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed in container hook: " + name, e);
                 }
                 return result;
             });
@@ -394,7 +394,7 @@ final class SystemUiGroupText {
                     }
                     return state.adaptiveHeight;
                 } catch (Exception e) {
-                    module.log(Log.ERROR, TAG, "Failed in adaptive height hook: " + name, e);
+                    DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed in adaptive height hook: " + name, e);
                     return chain.proceed();
                 }
             });
@@ -427,7 +427,7 @@ final class SystemUiGroupText {
                     Object parent = getParent.invoke(row);
                     update(parent == null ? row : parent);
                 } catch (Exception e) {
-                    module.log(Log.ERROR, TAG, "Failed to refresh group summary row state", e);
+                    DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed to refresh group summary row state", e);
                 }
                 return result;
             });
@@ -697,7 +697,7 @@ final class SystemUiGroupText {
                 }
             }
         } catch (Exception e) {
-            module.log(Log.ERROR, TAG, "Failed to update hybrid alpha during wave wash", e);
+            DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed to update hybrid alpha during wave wash", e);
         }
     }
 
@@ -764,7 +764,7 @@ final class SystemUiGroupText {
                 canDraw = children != null && children.size() >= 2 && !needsPublicView(parent, children);
             }
         } catch (Exception e) {
-            module.log(Log.ERROR, TAG, "Failed to check group summary privacy on pre-draw", e);
+            DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed to check group summary privacy on pre-draw", e);
         }
         try {
             if (!canDraw) {
@@ -774,7 +774,7 @@ final class SystemUiGroupText {
                 syncRevisitVisibility(container, state);
             }
         } catch (Exception e) {
-            module.log(Log.ERROR, TAG, "Failed to update group summary on pre-draw", e);
+            DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed to update group summary on pre-draw", e);
         }
     }
 
@@ -1040,7 +1040,7 @@ final class SystemUiGroupText {
                     try {
                         notifyRowHeightChanged(container, containingRow.get(container));
                     } catch (Throwable e) {
-                        module.log(Log.WARN, TAG, "Failed to post adaptive summary height update", e);
+                        DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to post adaptive summary height update", e);
                     }
                 });
             }
@@ -1058,7 +1058,7 @@ final class SystemUiGroupText {
                     && ValueAnimator.areAnimatorsEnabled();
             notifyHeightChanged.invoke(parent, "LocalAiNotif.summary", animate);
         } catch (Throwable e) {
-            module.log(Log.WARN, TAG, "Failed to notify row height change", e);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to notify row height change", e);
         }
     }
 
@@ -1080,7 +1080,7 @@ final class SystemUiGroupText {
                 setMeasuredDimensionMethod.invoke(container, container.getMeasuredWidth(), targetH);
             }
         } catch (Throwable e) {
-            module.log(Log.WARN, TAG, "Failed to expand container measured height", e);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to expand container measured height", e);
         }
     }
 

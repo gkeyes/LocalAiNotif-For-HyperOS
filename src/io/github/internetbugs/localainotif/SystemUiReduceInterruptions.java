@@ -98,9 +98,9 @@ final class SystemUiReduceInterruptions {
     static void install(ModuleMain module, ClassLoader loader) {
         try {
             new SystemUiReduceInterruptions(module, loader);
-            module.log(Log.INFO, TAG, "Hooked SystemUI Reduce Interruptions (tile, status icon, breakthrough alerts)");
+            DiagnosticLog.xposed(module, Log.INFO, TAG, "Hooked SystemUI Reduce Interruptions (tile, status icon, breakthrough alerts)");
         } catch (Throwable t) {
-            module.log(Log.ERROR, TAG, "Failed to install SystemUI Reduce Interruptions hooks", t);
+            DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed to install SystemUI Reduce Interruptions hooks", t);
         }
     }
 
@@ -109,7 +109,7 @@ final class SystemUiReduceInterruptions {
         try {
             notificationIcons = new SystemUiNotificationIcons(module, loader, this::ensureInitialized);
         } catch (Throwable error) {
-            module.log(Log.WARN, TAG, "Could not install status bar notification icon filter", error);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Could not install status bar notification icon filter", error);
         }
         hookQuietModeTile(module, loader);
         hookStatusBarZenIcon(module, loader);
@@ -118,12 +118,12 @@ final class SystemUiReduceInterruptions {
         try {
             keyguardZenRow = new KeyguardZenRow(module, loader);
         } catch (Throwable error) {
-            module.log(Log.WARN, TAG, "Could not hook keyguard notification-count DND row", error);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Could not hook keyguard notification-count DND row", error);
         }
         try {
             hyperMusicCoverDate = new HyperMusicCoverDate(module);
         } catch (ReflectiveOperationException | RuntimeException error) {
-            module.log(Log.WARN, TAG, "Could not observe the optional lockscreen date extension", error);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Could not observe the optional lockscreen date extension", error);
         }
         hookVisualInterruptionAndAlerts(module, loader);
         SystemUiVolumeReduce.install(module, loader, this::ensureInitialized);
@@ -170,7 +170,7 @@ final class SystemUiReduceInterruptions {
                             }
                         }
                     } catch (Throwable t) {
-                        Log.w(TAG, "Failed to update QuietModeTile mutual exclusion state", t);
+                        DiagnosticLog.w(TAG, "Failed to update QuietModeTile mutual exclusion state", t);
                     }
                     return res;
                 });
@@ -193,7 +193,7 @@ final class SystemUiReduceInterruptions {
                 });
             }
         } catch (Throwable t) {
-            module.log(Log.WARN, TAG, "Failed to hook QuietModeTile", t);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook QuietModeTile", t);
         }
     }
 
@@ -241,7 +241,7 @@ final class SystemUiReduceInterruptions {
                 return result;
             });
         } catch (Throwable error) {
-            module.log(Log.WARN, TAG, "Could not attach Reduce Interruptions status bar indicator", error);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Could not attach Reduce Interruptions status bar indicator", error);
         }
     }
 
@@ -266,7 +266,7 @@ final class SystemUiReduceInterruptions {
                 return result;
             });
         } catch (Throwable error) {
-            module.log(Log.WARN, TAG, "Could not attach keyguard zen status icon", error);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Could not attach keyguard zen status icon", error);
         }
     }
 
@@ -359,7 +359,7 @@ final class SystemUiReduceInterruptions {
                 });
             }
         } catch (Throwable t) {
-            module.log(Log.WARN, TAG, "Failed to hook StatusBarIconView for custom zen icon", t);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook StatusBarIconView for custom zen icon", t);
         }
     }
 
@@ -416,7 +416,7 @@ final class SystemUiReduceInterruptions {
                         });
                     }
                 } catch (Throwable inner) {
-                    Log.w(TAG, "Failed to hook " + suppressorName, inner);
+                    DiagnosticLog.w(TAG, "Failed to hook " + suppressorName, inner);
                 }
             }
 
@@ -457,7 +457,7 @@ final class SystemUiReduceInterruptions {
                     });
                 }
             } catch (Throwable inner) {
-                Log.w(TAG, "Failed to hook AlertCoordinator listener", inner);
+                DiagnosticLog.w(TAG, "Failed to hook AlertCoordinator listener", inner);
             }
 
             // 5. Hook HeadsUpCoordinator update listener: when system_server promotes an initially
@@ -509,7 +509,7 @@ final class SystemUiReduceInterruptions {
                 });
             }
         } catch (Throwable t) {
-            module.log(Log.WARN, TAG, "Failed to hook SystemUI interruption/alert pipeline", t);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook SystemUI interruption/alert pipeline", t);
         }
     }
 
@@ -534,7 +534,7 @@ final class SystemUiReduceInterruptions {
                 // onViewBound hook atomically records seq into soundWakeSeqByKey and bypasses ZenMode.
                 invokeBound.invoke(listener, entry);
             } catch (Throwable t) {
-                Log.w(TAG, "Failed to trigger breakthrough sound/wake for " + key, t);
+                DiagnosticLog.w(TAG, "Failed to trigger breakthrough sound/wake for " + key, t);
             }
         }, 120L);
     }
@@ -584,6 +584,7 @@ final class SystemUiReduceInterruptions {
         if (ctx == null) return;
         Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
         appContext = app;
+        DiagnosticLog.installDumpReceiverOnce(app, "com.android.systemui");
         if (!receiverRegistered.compareAndSet(false, true)) return;
 
         mainHandler.post(() -> {
@@ -592,7 +593,7 @@ final class SystemUiReduceInterruptions {
             try {
                 keyguard.addKeyguardLockedStateListener(mainHandler::post, this::onKeyguardChanged);
             } catch (RuntimeException error) {
-                Log.w(TAG, "Using screen broadcasts for status bar icon placement", error);
+                DiagnosticLog.w(TAG, "Using screen broadcasts for status bar icon placement", error);
                 IntentFilter screen = new IntentFilter(Intent.ACTION_SCREEN_OFF);
                 screen.addAction(Intent.ACTION_SCREEN_ON);
                 screen.addAction(Intent.ACTION_USER_PRESENT);
@@ -615,7 +616,7 @@ final class SystemUiReduceInterruptions {
                 }
             }, new IntentFilter(Intent.ACTION_SCREEN_OFF), null, mainHandler, Context.RECEIVER_NOT_EXPORTED);
         } catch (Throwable t) {
-            Log.w(TAG, "Failed to register screen-off reveal reset", t);
+            DiagnosticLog.w(TAG, "Failed to register screen-off reveal reset", t);
         }
 
         try {
@@ -637,6 +638,8 @@ final class SystemUiReduceInterruptions {
                     boolean lockOnly = intent.getBooleanExtra(
                             ReduceInterruptions.EXTRA_LOCK_SCREEN_ONLY, Config.DEFAULT_REDUCE_LOCK_SCREEN_ONLY);
                     long deadline = intent.getLongExtra(ReduceInterruptions.EXTRA_DEADLINE, 0L);
+                    SystemUiVolumeReduce.setShortcutVisible(intent.getBooleanExtra(
+                            Config.KEY_REDUCE_VOLUME_SHORTCUT, Config.DEFAULT_REDUCE_VOLUME_SHORTCUT));
                     boolean changed = (active != reduceActive) || (lockOnly != lockScreenOnly)
                             || (deadline != reduceDeadline) || (filter != filterIcons);
                     reduceActive = active;
@@ -665,7 +668,7 @@ final class SystemUiReduceInterruptions {
             }, stateActions,
                     "android.permission.STATUS_BAR_SERVICE", mainHandler, Context.RECEIVER_EXPORTED);
         } catch (Throwable t) {
-            Log.w(TAG, "Failed to register SystemUI ReduceInterruptions receiver", t);
+            DiagnosticLog.w(TAG, "Failed to register SystemUI ReduceInterruptions receiver", t);
         }
 
         // Seed initial state in case SystemUI restarted while Reduce Interruptions was active.
@@ -683,6 +686,8 @@ final class SystemUiReduceInterruptions {
                         reduceActive = cfgReduce && zen == 1;
                         filterIcons = cfg.getBoolean(Config.KEY_REDUCE_FILTER_ICONS, Config.DEFAULT_REDUCE_FILTER_ICONS);
                         lockScreenOnly = cfgLockOnly;
+                        SystemUiVolumeReduce.setShortcutVisible(cfg.getBoolean(
+                                Config.KEY_REDUCE_VOLUME_SHORTCUT, Config.DEFAULT_REDUCE_VOLUME_SHORTCUT));
                         SystemUiVolumeReduce.applyReduceState(reduceActive, 0L, false);
                         if (reduceActive && keyguardShowing) SystemUiPrioritySection.requestListInvalidation();
                         if (keyguardZenRow != null) keyguardZenRow.setReduceActive(reduceActive);
@@ -792,7 +797,7 @@ final class SystemUiReduceInterruptions {
         SystemUiReduceInterruptions self = sInstance;
         if (self == null || !self.reduceActive || !self.keyguardShowing || self.lockRevealed) return;
         self.lockRevealed = true;
-        Log.i(TAG, "Lockscreen reveal: showing reduce-muted notifications");
+        DiagnosticLog.i(TAG, "Lockscreen reveal: showing reduce-muted notifications");
         SystemUiPrioritySection.requestListInvalidation();
     }
 
@@ -835,7 +840,7 @@ final class SystemUiReduceInterruptions {
                         .putExtra(ReduceInterruptions.EXTRA_MODE, mode);
                 ctx.sendBroadcast(intent);
             } catch (Throwable t) {
-                Log.w(TAG, "Failed to request system ReduceInterruptions mode=" + mode, t);
+                DiagnosticLog.w(TAG, "Failed to request system ReduceInterruptions mode=" + mode, t);
             }
         });
     }

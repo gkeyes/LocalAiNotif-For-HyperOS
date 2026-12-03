@@ -26,6 +26,11 @@ final class ReduceInterruptions {
     static final String ACTION_STATE_CHANGED = "io.github.internetbugs.localainotif.REDUCE_STATE_CHANGED";
     static final String ACTION_REQUEST_MODE = "io.github.internetbugs.localainotif.REDUCE_REQUEST_MODE";
     static final String ACTION_ICON_FILTER = "io.github.internetbugs.localainotif.REDUCE_ICON_FILTER";
+    static final String ACTION_VOLUME_SHORTCUT = "io.github.internetbugs.localainotif.REDUCE_VOLUME_SHORTCUT";
+    static final String EXTRA_VOLUME_CONFIRMED = "volume_confirmed";
+    static final int VOLUME_RESULT_OK = 1;
+    static final int VOLUME_RESULT_CONFIRM = 2;
+    static final int VOLUME_RESULT_ERROR = 3;
     static final String EXTRA_ALLOWED_VERSIONS = "allowed_versions";
 
     static final String EXTRA_ACTIVE = "active";

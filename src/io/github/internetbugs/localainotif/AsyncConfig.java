@@ -50,7 +50,7 @@ final class AsyncConfig implements Supplier<Bundle> {
             try {
                 result = query.get();
             } catch (Exception e) {
-                Log.w(TAG, "Failed to refresh configuration", e);
+                DiagnosticLog.w(TAG, "Failed to refresh configuration", e);
             }
             Bundle value = result;
             handler.post(() -> {

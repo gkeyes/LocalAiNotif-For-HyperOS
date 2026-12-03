@@ -139,7 +139,7 @@ final class LockscreenRevealGesture {
         try {
             return isKeyguardSurface(root);
         } catch (ReflectiveOperationException e) {
-            Log.w("LocalAiNotif", "Could not read lockscreen gesture state", e);
+            DiagnosticLog.w("LocalAiNotif", "Could not read lockscreen gesture state", e);
             return false;
         }
     }

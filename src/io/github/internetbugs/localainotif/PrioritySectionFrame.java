@@ -62,6 +62,8 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     private static final float CONTENT_INSET_DP = 16f;
     private static final float SWIPE_DETACH_THRESHOLD_DP = 0.75f;
     private static final float EXTRA_GAP_BELOW_FOOTER_DP = 4f;
+    private static final float MIN_READABLE_SINGLE_ROW_DP = 88f;
+    private static final float MIN_READABLE_EXPANDED_GROUP_DP = 126f;
 
     private static final PathInterpolator SHIMMER_EASE =
             new PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f);
@@ -168,6 +170,7 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     private Method miGlassSetSdfMaxSizeMethod;
     private Method updateClippingMethod;
     private Method getExtClipBottomAmountMethod;
+    private Method getCollapsedHeightMethod;
     private Method getChildrenContainerMethod;
     private Method getPrivateLayoutMethod;
     private Method getRowInjectorMethod;
@@ -227,6 +230,8 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     private int activeHostMergedHeightPx = -1;
     private int activeHostBgWidthPx = -1;
     private int activeHostBgOrigBottom = -1;
+    private View lastTailFooterReserveRow;
+    private float lastTailFooterReservePx;
 
     private final float density;
     private ViewGroup stack;
@@ -523,6 +528,8 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         appearanceDirty = true;
         appearanceSampledOnce = false;
         appearanceRetryPending = false;
+        lastTailFooterReserveRow = null;
+        lastTailFooterReservePx = 0f;
         if (previous != null) previous.invalidate();
         return previous;
     }
@@ -590,11 +597,13 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     }
 
     /**
-     * Returns the shared Footer height reserve to add to {@code currentHeight} in
+     * Returns the shared Footer height reserve candidate to add to {@code currentHeight} in
      * {@code NotificationStackingInteractor.calculateStackingInfo} when the tail docked priority
-     * row is an expanded group or tall card entering {@code calculateBigNotificationStackingResult},
-     * so {@code extClipBottomAmount} leaves exact room for the shared Footer above
-     * {@code stackingBottom} (never covering the Lockscreen fingerprint sensor or bottom shortcuts).
+     * row is an expanded group or tall card that ALREADY exceeds the active big-notification
+     * threshold ({@code miuiBigNotificationHeight} / {@code googleBigNotificationHeight}).
+     * Normal collapsed single-row notifications must NEVER be inflated into
+     * {@code calculateBigNotificationStackingResult}, otherwise tight lockscreens (such as
+     * large depth clocks with only ~87dp above {@code stackingBottom}) clip the row in half.
      */
     float footerHeightReserveForDockedTail(Object candidate, float currentHeight, int bigNotifHeight) {
         if (!(candidate instanceof View v) || stack == null || rows.isEmpty()
@@ -613,11 +622,54 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         }
         View tail = findTailDockedPriorityRow();
         if (tail != v) return 0f;
-        float fh = currentFooterHeightPx();
-        if (isExpandedGroupRow(v) || (bigNotifHeight > 0 && currentHeight + fh > bigNotifHeight)) {
-            return fh;
+        if (!isExpandedGroupRow(v) && (bigNotifHeight <= 0 || currentHeight <= bigNotifHeight)) {
+            if (v == lastTailFooterReserveRow) {
+                lastTailFooterReservePx = 0f;
+            }
+            return 0f;
+        }
+        return currentFooterHeightPx();
+    }
+
+    /**
+     * Minimum visible content height to preserve above the shared Footer when deciding how much
+     * Footer height can safely be reserved inside {@code calculateBigNotificationStackingResult}
+     * without slicing the first notification row's icon or body text in half.
+     */
+    float minReadableHeightForTail(Object candidate, float currentHeight) {
+        if (!(candidate instanceof View v) || currentHeight <= 0f) {
+            return Math.max(0f, currentHeight);
+        }
+        ensureRowMetaLookup(v);
+        float collapsedH = getRowCollapsedHeight(v);
+        float baseFloor = isExpandedGroupRow(v)
+                ? Math.max(collapsedH, MIN_READABLE_EXPANDED_GROUP_DP * density)
+                : Math.max(collapsedH, MIN_READABLE_SINGLE_ROW_DP * density);
+        return Math.min(currentHeight, baseFloor);
+    }
+
+    static float computeSafeFooterReserveFromAvailable(
+            float footerHeight, float availableHeight, float minReadableHeight) {
+        if (footerHeight <= 0f) return 0f;
+        float headroom = availableHeight - minReadableHeight;
+        if (headroom <= 0f) return 0f;
+        return Math.min(footerHeight, headroom);
+    }
+
+    static float computeSafeFooterReserve(float footerHeight, boolean probeEmpty, float probeClipBottom) {
+        if (footerHeight <= 0f) return 0f;
+        if (probeEmpty) return footerHeight;
+        if (probeClipBottom >= 0f) {
+            return Math.max(0f, Math.min(footerHeight, footerHeight - probeClipBottom));
         }
         return 0f;
+    }
+
+    void recordTailFooterReserve(Object candidate, float appliedReservePx) {
+        if (candidate instanceof View v) {
+            lastTailFooterReserveRow = v;
+            lastTailFooterReservePx = Math.max(0f, appliedReservePx);
+        }
     }
 
     /**
@@ -676,9 +728,11 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         if (tailDocked != null) {
             int extClip = getRowExtClipBottomAmount(tailDocked);
             if (extClip > 0) {
+                float appliedReserve = (tailDocked == lastTailFooterReserveRow)
+                        ? lastTailFooterReservePx : 0f;
                 float sy = invokeFloatGetter(sGetViewSuperScaleYMethod, tailDocked, tailDocked.getScaleY());
-                float scaledClip = extClip * (sy > 0.05f ? sy : 1f);
-                return Math.max(0f, fh - scaledClip);
+                float scaledReserve = appliedReserve * (sy > 0.05f ? sy : 1f);
+                return Math.max(0f, fh - scaledReserve);
             }
         }
         return fh;
@@ -732,7 +786,7 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
             } catch (ReflectiveOperationException exception) {
                 boundsFailed = true;
                 restoreAllManagedBackgrounds();
-                Log.w(TAG, "Failed to update priority merged card state", exception);
+                DiagnosticLog.w(TAG, "Failed to update priority merged card state", exception);
             }
         } else {
             clearFrameVisuals();
@@ -794,6 +848,8 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         footerOffsetX = 0f;
         footerOffsetY = 0f;
         footerDrawAlpha = 0f;
+        lastTailFooterReserveRow = null;
+        lastTailFooterReservePx = 0f;
     }
 
     private int updateLayoutState() throws ReflectiveOperationException {
@@ -1325,7 +1381,9 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
                             && pl.getVisibility() == View.VISIBLE && pl.getWidth() > 0) {
                         int bottom = Math.max(0, localContentBottom - pl.getTop());
                         Rect existing = pl.getClipBounds();
-                        if (existing == null || existing.bottom > bottom) {
+                        boolean alreadyClipped = clippedPrivateLayouts.contains(pl);
+                        if (existing == null || existing.bottom > bottom
+                                || (alreadyClipped && existing.bottom != bottom)) {
                             int left = existing != null ? existing.left : 0;
                             int top = existing != null ? existing.top : 0;
                             int right = existing != null ? existing.right : pl.getWidth();
@@ -1747,6 +1805,7 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         updateBackgroundForGroupStateMethod = ModuleMain.findMethod(cls, "updateBackgroundForGroupState");
         updateClippingMethod = ModuleMain.findMethod(cls, "updateClipping");
         getExtClipBottomAmountMethod = ModuleMain.findMethod(cls, "getExtClipBottomAmount");
+        getCollapsedHeightMethod = ModuleMain.findMethod(cls, "getCollapsedHeight");
         getChildrenContainerMethod = ModuleMain.findMethod(cls, "getChildrenContainer");
         getPrivateLayoutMethod = ModuleMain.findMethod(cls, "getPrivateLayout");
         getRowInjectorMethod = ModuleMain.findMethod(cls, "getInjector");
@@ -1831,6 +1890,16 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
             return val instanceof Integer n ? Math.max(0, n) : 0;
         } catch (Throwable ignored) {
             return 0;
+        }
+    }
+
+    private float getRowCollapsedHeight(View row) {
+        if (row == null || getCollapsedHeightMethod == null) return 0f;
+        try {
+            Object val = getCollapsedHeightMethod.invoke(row);
+            return val instanceof Integer n && n > 0 ? n : 0f;
+        } catch (Throwable ignored) {
+            return 0f;
         }
     }
 

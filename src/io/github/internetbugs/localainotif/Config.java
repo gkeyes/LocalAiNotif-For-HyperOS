@@ -5,6 +5,7 @@ public final class Config {
     public static final boolean MIMO_ONLY = false;
 
     public static final String AUTHORITY = "io.github.internetbugs.localainotif.provider";
+    public static final String LOG_PROVIDER_AUTHORITY = "io.github.internetbugs.localainotif.logprovider";
     public static final String PREFS_NAME = "localai_notif_prefs";
 
     public static final String KEY_SUMMARIZE_SCREEN_ON = "summarize_screen_on";
@@ -14,8 +15,9 @@ public final class Config {
     public static final int DEFAULT_NOTIFICATION_THRESHOLD = 1;
     public static final int DEFAULT_WAIT_SECONDS = 0;
     public static final String KEY_MODEL_PATH = "model_path";
+    static final String RECOMMENDED_MODEL_DIR = "qwen3.5-2b-mnn";
     public static final String DEFAULT_MODEL_PATH =
-            "/data/user/0/io.github.internetbugs.localainotif/files/models/qwen3.5-0.8b-mnn";
+            "/data/user/0/io.github.internetbugs.localainotif/files/models/" + RECOMMENDED_MODEL_DIR;
     public static final String KEY_INFERENCE_BACKEND = "inference_backend";
     public static final String INFERENCE_BACKEND_MIMO = "mimo";
     public static final String INFERENCE_BACKEND_MNN = "mnn";
@@ -34,6 +36,9 @@ public final class Config {
     public static final String KEY_REDUCE_FILTER_ICONS = "reduce_filter_icons";
     public static final boolean DEFAULT_REDUCE_FILTER_ICONS = false;
     public static final String KEY_REDUCE_NORMAL_SOUNDS = "reduce_normal_sounds";
+    public static final String KEY_REDUCE_VOLUME_SHORTCUT = "reduce_volume_shortcut";
+    public static final boolean DEFAULT_REDUCE_VOLUME_SHORTCUT = true;
+    static final String METHOD_SET_REDUCE_VOLUME_SHORTCUT = "set_reduce_volume_shortcut";
     static final String METHOD_SET_CONFIG = "set_config";
     static final String METHOD_SYNC_REDUCE_STATE = "sync_reduce_state";
     static final String METHOD_SET_MODEL_PATH = "set_model_path";
@@ -63,6 +68,15 @@ public final class Config {
     public static final boolean DEFAULT_WIFI_ONLY_DOWNLOAD = true;
     public static final String KEY_ALWAYS_LOAD_MODEL = "always_load_model";
     public static final boolean DEFAULT_ALWAYS_LOAD_MODEL = true;
+    public static final String KEY_MNN_BACKEND = "mnn_backend";
+    public static final String BACKEND_AUTO = "auto";
+    public static final String BACKEND_HEXAGON = "hexagon";
+    public static final String BACKEND_VULKAN = "vulkan";
+    public static final String BACKEND_CPU = "cpu";
+    public static final String DEFAULT_MNN_BACKEND = BACKEND_AUTO;
+    static final String[] MNN_BACKEND_OPTIONS = {
+            BACKEND_AUTO, BACKEND_HEXAGON, BACKEND_VULKAN, BACKEND_CPU
+    };
     public static final String KEY_SHOW_IN_SYSTEM_SETTINGS = "show_in_system_settings";
     public static final boolean DEFAULT_SHOW_IN_SYSTEM_SETTINGS = false;
     public static final String KEY_GLOW_STYLE = "glow_style";
@@ -72,17 +86,40 @@ public final class Config {
     public static final String ACTION_GLOW_STYLE_CHANGED = "io.github.internetbugs.localainotif.GLOW_STYLE_CHANGED";
     public static final String EXTRA_FROM_SYSTEM_SETTINGS = "localai_from_system_settings";
     public static final String LAUNCHER_ALIAS_CLASS = "io.github.internetbugs.localainotif.MainActivityLauncher";
-    static final int MODULE_VERSION_CODE = 32;
-    static final String MODULE_VERSION_NAME = "2.1.2.1";
+    static final int MODULE_VERSION_CODE = 33;
+    static final String MODULE_VERSION_NAME = "2.2.1.1";
     static final String KEY_MODEL_READY = "model_ready";
     static final String KEY_ENGINE_LOADED = "engine_loaded";
     static final String KEY_ENGINE_LOADING = "engine_loading";
+    static final String KEY_ACTIVE_BACKEND = "active_backend";
+    static final String KEY_HEXAGON_ARCH = "hexagon_arch";
+    static final String KEY_HEXAGON_SUPPORTED = "hexagon_supported";
+    static final String KEY_BACKEND_FALLBACK_REASON = "backend_fallback_reason";
     static final String KEY_SYSTEM_HOOK_ACTIVE = "system_hook_active";
     static final String KEY_SYSTEM_HOOK_VERSION_CODE = "system_hook_version_code";
     static final String KEY_SYSTEM_HOOK_FRAMEWORK = "system_hook_framework";
     static final String KEY_RESET_PRELOAD = "preload";
+    static final String KEY_CLEAR_TRIPPED_BACKENDS = "clear_tripped_backends";
+    static final String STATUS_RESTARTING = "2";
+    static final int MIN_AUTO_HEXAGON_ARCH = 0x79;
     static final String METHOD_REPORT_HOOK_ACTIVE = "report_hook_active";
+    static final String METHOD_BEGIN_LOG_EXPORT = "begin_log_export";
+    static final String METHOD_REPORT_PROCESS_LOGS = "report_process_logs";
+    static final String METHOD_FINISH_LOG_EXPORT = "finish_log_export";
     public static final String ACTION_PING_SYSTEM_HOOK = "io.github.internetbugs.localainotif.PING_SYSTEM_HOOK";
+    public static final String ACTION_DUMP_LOGS = "io.github.internetbugs.localainotif.DUMP_LOGS";
+    static final String EXTRA_LOG_REQUEST_ID = "localai_log_request_id";
+    static final String KEY_LOG_REQUEST_ID = "log_request_id";
+    static final String KEY_LOG_PROCESS = "log_process";
+    static final String KEY_LOG_PID = "log_pid";
+    static final String KEY_LOG_ENTRIES = "log_entries";
+    static final String KEY_LOG_DROPPED = "log_dropped";
+    static final String KEY_LOG_TEXT = "log_text";
+    static final String KEY_INFERENCE_PID = "inference_pid";
+    static final String KEY_INFERENCE_FILE_LOGS = "inference_file_logs";
+    static final String KEY_INFERENCE_RING_LOGS = "inference_ring_logs";
+    static final String KEY_INFERENCE_DIAGNOSTICS = "inference_diagnostics";
+    static final String KEY_PROCESS_LOG_BUNDLE = "process_log_bundle";
     static final String ACTION_HOOK_STATE_CHANGED = "io.github.internetbugs.localainotif.HOOK_STATE_CHANGED";
     static final String ACTION_ENGINE_STATE_CHANGED = "io.github.internetbugs.localainotif.ENGINE_STATE_CHANGED";
 
@@ -110,6 +147,38 @@ public final class Config {
             if (option == value) return option;
         }
         return DEFAULT_RECAP_MIN_LENGTH;
+    }
+
+    static String sanitizeMnnBackend(String raw) {
+        if (BACKEND_HEXAGON.equals(raw) || BACKEND_VULKAN.equals(raw) || BACKEND_CPU.equals(raw)) {
+            return raw;
+        }
+        return BACKEND_AUTO;
+    }
+
+    static String backendShortLabel(String backend) {
+        return switch (sanitizeMnnBackend(backend)) {
+            case BACKEND_HEXAGON -> "Hexagon NPU";
+            case BACKEND_VULKAN -> "Vulkan GPU";
+            case BACKEND_CPU -> "CPU";
+            default -> "自动";
+        };
+    }
+
+    static boolean isHexagonAutoVerified(int arch) {
+        return arch >= MIN_AUTO_HEXAGON_ARCH;
+    }
+
+    static String formatActiveBackendLabel(String activeBackend, int hexagonArch) {
+        if (activeBackend == null || activeBackend.isEmpty()) return "";
+        return switch (activeBackend) {
+            case BACKEND_HEXAGON -> hexagonArch > 0
+                    ? String.format(java.util.Locale.ROOT, "Hexagon NPU (v%02x)", hexagonArch)
+                    : "Hexagon NPU";
+            case BACKEND_VULKAN -> "Vulkan GPU";
+            case BACKEND_CPU -> "CPU";
+            default -> activeBackend;
+        };
     }
 
     private Config() {}

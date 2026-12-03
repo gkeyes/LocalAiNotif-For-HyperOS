@@ -64,10 +64,10 @@ final class SettingsEntryHook {
                 return result;
             });
 
-            module.log(Log.INFO, TAG, "Hooked NotificationStatusBarSettings for system settings entry");
+            DiagnosticLog.xposed(module, Log.INFO, TAG, "Hooked NotificationStatusBarSettings for system settings entry");
             Log.i(TAG, "Hooked NotificationStatusBarSettings for system settings entry");
         } catch (Throwable t) {
-            module.log(Log.ERROR, TAG, "Failed to install SettingsEntryHook", t);
+            DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed to install SettingsEntryHook", t);
         }
     }
 
@@ -80,6 +80,7 @@ final class SettingsEntryHook {
         if (rawCtx == null) return;
         Context appCtx = rawCtx.getApplicationContext();
         if (appCtx == null) appCtx = rawCtx;
+        DiagnosticLog.installDumpReceiverOnce(appCtx, "com.android.settings");
 
         final Context queryCtx = appCtx;
         final WeakReference<Object> fragmentRef = new WeakReference<>(fragment);
@@ -95,7 +96,7 @@ final class SettingsEntryHook {
                     ok = true;
                 }
             } catch (Throwable t) {
-                Log.w(TAG, "Failed to query system settings entry config: " + t.getMessage());
+                DiagnosticLog.w(TAG, "Failed to query system settings entry config: " + t.getMessage());
             }
             if (!ok) {
                 if (sHasCachedShow) {
@@ -237,7 +238,7 @@ final class SettingsEntryHook {
             attachClickListener(entry, fragment, prefCtx, cl);
             invokeOneArg(targetContainer, "addPreference", prefBase, entry);
         } catch (Throwable t) {
-            Log.e(TAG, "Failed to update system settings entry", t);
+            DiagnosticLog.e(TAG, "Failed to update system settings entry", t);
         }
     }
 
@@ -290,7 +291,7 @@ final class SettingsEntryHook {
                 invokeOneArg(category, "setLayoutResource", int.class, emptyLayout);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "Failed to configure merged top PreferenceCategory: " + t.getMessage());
+            DiagnosticLog.w(TAG, "Failed to configure merged top PreferenceCategory: " + t.getMessage());
         }
         return category;
     }
@@ -456,14 +457,14 @@ final class SettingsEntryHook {
                 return;
             }
         } catch (Throwable t) {
-            Log.w(TAG, "Activity launch failed, falling back to NEW_TASK: " + t.getMessage());
+            DiagnosticLog.w(TAG, "Activity launch failed, falling back to NEW_TASK: " + t.getMessage());
         }
 
         try {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             fallbackCtx.startActivity(intent);
         } catch (Throwable t) {
-            Log.e(TAG, "Failed to launch LocalAiNotif MainActivity", t);
+            DiagnosticLog.e(TAG, "Failed to launch LocalAiNotif MainActivity", t);
         }
     }
 

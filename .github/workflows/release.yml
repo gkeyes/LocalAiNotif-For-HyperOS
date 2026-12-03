@@ -172,7 +172,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/MNN/project/android/build_local/libMNN.so
-          key: mnn-${{ env.MNN_COMMIT }}-${{ env.NDK_VERSION }}-hexagon-vulkan-buffer-${{ hashFiles('jni/MnnHexagon.cmake', 'jni/HexagonProjectionFactory.cpp') }}
+          key: mnn-${{ env.MNN_COMMIT }}-${{ env.NDK_VERSION }}-hexagon-vulkan-buffer-${{ hashFiles('jni/MnnHexagon.cmake', 'jni/Hexagon*.cpp', 'jni/Hexagon*.hpp', 'jni/Hexagon*.patch') }}
 
       - name: Build libMNN.so (arm64-v8a) on cache miss
         if: steps.mnn_cache.outputs.cache-hit != 'true'

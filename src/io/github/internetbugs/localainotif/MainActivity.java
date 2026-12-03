@@ -1,6 +1,7 @@
 package io.github.internetbugs.localainotif;
 
 import android.app.Activity;
+import android.app.BroadcastOptions;
 import android.app.StatusBarManager;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
@@ -10,6 +11,8 @@ import android.content.IntentFilter;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.widget.LinearLayout;
@@ -52,9 +55,11 @@ public final class MainActivity extends Activity implements ModelDownloadManager
     private HyperSettingsUi.SwitchRowParts mReduceLockOnlyRow;
     private HyperSettingsUi.SwitchRowParts mReduceIconsRow;
     private HyperSettingsUi.SwitchRowParts mReduceSoundsRow;
+    private HyperSettingsUi.SwitchRowParts mReduceVolumeRow;
     private HyperSettingsUi.NavRowParts mReduceTileRow;
-    private HyperSettingsUi.NavRowParts mBackendRow;
+    private HyperSettingsUi.NavRowParts mMnnBackendRow;
     private HyperSettingsUi.NavRowParts mModelRow;
+    private HyperSettingsUi.NavRowParts mBackendRow;
     private HyperSettingsUi.SwitchRowParts mAlwaysLoadRow;
     private HyperSettingsUi.NavRowParts mGlowStyleRow;
     private ModelDownloadManager mDownloadManager;
@@ -64,8 +69,14 @@ public final class MainActivity extends Activity implements ModelDownloadManager
     private boolean mRecapMinLengthBusy;
     private boolean mPriorityBusy;
     private boolean mReduceBusy;
-    private boolean mBackendBusy;
+    private boolean mReduceVolumeBusy;
+    private int mVolumeRequestSequence;
+    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+    private Runnable mVolumeRequestTimeout;
     private boolean mAlwaysLoadBusy;
+    private boolean mMnnBackendBusy;
+    private String mMnnBackend = Config.DEFAULT_MNN_BACKEND;
+    private boolean mBackendBusy;
     private boolean mGlowStyleBusy;
     private int mRecapMinLength = Config.DEFAULT_RECAP_MIN_LENGTH;
     private String mInferenceBackend = Config.DEFAULT_INFERENCE_BACKEND;
@@ -97,6 +108,11 @@ public final class MainActivity extends Activity implements ModelDownloadManager
             if (mReduceLockOnlyRow != null && mReduceLockOnlyRow.row.isClickable()) {
                 mReduceLockOnlyRow.toggle.setChecked(lockOnly, true);
             }
+            if (mReduceVolumeRow != null && !mReduceVolumeBusy
+                    && intent.hasExtra(Config.KEY_REDUCE_VOLUME_SHORTCUT)) {
+                mReduceVolumeRow.toggle.setChecked(intent.getBooleanExtra(
+                        Config.KEY_REDUCE_VOLUME_SHORTCUT, Config.DEFAULT_REDUCE_VOLUME_SHORTCUT), true);
+            }
         }
     };
 
@@ -104,6 +120,8 @@ public final class MainActivity extends Activity implements ModelDownloadManager
     protected void onCreate(Bundle savedInstanceState) {
         boolean isDark = HyperSettingsUi.applyTheme(this);
         super.onCreate(savedInstanceState);
+        DiagnosticLog.initProcess("app");
+        DiagnosticLog.enableFileSink(this, "app.log");
 
         mPalette = HyperSettingsUi.Palette.of(isDark);
         HyperSettingsUi.configureEdgeToEdge(this, mPalette);
@@ -154,6 +172,8 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                 initialReduce, initialReduceLockOnly,
                 savedInstanceState != null && savedInstanceState.getBoolean(Config.KEY_REDUCE_FILTER_ICONS),
                 savedInstanceState != null && savedInstanceState.getBoolean(Config.KEY_REDUCE_NORMAL_SOUNDS),
+                savedInstanceState == null || savedInstanceState.getBoolean(
+                        Config.KEY_REDUCE_VOLUME_SHORTCUT, Config.DEFAULT_REDUCE_VOLUME_SHORTCUT),
                 initialAlwaysLoad, initialPromotion));
         showRequestedSection(getIntent());
         refreshConfigFromProvider();
@@ -240,6 +260,16 @@ public final class MainActivity extends Activity implements ModelDownloadManager
     }
 
     @Override
+    protected void onDestroy() {
+        ++mVolumeRequestSequence;
+        if (mVolumeRequestTimeout != null) {
+            mMainHandler.removeCallbacks(mVolumeRequestTimeout);
+            mVolumeRequestTimeout = null;
+        }
+        super.onDestroy();
+    }
+
+    @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putBoolean(Config.KEY_PROMOTION_FILTER, mPromotionRow.toggle.isChecked());
@@ -268,6 +298,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         outState.putString(Config.KEY_INFERENCE_BACKEND, mInferenceBackend);
         outState.putBoolean(Config.KEY_REDUCE_FILTER_ICONS, mReduceIconsRow.toggle.isChecked());
         outState.putBoolean(Config.KEY_REDUCE_NORMAL_SOUNDS, mReduceSoundsRow.toggle.isChecked());
+        outState.putBoolean(Config.KEY_REDUCE_VOLUME_SHORTCUT, mReduceVolumeRow.toggle.isChecked());
         outState.putString(STATE_GLOW_STYLE, mGlowStyle);
     }
 
@@ -289,6 +320,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
             boolean initialReduceLockOnly,
             boolean initialReduceFilterIcons,
             boolean initialReduceSounds,
+            boolean initialReduceVolume,
             boolean initialAlwaysLoad, boolean initialPromotionFilter) {
         Intent launchIntent = getIntent();
         boolean showBackButton = isFromSystemSettings(launchIntent)
@@ -444,6 +476,17 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         reduceCard.addView(mReduceSoundsRow.row);
         reduceCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
 
+        mReduceVolumeRow = HyperSettingsUi.createSwitchRow(this, mPalette,
+                "侧边音量面板显示快捷开关", "在音量面板中显示减少干扰开关和定时。",
+                initialReduceVolume, false, false);
+        mReduceVolumeRow.row.setOnClickListener(view -> {
+            if (mReduceVolumeBusy) return;
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            requestVolumeShortcut(!mReduceVolumeRow.toggle.isChecked(), false);
+        });
+        reduceCard.addView(mReduceVolumeRow.row);
+        reduceCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
+
         mReduceTileRow = HyperSettingsUi.createNavRow(
                 this,
                 mPalette,
@@ -489,6 +532,18 @@ public final class MainActivity extends Activity implements ModelDownloadManager
 
         if (!Config.MIMO_ONLY) {
             modelCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
+            mMnnBackendRow = HyperSettingsUi.createDropdownRow(
+                    this,
+                    mPalette,
+                    "MNN 硬件后端",
+                    "自动按 Hexagon NPU、Vulkan GPU、CPU 顺序选择。",
+                    Config.backendShortLabel(mMnnBackend),
+                    false,
+                    false);
+            mMnnBackendRow.row.setOnClickListener(v -> showMnnBackendMenu());
+            modelCard.addView(mMnnBackendRow.row);
+            modelCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
+
             mAlwaysLoadRow = HyperSettingsUi.createSwitchRow(
                     this,
                     mPalette,
@@ -513,16 +568,15 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         // 5. Section: 其他
         content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "其他", 20));
         LinearLayout otherCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
-        mGlowStyleRow = HyperSettingsUi.createNavRow(
+        mGlowStyleRow = HyperSettingsUi.createDropdownRow(
                 this,
                 mPalette,
                 "光效风格",
                 null,
                 GlowStyle.displayLabel(mGlowStyle),
-                false,
                 true,
                 false);
-        mGlowStyleRow.row.setOnClickListener(v -> showGlowStyleDialog());
+        mGlowStyleRow.row.setOnClickListener(v -> showGlowStyleMenu());
         otherCard.addView(mGlowStyleRow.row);
         otherCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
 
@@ -595,16 +649,15 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         card.addView(mRecapScreenOnRow.row);
         card.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
 
-        mRecapMinLengthRow = HyperSettingsUi.createNavRow(
+        mRecapMinLengthRow = HyperSettingsUi.createDropdownRow(
                 this,
                 mPalette,
                 "触发字数门槛",
                 "正文超过此字数时自动概括，英文按约 2 字母折 1 字。",
                 formatRecapMinLength(mRecapMinLength),
                 false,
-                false,
                 true);
-        mRecapMinLengthRow.row.setOnClickListener(v -> showRecapMinLengthDialog());
+        mRecapMinLengthRow.row.setOnClickListener(v -> showRecapMinLengthMenu());
         card.addView(mRecapMinLengthRow.row);
         return card;
     }
@@ -663,8 +716,8 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         }
     }
 
-    private void showRecapMinLengthDialog() {
-        if (mRecapMinLengthBusy) return;
+    private void showRecapMinLengthMenu() {
+        if (mRecapMinLengthBusy || mRecapMinLengthRow == null) return;
         int selected = 1;
         for (int i = 0; i < Config.RECAP_MIN_LENGTH_OPTIONS.length; i++) {
             if (Config.RECAP_MIN_LENGTH_OPTIONS[i] == mRecapMinLength) {
@@ -673,12 +726,12 @@ public final class MainActivity extends Activity implements ModelDownloadManager
             }
         }
         List<HyperSettingsUi.ChoiceItem> items = Arrays.asList(
-                new HyperSettingsUi.ChoiceItem("50 字", "约 50 个汉字或 100 个英文字母，覆盖较短段落"),
-                new HyperSettingsUi.ChoiceItem("80 字（默认）", "约 80 个汉字或 160 个英文字母，兼顾阅读与精简"),
-                new HyperSettingsUi.ChoiceItem("120 字", "约 120 个汉字或 240 个英文字母，仅概括明显长消息"),
-                new HyperSettingsUi.ChoiceItem("200 字", "约 200 个汉字或 400 个英文字母，仅概括超长通知")
+                new HyperSettingsUi.ChoiceItem("50 字"),
+                new HyperSettingsUi.ChoiceItem("80 字（默认）"),
+                new HyperSettingsUi.ChoiceItem("120 字"),
+                new HyperSettingsUi.ChoiceItem("200 字")
         );
-        HyperSettingsUi.showChoiceDialog(this, mPalette, "触发字数门槛", items, selected, idx -> {
+        HyperSettingsUi.showChoiceMenu(this, mPalette, mRecapMinLengthRow.row, items, selected, idx -> {
             if (idx < 0 || idx >= Config.RECAP_MIN_LENGTH_OPTIONS.length) return;
             int target = Config.RECAP_MIN_LENGTH_OPTIONS[idx];
             if (target == mRecapMinLength) return;
@@ -776,7 +829,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                         "MNN 本地模型",
                         "使用模块私有目录中下载的本地模型")
         );
-        HyperSettingsUi.showChoiceDialog(this, mPalette, "推理后端", items, selected, index -> {
+        HyperSettingsUi.showChoiceMenu(this, mPalette, mBackendRow.row, items, selected, index -> {
             String target = index == 0
                     ? Config.INFERENCE_BACKEND_MIMO : Config.INFERENCE_BACKEND_MNN;
             if (target.equals(mInferenceBackend)) return;
@@ -788,6 +841,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
 
     private void setInferenceBackendVisual(String backend) {
         mInferenceBackend = Config.sanitizeInferenceBackend(backend);
+        if (mMnnBackendRow != null) mMnnBackendRow.row.setVisibility(Config.isMimoBackend(mInferenceBackend) ? View.GONE : View.VISIBLE);
         if (mBackendRow != null) {
             mBackendRow.value.setText(inferenceBackendLabel(mInferenceBackend));
             mBackendRow.value.setVisibility(View.VISIBLE);
@@ -822,18 +876,135 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                 "无法保存推理后端设置");
     }
 
-    private void showGlowStyleDialog() {
-        if (mGlowStyleBusy) return;
+    private void showMnnBackendMenu() {
+        if (mMnnBackendBusy || mMnnBackendRow == null) return;
+        int selected = 0;
+        for (int i = 0; i < Config.MNN_BACKEND_OPTIONS.length; i++) {
+            if (Config.MNN_BACKEND_OPTIONS[i].equals(mMnnBackend)) {
+                selected = i;
+                break;
+            }
+        }
+        int hexArch = mLastConfig != null ? mLastConfig.getInt(Config.KEY_HEXAGON_ARCH, 0) : 0;
+        boolean hexSupported = mLastConfig != null
+                && mLastConfig.getBoolean(Config.KEY_HEXAGON_SUPPORTED, false);
+        boolean hexExperimental = hexSupported && hexArch > 0
+                && !Config.isHexagonAutoVerified(hexArch);
+        String autoDesc = hexExperimental
+                ? String.format(java.util.Locale.ROOT,
+                        "当前 Hexagon v%02x 默认跳过 NPU，优先使用 Vulkan GPU 和 CPU", hexArch)
+                : "在已验证平台优先使用 Hexagon NPU，否则依次使用 Vulkan GPU 和 CPU";
+        String hexTitle = hexSupported && hexArch > 0
+                ? String.format(java.util.Locale.ROOT, "Hexagon NPU (v%02x)", hexArch)
+                : "Hexagon NPU";
+        String hexDesc;
+        if (hexExperimental) {
+            hexDesc = "手动启用高通 NPU 加速（骁龙 8 Gen 2 / 8 Gen 3 实验性支持，超时自动回退）";
+        } else if (hexSupported) {
+            hexDesc = "优先使用高通 NPU 加速，异常或超时自动回退";
+        } else {
+            hexDesc = "当前设备不支持，选择后将自动回退 Vulkan GPU 或 CPU";
+        }
+        List<HyperSettingsUi.ChoiceItem> items = Arrays.asList(
+                new HyperSettingsUi.ChoiceItem("自动（推荐）", autoDesc),
+                new HyperSettingsUi.ChoiceItem(hexTitle, hexDesc),
+                new HyperSettingsUi.ChoiceItem(
+                        "Vulkan GPU",
+                        "使用 GPU 计算加速，不可用或异常时自动回退 CPU"),
+                new HyperSettingsUi.ChoiceItem(
+                        "CPU",
+                        "仅使用处理器推理，兼容全部设备")
+        );
+        HyperSettingsUi.showChoiceMenu(this, mPalette, mMnnBackendRow.row, items, selected, idx -> {
+            if (idx < 0 || idx >= Config.MNN_BACKEND_OPTIONS.length) return;
+            String target = Config.MNN_BACKEND_OPTIONS[idx];
+            String fallback = mLastConfig != null
+                    ? mLastConfig.getString(Config.KEY_BACKEND_FALLBACK_REASON, "")
+                    : "";
+            if (target.equals(mMnnBackend) && fallback.isEmpty()) return;
+            String previous = mMnnBackend;
+            setMnnBackendVisual(target);
+            saveMnnBackend(target, previous);
+        });
+    }
+
+    private void setMnnBackendVisual(String backend) {
+        mMnnBackend = Config.sanitizeMnnBackend(backend);
+        if (mMnnBackendRow != null) {
+            mMnnBackendRow.value.setText(Config.backendShortLabel(mMnnBackend));
+            mMnnBackendRow.value.setVisibility(View.VISIBLE);
+        }
+        renderMnnBackendSubtitle();
+    }
+
+    private void saveMnnBackend(String target, String previous) {
+        mMnnBackendBusy = true;
+        if (mMnnBackendRow != null) mMnnBackendRow.row.setClickable(false);
+        Bundle input = new Bundle();
+        input.putString(Config.KEY_MNN_BACKEND, target);
+        HyperSettingsUi.saveConfigAsync(this, OPTION_IO, null, input,
+                finalResult -> {
+                    mMnnBackendBusy = false;
+                    if (mMnnBackendRow != null) mMnnBackendRow.row.setClickable(true);
+                    applyConfigBundle(finalResult, true);
+                },
+                () -> {
+                    mMnnBackendBusy = false;
+                    if (mMnnBackendRow != null) mMnnBackendRow.row.setClickable(true);
+                    setMnnBackendVisual(previous);
+                },
+                "无法保存推理后端设置");
+    }
+
+    private void renderMnnBackendSubtitle() {
+        if (mMnnBackendRow == null) return;
+        boolean engineLoaded = mLastConfig != null && mLastConfig.getBoolean(Config.KEY_ENGINE_LOADED, false);
+        boolean engineLoading = mLastConfig != null && mLastConfig.getBoolean(Config.KEY_ENGINE_LOADING, false);
+        String active = mLastConfig != null ? mLastConfig.getString(Config.KEY_ACTIVE_BACKEND, "") : "";
+        int hexArch = mLastConfig != null ? mLastConfig.getInt(Config.KEY_HEXAGON_ARCH, 0) : 0;
+        String fallback = mLastConfig != null
+                ? mLastConfig.getString(Config.KEY_BACKEND_FALLBACK_REASON, "")
+                : "";
+
+        String subtitle;
+        if (engineLoading) {
+            subtitle = "正在初始化推理后端…";
+        } else if (engineLoaded && !active.isEmpty()) {
+            String activeLabel = Config.formatActiveBackendLabel(active, hexArch);
+            subtitle = fallback.isEmpty()
+                    ? "当前使用 " + activeLabel
+                    : "当前使用 " + activeLabel + "（" + fallback + "）";
+        } else if (!fallback.isEmpty()) {
+            subtitle = fallback + "，下次推理将自动回退。";
+        } else {
+            subtitle = switch (mMnnBackend) {
+                case Config.BACKEND_HEXAGON -> (mLastConfig != null
+                        && mLastConfig.getBoolean(Config.KEY_HEXAGON_SUPPORTED, false)
+                        && hexArch > 0)
+                        ? String.format(java.util.Locale.ROOT,
+                                "已选择 Hexagon NPU (v%02x)，异常或超时自动回退。", hexArch)
+                        : "优先尝试高通 Hexagon NPU，不可用或超时自动回退。";
+                case Config.BACKEND_VULKAN -> "使用 Vulkan GPU 加速，不可用时自动回退 CPU。";
+                case Config.BACKEND_CPU -> "仅使用 CPU 推理，兼容全部设备。";
+                default -> "自动按 Hexagon NPU、Vulkan GPU、CPU 顺序选择。";
+            };
+        }
+        mMnnBackendRow.summary.setText(subtitle);
+        mMnnBackendRow.summary.setVisibility(View.VISIBLE);
+    }
+
+    private void showGlowStyleMenu() {
+        if (mGlowStyleBusy || mGlowStyleRow == null) return;
         int selected = Config.isXiaoAiGlow(mGlowStyle) ? 0 : 1;
         List<HyperSettingsUi.ChoiceItem> items = Arrays.asList(
                 new HyperSettingsUi.ChoiceItem(
                         "超级小爱流光",
-                        "暖橙、粉红与电光紫蓝霓虹光效，贴合澎湃超级岛质感"),
+                        "暖橙、粉红与电光紫蓝霓虹光效"),
                 new HyperSettingsUi.ChoiceItem(
                         "星云极光",
-                        "经典天青、晴空蓝与冰紫液态玻璃光效")
+                        "经典天青、晴空蓝与冰紫液态玻璃")
         );
-        HyperSettingsUi.showChoiceDialog(this, mPalette, "光效风格", items, selected, index -> {
+        HyperSettingsUi.showChoiceMenu(this, mPalette, mGlowStyleRow.row, items, selected, index -> {
             String target = index == 0 ? Config.GLOW_STYLE_XIAOAI : Config.GLOW_STYLE_NEBULA;
             if (target.equals(mGlowStyle)) return;
             String previous = mGlowStyle;
@@ -891,6 +1062,10 @@ public final class MainActivity extends Activity implements ModelDownloadManager
     }
 
     private void refreshConfigFromProvider() {
+        refreshConfigFromProvider(false);
+    }
+
+    private void refreshConfigFromProvider(boolean animate) {
         OPTION_IO.execute(() -> {
             Bundle config = null;
             try {
@@ -904,7 +1079,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                 if (isFinishing() || isDestroyed()) return;
                 if (result != null) {
                     mActiveSize = size;
-                    applyConfigBundle(result, false);
+                    applyConfigBundle(result, animate);
                 } else {
                     renderModelEntry();
                 }
@@ -985,6 +1160,58 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                 () -> mReduceBusy = false, () -> setReduceVisual(!target, true), "无法保存减少干扰设置");
     }
 
+    private void requestVolumeShortcut(boolean visible, boolean confirmed) {
+        mReduceVolumeBusy = true;
+        mReduceVolumeRow.row.setClickable(false);
+        int sequence = ++mVolumeRequestSequence;
+        if (mVolumeRequestTimeout != null) {
+            mMainHandler.removeCallbacks(mVolumeRequestTimeout);
+        }
+        Runnable timeout = () -> {
+            if (sequence != mVolumeRequestSequence || isFinishing() || isDestroyed()) return;
+            ++mVolumeRequestSequence;
+            mVolumeRequestTimeout = null;
+            mReduceVolumeBusy = false;
+            mReduceVolumeRow.row.setClickable(true);
+            Toast.makeText(this, "无法连接系统服务，请稍后重试", Toast.LENGTH_SHORT).show();
+            refreshConfigFromProvider(true);
+        };
+        mVolumeRequestTimeout = timeout;
+        mMainHandler.postDelayed(timeout, 10_000L);
+        Intent intent = new Intent(ReduceInterruptions.ACTION_VOLUME_SHORTCUT)
+                .setPackage("android")
+                .addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY)
+                .putExtra(Config.KEY_REDUCE_VOLUME_SHORTCUT, visible)
+                .putExtra(ReduceInterruptions.EXTRA_VOLUME_CONFIRMED, confirmed);
+        Bundle options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle();
+        sendOrderedBroadcast(intent, null, options, new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent result) {
+                if (sequence != mVolumeRequestSequence || isFinishing() || isDestroyed()) return;
+                mMainHandler.removeCallbacks(timeout);
+                if (mVolumeRequestTimeout == timeout) mVolumeRequestTimeout = null;
+                mReduceVolumeBusy = false;
+                mReduceVolumeRow.row.setClickable(true);
+                int code = getResultCode();
+                if (code == ReduceInterruptions.VOLUME_RESULT_CONFIRM) {
+                    HyperSettingsUi.showConfirmDialog(MainActivity.this, mPalette,
+                            "隐藏侧边音量面板快捷开关？",
+                            "当前减少干扰正在定时运行。隐藏后将取消定时，模式会持续开启，直到手动关闭。",
+                            "隐藏并取消定时", false, () -> requestVolumeShortcut(false, true));
+                } else if (code == ReduceInterruptions.VOLUME_RESULT_OK) {
+                    mReduceVolumeRow.toggle.setChecked(visible, true);
+                    refreshConfigFromProvider(true);
+                } else if (code == ReduceInterruptions.VOLUME_RESULT_ERROR) {
+                    Toast.makeText(MainActivity.this, "无法保存音量面板设置", Toast.LENGTH_SHORT).show();
+                    refreshConfigFromProvider(true);
+                } else {
+                    Toast.makeText(MainActivity.this, "系统服务未就绪，请重启手机后重试", Toast.LENGTH_SHORT).show();
+                    refreshConfigFromProvider(true);
+                }
+            }
+        }, mMainHandler, 0, null, null);
+    }
+
     private void saveSwitchOption(String key, boolean target, HyperSettingsUi.SwitchRowParts row) {
         row.row.setClickable(false);
         Bundle input = new Bundle();
@@ -1060,8 +1287,18 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         if (mReduceSoundsRow.row.isClickable()) {
             mReduceSoundsRow.toggle.setChecked(config.getBoolean(Config.KEY_REDUCE_NORMAL_SOUNDS, false), animate);
         }
+        if (!mReduceVolumeBusy) {
+            mReduceVolumeRow.toggle.setChecked(config.getBoolean(
+                    Config.KEY_REDUCE_VOLUME_SHORTCUT, Config.DEFAULT_REDUCE_VOLUME_SHORTCUT), animate);
+        }
         if (!mAlwaysLoadBusy) {
             setAlwaysLoadVisual(alwaysLoad, animate);
+        }
+        if (!mMnnBackendBusy) {
+            setMnnBackendVisual(config.getString(
+                    Config.KEY_MNN_BACKEND, Config.DEFAULT_MNN_BACKEND));
+        } else {
+            renderMnnBackendSubtitle();
         }
         if (!mGlowStyleBusy) {
             String glowStyle = Config.sanitizeGlowStyle(

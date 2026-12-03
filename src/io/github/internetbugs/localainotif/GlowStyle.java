@@ -317,7 +317,7 @@ final class GlowStyle {
                 try {
                     r.run();
                 } catch (Throwable t) {
-                    Log.w(TAG, "GlowStyle listener failed", t);
+                    DiagnosticLog.w(TAG, "GlowStyle listener failed", t);
                 }
             }
         };
@@ -340,6 +340,7 @@ final class GlowStyle {
         if (app == null) app = context;
         final Context receiverCtx = app;
         try {
+            DiagnosticLog.installDumpReceiverOnce(receiverCtx, "com.android.systemui");
             IntentFilter filter = new IntentFilter(Config.ACTION_GLOW_STYLE_CHANGED);
             receiverCtx.registerReceiver(new BroadcastReceiver() {
                 @Override
@@ -347,13 +348,13 @@ final class GlowStyle {
                     if (intent == null) return;
                     String raw = intent.getStringExtra(Config.KEY_GLOW_STYLE);
                     if (raw != null) {
-                        Log.i(TAG, "Live glow style switched to: " + raw);
+                        DiagnosticLog.i(TAG, "Live glow style switched to: " + raw);
                         setCurrent(raw);
                     }
                 }
             }, filter, null, sMainHandler, Context.RECEIVER_EXPORTED);
         } catch (Throwable t) {
-            Log.w(TAG, "Failed to register glow style receiver", t);
+            DiagnosticLog.w(TAG, "Failed to register glow style receiver", t);
         }
 
         sIoExecutor.execute(() -> {
@@ -361,11 +362,11 @@ final class GlowStyle {
                 Bundle cfg = ModuleMain.callProvider(receiverCtx, "get_config", null);
                 if (cfg != null && cfg.containsKey(Config.KEY_GLOW_STYLE)) {
                     String raw = cfg.getString(Config.KEY_GLOW_STYLE, Config.DEFAULT_GLOW_STYLE);
-                    Log.i(TAG, "Loaded initial glow style: " + raw);
+                    DiagnosticLog.i(TAG, "Loaded initial glow style: " + raw);
                     setCurrent(raw);
                 }
             } catch (Throwable t) {
-                Log.w(TAG, "Failed to load initial glow style", t);
+                DiagnosticLog.w(TAG, "Failed to load initial glow style", t);
             }
         });
     }
@@ -375,7 +376,7 @@ final class GlowStyle {
         try {
             return new RuntimeShader(PRIORITY_PERIMETER_AGSL);
         } catch (Throwable t) {
-            Log.w(TAG, "Priority AGSL shader unavailable, falling back to Canvas", t);
+            DiagnosticLog.w(TAG, "Priority AGSL shader unavailable, falling back to Canvas", t);
             return null;
         }
     }
@@ -385,7 +386,7 @@ final class GlowStyle {
         try {
             return new RuntimeShader(ISLAND_TEXT_GLOW_AGSL);
         } catch (Throwable t) {
-            Log.w(TAG, "Island text AGSL shader unavailable, falling back to LinearGradient", t);
+            DiagnosticLog.w(TAG, "Island text AGSL shader unavailable, falling back to LinearGradient", t);
             return null;
         }
     }

@@ -41,7 +41,7 @@ final class ReduceNotificationSounds {
                     defer.accept(record, (StatusBarNotification) getSbn.invoke(record));
                 }
             } catch (ReflectiveOperationException error) {
-                Log.w("LocalAiNotif", "Could not read notification sound allowance", error);
+                DiagnosticLog.w("LocalAiNotif", "Could not read notification sound allowance", error);
             }
         };
         module.hook(play).intercept(chain -> {

@@ -46,6 +46,8 @@ final class SystemUiVolumeReduce {
     private static final int RID_COLUMN_LAYOUT = 0x7f0d0126;
 
     private static final WeakHashMap<Object, WeakReference<Binding>> bindings = new WeakHashMap<>();
+    private static final WeakHashMap<Object, LayoutState> layoutStates = new WeakHashMap<>();
+    private static final Set<View> layouts = Collections.newSetFromMap(new WeakHashMap<>());
     private static final Set<Object> reduceTimers = Collections.newSetFromMap(new WeakHashMap<>());
     private static final Set<Object> moonHelpers = Collections.newSetFromMap(new WeakHashMap<>());
     private static final ThreadLocal<Binding> measuringPanel = new ThreadLocal<>();
@@ -54,6 +56,12 @@ final class SystemUiVolumeReduce {
     private static volatile boolean reduceActive;
     private static volatile long reduceDeadline;
     private static volatile long suppressDndExitUntil;
+    private static volatile boolean shortcutVisible = Config.DEFAULT_REDUCE_VOLUME_SHORTCUT;
+
+    private static final class LayoutState {
+        boolean expanded;
+        Boolean needShowDialog;
+    }
 
     private static final class Binding {
         View layout;
@@ -72,6 +80,62 @@ final class SystemUiVolumeReduce {
         ImageView icon;
         VolumeReduceIconDrawable sparkle;
         boolean expanded;
+        LinearLayout row;
+        View host;
+        int originalHostHeight;
+        LinearLayout.LayoutParams dividerParams;
+    }
+
+    static void setShortcutVisible(boolean visible) {
+        if (shortcutVisible == visible) return;
+        shortcutVisible = visible;
+        for (WeakReference<Binding> reference : new ArrayList<>(bindings.values())) {
+            Binding binding = reference.get();
+            if (binding != null) updateVisibility(binding);
+        }
+        if (visible) {
+            for (View layout : new ArrayList<>(layouts)) {
+                if (hookedLoader == layout.getClass().getClassLoader()) tryAttach(layout);
+            }
+        }
+    }
+
+    private static void updateVisibility(Binding binding) {
+        ViewGroup.LayoutParams hostParams = binding.host.getLayoutParams();
+        if (shortcutVisible) {
+            if (binding.column.getParent() == null) {
+                if (binding.divider.getParent() != null) binding.row.removeView(binding.divider);
+                binding.row.addView(binding.divider, binding.dividerParams);
+                binding.row.addView(binding.column);
+            }
+            hostParams.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            binding.host.setLayoutParams(hostParams);
+            moonHelpers.add(binding.moonHelper);
+            LayoutState state = layoutStates.get(binding.layout);
+            if (state != null && state.needShowDialog != null) {
+                invoke(binding.timer, "setNeedShowDialog", state.needShowDialog);
+            }
+            invoke(binding.timer, "updateTimerSeekbar");
+            applyExpanded(binding, state != null ? state.expanded : binding.expanded, true);
+        } else {
+            moonHelpers.remove(binding.moonHelper);
+            binding.moonColumn.setAlpha(1f);
+            binding.moonSeekBar.setEnabled(true);
+            invoke(binding.moonHelper, "updateState");
+            binding.row.removeView(binding.column);
+            binding.row.removeView(binding.divider);
+            hostParams.height = binding.originalHostHeight;
+            binding.host.setLayoutParams(hostParams);
+        }
+    }
+
+    private static LayoutState stateFor(Object layout) {
+        LayoutState state = layoutStates.get(layout);
+        if (state == null) {
+            state = new LayoutState();
+            layoutStates.put(layout, state);
+        }
+        return state;
     }
 
     static void install(ModuleMain module, ClassLoader loader, Consumer<Context> initializeState) {
@@ -88,7 +152,7 @@ final class SystemUiVolumeReduce {
                 return result;
             });
         } catch (ReflectiveOperationException | RuntimeException e) {
-            Log.w(TAG, "Volume plugin loader hook unavailable", e);
+            DiagnosticLog.w(TAG, "Volume plugin loader hook unavailable", e);
         }
 
         try {
@@ -99,6 +163,7 @@ final class SystemUiVolumeReduce {
                 if (result instanceof View view && view.getClass().getName().startsWith(VOLUME)) {
                     View layout = view.findViewById(RID_RINGER_LAYOUT_ROOT);
                     if (layout != null) {
+                        layouts.add(layout);
                         ClassLoader pluginLoader = layout.getClass().getClassLoader();
                         installPluginHooks(module, pluginLoader);
                         if (hookedLoader == pluginLoader) tryAttach(layout);
@@ -107,7 +172,7 @@ final class SystemUiVolumeReduce {
                 return result;
             });
         } catch (ReflectiveOperationException | RuntimeException e) {
-            Log.e(TAG, "Volume layout hook unavailable", e);
+            DiagnosticLog.e(TAG, "Volume layout hook unavailable", e);
         }
     }
 
@@ -124,7 +189,7 @@ final class SystemUiVolumeReduce {
         if (changed) {
             for (WeakReference<Binding> reference : new ArrayList<>(bindings.values())) {
                 Binding binding = reference.get();
-                if (binding != null) updateButtonsAndTimer(binding);
+                if (binding != null && shortcutVisible) updateButtonsAndTimer(binding);
             }
         }
     }
@@ -144,15 +209,21 @@ final class SystemUiVolumeReduce {
             module.hook(ModuleMain.findMethod(layout, "updateExpandedH", boolean.class, boolean.class))
                     .intercept(chain -> {
                         Object result = chain.proceed();
-                        Binding binding = bindingFor(chain.getThisObject());
-                        if (binding != null) applyExpanded(binding, (boolean) chain.getArg(0), false);
+                        Object owner = chain.getThisObject();
+                        boolean expanded = (boolean) chain.getArg(0);
+                        stateFor(owner).expanded = expanded;
+                        Binding binding = bindingFor(owner);
+                        if (binding != null) applyExpanded(binding, expanded, false);
                         return result;
                     });
             module.hook(ModuleMain.findMethod(layout, "setNeedShowDialog", boolean.class)).intercept(chain -> {
                 Object result = chain.proceed();
-                Binding binding = bindingFor(chain.getThisObject());
+                Object owner = chain.getThisObject();
+                boolean show = (boolean) chain.getArg(0);
+                stateFor(owner).needShowDialog = show;
+                Binding binding = bindingFor(owner);
                 if (binding != null) {
-                    invoke(binding.timer, "setNeedShowDialog", (boolean) chain.getArg(0));
+                    invoke(binding.timer, "setNeedShowDialog", show);
                     applyExpanded(binding, binding.expanded, true);
                 }
                 return result;
@@ -211,9 +282,9 @@ final class SystemUiVolumeReduce {
             hookDndNotice(module, loader);
             hookPanelMotion(module, loader);
             hookedLoader = loader;
-            Log.i(TAG, "Volume panel hooks ready");
+            DiagnosticLog.i(TAG, "Volume panel hooks ready");
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
-            Log.e(TAG, "Volume plugin hooks failed", e);
+            DiagnosticLog.e(TAG, "Volume plugin hooks failed", e);
         }
     }
 
@@ -237,7 +308,7 @@ final class SystemUiVolumeReduce {
             hookCollapsedRenderThreadMotion(module, loader);
             hookCollapsedUiMotion(module, loader);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
-            Log.w(TAG, "Volume panel animation hook unavailable", e);
+            DiagnosticLog.w(TAG, "Volume panel animation hook unavailable", e);
         }
     }
 
@@ -275,36 +346,54 @@ final class SystemUiVolumeReduce {
         motionArgs.setAccessible(true);
         layout.setAccessible(true);
         module.hook(animator.getDeclaredMethod("computeGeometry")).intercept(chain -> {
-            Object result = chain.proceed();
             Object owner = chain.getThisObject();
+            syncAnimatorRows(owner, rows, layout);
+            Object result = chain.proceed();
+            Binding binding = bindingFor(layout.get(owner));
             View[] buttons = (View[]) rows.get(owner);
-            if (buttons.length == 3 && bindingFor(layout.get(owner)) != null) {
+            if (binding != null && buttons != null && buttons.length == 3 && buttons[2] == binding.column) {
                 float[] offsets = (float[]) bases.get(owner);
-                float rowSpacing = buttons[2].getTop() - buttons[1].getTop();
-                bases.set(owner, new float[]{offsets[0], offsets[1], offsets[1] + rowSpacing});
+                if (offsets != null && offsets.length >= 2) {
+                    float rowSpacing = buttons[2].getTop() - buttons[1].getTop();
+                    bases.set(owner, new float[]{offsets[0], offsets[1], offsets[1] + rowSpacing});
+                }
             }
             return result;
         });
         module.hook(animator.getDeclaredMethod("computeRingerArgs", boolean.class)).intercept(chain -> {
-            Object result = chain.proceed();
             Object owner = chain.getThisObject();
+            syncAnimatorRows(owner, rows, layout);
+            Object result = chain.proceed();
             Binding binding = bindingFor(layout.get(owner));
             View[] buttons = (View[]) rows.get(owner);
-            if (binding != null && buttons.length == 3 && buttons[2] == binding.column) {
+            if (binding != null && buttons != null && buttons.length == 3 && buttons[2] == binding.column) {
                 Object[] args = (Object[]) motionArgs.get(owner);
-                args[2] = args[1];
+                if (args != null && args.length >= 3) {
+                    args[2] = args[1];
+                }
             }
             return result;
         });
         module.hook(animator.getDeclaredMethod("resetState", String.class, boolean.class)).intercept(chain -> {
-            Object owner = chain.getThisObject();
-            View[] buttons = (View[]) rows.get(owner);
-            Binding binding = bindingFor(layout.get(owner));
-            if (binding != null && buttons.length == 2 && buttons[1] == binding.moonColumn) {
-                rows.set(owner, new View[]{buttons[0], buttons[1], binding.column});
-            }
+            syncAnimatorRows(chain.getThisObject(), rows, layout);
             return chain.proceed();
         });
+    }
+
+    private static void syncAnimatorRows(Object owner, Field rows, Field layout) throws IllegalAccessException {
+        View[] buttons = (View[]) rows.get(owner);
+        if (buttons == null) return;
+        Binding binding = bindingFor(layout.get(owner));
+        if (binding == null) {
+            if (buttons.length == 3) {
+                rows.set(owner, new View[]{buttons[0], buttons[1]});
+            }
+            return;
+        }
+        if (buttons.length >= 2 && buttons[1] == binding.moonColumn
+                && (buttons.length != 3 || buttons[2] != binding.column)) {
+            rows.set(owner, new View[]{buttons[0], buttons[1], binding.column});
+        }
     }
 
     private static void hookCollapsedUiMotion(ModuleMain module, ClassLoader loader)
@@ -398,12 +487,15 @@ final class SystemUiVolumeReduce {
     }
 
     private static Binding bindingFor(Object layout) {
+        if (!shortcutVisible) return null;
         WeakReference<Binding> reference = bindings.get(layout);
         return reference == null ? null : reference.get();
     }
 
     private static void tryAttach(View layout) {
-        if (bindingFor(layout) != null) return;
+        WeakReference<Binding> existing = bindings.get(layout);
+        if (existing != null && existing.get() != null) return;
+        if (!shortcutVisible) return;
         try {
             Context context = layout.getContext();
             LinearLayout row = layout.findViewById(RID_BUTTON_ROW);
@@ -460,13 +552,17 @@ final class SystemUiVolumeReduce {
 
             View host = layout.findViewById(RID_HOST_FRAME);
             ViewGroup.LayoutParams hostParams = host.getLayoutParams();
+            binding.row = row;
+            binding.host = host;
+            binding.originalHostHeight = hostParams.height;
+            binding.dividerParams = new LinearLayout.LayoutParams(
+                    (LinearLayout.LayoutParams) nativeDivider.getLayoutParams());
             hostParams.height = ViewGroup.LayoutParams.WRAP_CONTENT;
             host.setLayoutParams(hostParams);
             bindings.put(layout, new WeakReference<>(binding));
             moonHelpers.add(binding.moonHelper);
             reduceTimers.add(timer);
-            row.addView(binding.divider, new LinearLayout.LayoutParams(
-                    (LinearLayout.LayoutParams) nativeDivider.getLayoutParams()));
+            row.addView(binding.divider, binding.dividerParams);
             row.addView(column);
             column.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
                 @Override
@@ -480,10 +576,19 @@ final class SystemUiVolumeReduce {
                 }
             });
             if (column.isAttachedToWindow()) invoke(timer, "updateShowingState", true);
-            updateButtonsAndTimer(binding);
-            Log.i(TAG, "Reduce Interruptions row attached");
+            LayoutState state = layoutStates.get(layout);
+            if (state != null) {
+                if (state.needShowDialog != null) {
+                    invoke(binding.timer, "setNeedShowDialog", state.needShowDialog);
+                }
+                invoke(binding.timer, "updateTimerSeekbar");
+                applyExpanded(binding, state.expanded, true);
+            } else {
+                updateButtonsAndTimer(binding);
+            }
+            DiagnosticLog.i(TAG, "Reduce Interruptions row attached");
         } catch (ReflectiveOperationException | RuntimeException e) {
-            Log.e(TAG, "Volume panel attach failed", e);
+            DiagnosticLog.e(TAG, "Volume panel attach failed", e);
         }
     }
 
@@ -514,7 +619,7 @@ final class SystemUiVolumeReduce {
             for (int i = 0; i < args.length; i++) types[i] = args[i] instanceof Boolean ? boolean.class : int.class;
             ModuleMain.findMethod(target.getClass(), name, types).invoke(target, args);
         } catch (ReflectiveOperationException | RuntimeException e) {
-            Log.w(TAG, "Volume panel " + name + " failed", e);
+            DiagnosticLog.w(TAG, "Volume panel " + name + " failed", e);
         }
     }
 

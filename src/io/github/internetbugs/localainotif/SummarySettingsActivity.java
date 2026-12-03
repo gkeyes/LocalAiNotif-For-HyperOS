@@ -81,29 +81,27 @@ public final class SummarySettingsActivity extends Activity {
         timingCard.addView(mScreenOnRow.row);
         timingCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
 
-        mWaitRow = HyperSettingsUi.createNavRow(
+        mWaitRow = HyperSettingsUi.createDropdownRow(
                 this,
                 mPalette,
                 "合并等待时间",
                 "收到通知后延迟汇总，减少短时间内重复推理。",
                 formatWait(mWaitSeconds),
                 false,
-                false,
                 false);
-        mWaitRow.row.setOnClickListener(v -> showWaitDialog());
+        mWaitRow.row.setOnClickListener(v -> showWaitMenu());
         timingCard.addView(mWaitRow.row);
         timingCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
 
-        mThresholdRow = HyperSettingsUi.createNavRow(
+        mThresholdRow = HyperSettingsUi.createDropdownRow(
                 this,
                 mPalette,
                 "最小触发数量",
                 "待处理通知达到设定数量后再启动调度。",
                 formatThreshold(mThreshold),
                 false,
-                false,
                 true);
-        mThresholdRow.row.setOnClickListener(v -> showThresholdDialog());
+        mThresholdRow.row.setOnClickListener(v -> showThresholdMenu());
         timingCard.addView(mThresholdRow.row);
         content.addView(timingCard);
 
@@ -111,16 +109,15 @@ public final class SummarySettingsActivity extends Activity {
         content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "内容门槛", 18));
         LinearLayout scopeCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
 
-        mMinLengthRow = HyperSettingsUi.createNavRow(
+        mMinLengthRow = HyperSettingsUi.createDropdownRow(
                 this,
                 mPalette,
                 "最小字数门槛",
                 "普通折叠通知总正文超过此字数才生成摘要，重要通知不受限制。",
                 formatMinLength(mMinLength),
-                false,
                 true,
                 true);
-        mMinLengthRow.row.setOnClickListener(v -> showMinLengthDialog());
+        mMinLengthRow.row.setOnClickListener(v -> showMinLengthMenu());
         scopeCard.addView(mMinLengthRow.row);
         content.addView(scopeCard);
 
@@ -132,16 +129,17 @@ public final class SummarySettingsActivity extends Activity {
         return shell.root;
     }
 
-    private void showWaitDialog() {
+    private void showWaitMenu() {
+        if (mWaitRow == null) return;
         List<HyperSettingsUi.ChoiceItem> items = Arrays.asList(
-                new HyperSettingsUi.ChoiceItem("立即触发（0 秒）", "收到通知后立刻调度，响应最快"),
-                new HyperSettingsUi.ChoiceItem("5 秒", "合并连续到达的多条短消息"),
-                new HyperSettingsUi.ChoiceItem("15 秒", "适合高频群聊通知"),
-                new HyperSettingsUi.ChoiceItem("30 秒", "明显降低短时间内推理频次"),
-                new HyperSettingsUi.ChoiceItem("60 秒", "更省电，汇总周期更长")
+                new HyperSettingsUi.ChoiceItem("立即触发（0 秒）"),
+                new HyperSettingsUi.ChoiceItem("5 秒"),
+                new HyperSettingsUi.ChoiceItem("15 秒"),
+                new HyperSettingsUi.ChoiceItem("30 秒"),
+                new HyperSettingsUi.ChoiceItem("60 秒")
         );
         int selected = indexOf(WAIT_OPTIONS, mWaitSeconds);
-        HyperSettingsUi.showChoiceDialog(this, mPalette, "合并等待时间", items, selected, idx -> {
+        HyperSettingsUi.showChoiceMenu(this, mPalette, mWaitRow.row, items, selected, idx -> {
             int value = WAIT_OPTIONS[idx];
             if (value == mWaitSeconds) return;
             Bundle delta = new Bundle();
@@ -150,15 +148,16 @@ public final class SummarySettingsActivity extends Activity {
         });
     }
 
-    private void showThresholdDialog() {
+    private void showThresholdMenu() {
+        if (mThresholdRow == null) return;
         List<HyperSettingsUi.ChoiceItem> items = Arrays.asList(
-                new HyperSettingsUi.ChoiceItem("1 条（默认）", "满足条件立即调度"),
-                new HyperSettingsUi.ChoiceItem("2 条", "至少累计 2 条待处理通知"),
-                new HyperSettingsUi.ChoiceItem("3 条", "至少累计 3 条待处理通知"),
-                new HyperSettingsUi.ChoiceItem("5 条", "仅在消息较多时统一处理")
+                new HyperSettingsUi.ChoiceItem("1 条（默认）"),
+                new HyperSettingsUi.ChoiceItem("2 条"),
+                new HyperSettingsUi.ChoiceItem("3 条"),
+                new HyperSettingsUi.ChoiceItem("5 条")
         );
         int selected = indexOf(THRESHOLD_OPTIONS, mThreshold);
-        HyperSettingsUi.showChoiceDialog(this, mPalette, "最小触发数量", items, selected, idx -> {
+        HyperSettingsUi.showChoiceMenu(this, mPalette, mThresholdRow.row, items, selected, idx -> {
             int value = THRESHOLD_OPTIONS[idx];
             if (value == mThreshold) return;
             Bundle delta = new Bundle();
@@ -167,16 +166,17 @@ public final class SummarySettingsActivity extends Activity {
         });
     }
 
-    private void showMinLengthDialog() {
+    private void showMinLengthMenu() {
+        if (mMinLengthRow == null) return;
         List<HyperSettingsUi.ChoiceItem> items = Arrays.asList(
-                new HyperSettingsUi.ChoiceItem("不限制（0 字）", "所有符合条件的折叠组均生成摘要"),
-                new HyperSettingsUi.ChoiceItem("10 字", "跳过极短提醒"),
-                new HyperSettingsUi.ChoiceItem("15 字（默认）", "兼顾简短消息与长通知可读性"),
-                new HyperSettingsUi.ChoiceItem("30 字", "仅对较长内容生成摘要"),
-                new HyperSettingsUi.ChoiceItem("50 字", "仅对明显偏长的通知组概括")
+                new HyperSettingsUi.ChoiceItem("不限制（0 字）"),
+                new HyperSettingsUi.ChoiceItem("10 字"),
+                new HyperSettingsUi.ChoiceItem("15 字（默认）"),
+                new HyperSettingsUi.ChoiceItem("30 字"),
+                new HyperSettingsUi.ChoiceItem("50 字")
         );
         int selected = indexOf(MIN_LENGTH_OPTIONS, mMinLength);
-        HyperSettingsUi.showChoiceDialog(this, mPalette, "最小字数门槛", items, selected, idx -> {
+        HyperSettingsUi.showChoiceMenu(this, mPalette, mMinLengthRow.row, items, selected, idx -> {
             int value = MIN_LENGTH_OPTIONS[idx];
             if (value == mMinLength) return;
             Bundle delta = new Bundle();

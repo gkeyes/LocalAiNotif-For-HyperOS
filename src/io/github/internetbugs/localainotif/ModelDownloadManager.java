@@ -553,7 +553,7 @@ final class ModelDownloadManager {
             String msg = (t instanceof DownloadException)
                     ? t.getMessage()
                     : "连接下载源失败，请重试或切换下载源";
-            Log.e(TAG, "Model download failed (" + spec.id + "): " + t);
+            DiagnosticLog.e(TAG, "Model download failed (" + spec.id + "): " + t);
             long currentPartial = Math.max(lastDownloaded, ModelCatalog.directorySizeBytes(staging));
             synchronized (this) {
                 mSnapshots.put(spec.id, new Snapshot(
@@ -839,7 +839,7 @@ final class ModelDownloadManager {
                 return res != null && "0".equals(res.getString("status"));
             }
         } catch (Throwable t) {
-            Log.w(TAG, "activateIfNoReadyModel: " + t);
+            DiagnosticLog.w(TAG, "activateIfNoReadyModel: " + t);
         }
         return false;
     }

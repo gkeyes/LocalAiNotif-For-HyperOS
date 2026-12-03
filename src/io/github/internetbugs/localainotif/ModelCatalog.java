@@ -4,8 +4,13 @@ import android.content.Context;
 import android.os.StatFs;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 
@@ -60,14 +65,30 @@ final class ModelCatalog {
         }
     }
 
-    static final List<ModelSpec> PRESETS = List.of(
+    static final ModelSpec RECOMMENDED = new ModelSpec(
+            "qwen3.5-2b",
+            "Qwen3.5-2B",
+            "推荐",
+            "用于中文通知分类和摘要，支持在骁龙 NPU 上运行模型主体和贪心采样。",
+            "约 1.27 GB，MNN 4 位量化",
+            "选择 Hexagon 时，NPU 运行 Transformer 并选出每个输出 token，CPU 负责分词。NPU 不可用时依次尝试 Vulkan 和 CPU。",
+            "MNN INT4",
+            "CPU 1,725 MiB\nGPU（Vulkan）2,208 MiB\nNPU（Hexagon）593.5 MiB",
+            "CPU 0.73 秒\nGPU（Vulkan）2.72 秒\nNPU（Hexagon）408 毫秒",
+            Config.RECOMMENDED_MODEL_DIR,
+            "MNN/Qwen3.5-2B-MNN",
+            "taobao-mnn/Qwen3.5-2B-MNN",
+            1_271_728_585L
+    );
+
+    static final List<ModelSpec> PRESETS = List.of(RECOMMENDED,
             new ModelSpec(
                     "qwen3.5-0.8b",
                     "Qwen3.5-0.8B",
-                    "推荐",
-                    "用于中文通知分类和摘要，可自动选择 NPU、GPU 或 CPU。",
+                    null,
+                    "可选的小模型，下载体积更小。",
                     "约 550 MB，MNN 4 位量化",
-                    "优先使用兼容的骁龙 Hexagon NPU。NPU 不可用时，依次尝试 Vulkan 和 CPU。下列数据来自小米 15。",
+                    "选择 Hexagon 时使用 NPU 与 CPU 混合推理。NPU 不可用时依次尝试 Vulkan 和 CPU。",
                     "MNN INT4",
                     "CPU 924 MiB\nGPU（Vulkan）1,020 MiB\nNPU 混合 299 MiB",
                     "CPU 0.36 秒\nGPU（Vulkan）0.68 秒\nNPU 混合 0.99 秒",
@@ -75,25 +96,33 @@ final class ModelCatalog {
                     "MNN/Qwen3.5-0.8B-MNN",
                     "taobao-mnn/Qwen3.5-0.8B-MNN",
                     547_600_000L
-            ),
-            new ModelSpec(
-                    "qwen3.5-2b",
-                    "Qwen3.5-2B",
-                    null,
-                    "用于中文通知分类和摘要，可自动选择 NPU、GPU 或 CPU。",
-                    "约 1.27 GB，MNN 4 位量化",
-                    "优先使用兼容的骁龙 Hexagon NPU。NPU 不可用时，依次尝试 Vulkan 和 CPU。下列数据来自小米 15。",
-                    "MNN INT4",
-                    "CPU 1,725 MiB\nGPU（Vulkan）2,208 MiB\nNPU 混合 1,343 MiB",
-                    "CPU 0.73 秒\nGPU（Vulkan）2.72 秒\nNPU 混合 4.99 秒",
-                    "qwen3.5-2b-mnn",
-                    "MNN/Qwen3.5-2B-MNN",
-                    "taobao-mnn/Qwen3.5-2B-MNN",
-                    1_271_728_585L
             )
     );
 
+    // The two mirrors publish the same C4 text graph. Only hash the small graph, never the weights.
+    private static final String NPU_BODY_SHA256 = "537118e2cd5228c87d05f7e32774625f4087e2cd4b14fc338f960951d695cfcd";
+    private static final String MODELSCOPE_2B_REVISION = "607d5f78a6f34edebf27c2e60ca726ff77341ae7";
+    private static final String HF_2B_REVISION = "77cc78a9ec864f0a7067a4458c181a9c7c0f0378";
+
     private ModelCatalog() {}
+
+    static boolean isNpuBodyGraph(File graph) {
+        if (graph.length() != 2_603_920L) return false;
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(graph.toPath()));
+            return NPU_BODY_SHA256.equals(HexFormat.of().formatHex(digest));
+        } catch (IOException | NoSuchAlgorithmException e) {
+            return false;
+        }
+    }
+
+    static File defaultModelDir(Context context) {
+        for (ModelSpec preset : PRESETS) {
+            if (isInstalled(context, preset)) return modelDir(context, preset);
+        }
+        File legacy = new File(modelsRoot(context), "qwen3-1.7b-mnn");
+        return isModelDirValid(legacy) ? legacy : modelDir(context, RECOMMENDED);
+    }
 
     static ModelSpec findById(String id) {
         if (id == null) return null;
@@ -114,6 +143,17 @@ final class ModelCatalog {
             }
         }
         return null;
+    }
+
+    static int presetOrder(Context context, File dir) {
+        if (dir == null) return PRESETS.size();
+        String targetCanonical = canonicalOrAbsolute(dir);
+        for (int i = 0; i < PRESETS.size(); i++) {
+            if (canonicalOrAbsolute(modelDir(context, PRESETS.get(i))).equals(targetCanonical)) {
+                return i;
+            }
+        }
+        return PRESETS.size();
     }
 
     static File modelsRoot(Context context) {
@@ -251,19 +291,19 @@ final class ModelCatalog {
 
     static String modelScopeTreeUrl(ModelSpec spec) {
         return "https://www.modelscope.cn/api/v1/models/" + spec.modelScopeRepo
-                + "/repo/files?Revision=master&Recursive=true";
+                + "/repo/files?Revision=" + (spec == RECOMMENDED ? MODELSCOPE_2B_REVISION : "master") + "&Recursive=true";
     }
 
     static String modelScopeFileUrl(ModelSpec spec, String relPath) {
         return "https://www.modelscope.cn/api/v1/models/" + spec.modelScopeRepo
-                + "/repo?FilePath=" + urlEncodeQuery(relPath) + "&Revision=master";
+                + "/repo?FilePath=" + urlEncodeQuery(relPath) + "&Revision=" + (spec == RECOMMENDED ? MODELSCOPE_2B_REVISION : "master");
     }
 
     static String huggingFaceTreeUrl(String source, ModelSpec spec, String subDir) {
         String host = Config.DOWNLOAD_SOURCE_HF_MIRROR.equals(source)
                 ? "hf-mirror.com"
                 : "huggingface.co";
-        String base = "https://" + host + "/api/models/" + spec.huggingFaceRepo + "/tree/main";
+        String base = "https://" + host + "/api/models/" + spec.huggingFaceRepo + "/tree/" + (spec == RECOMMENDED ? HF_2B_REVISION : "main");
         if (subDir == null || subDir.isEmpty()) {
             return base;
         }
@@ -275,7 +315,7 @@ final class ModelCatalog {
                 ? "hf-mirror.com"
                 : "huggingface.co";
         return "https://" + host + "/" + spec.huggingFaceRepo
-                + "/resolve/main/" + encodePathSegments(relPath);
+                + "/resolve/" + (spec == RECOMMENDED ? HF_2B_REVISION : "main") + "/" + encodePathSegments(relPath);
     }
 
     static String formatBytes(long bytes) {

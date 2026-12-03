@@ -62,7 +62,7 @@ final class Classifier {
                     maxTokens,
                     n);
         } catch (Throwable t) {
-            Log.e(TAG, "Classification generation failed");
+            DiagnosticLog.e(TAG, "Classification generation failed");
             return result;
         }
         parseJson(raw, result);
@@ -112,7 +112,7 @@ final class Classifier {
             // 流式早停(拦下贪婪自增 id 续写)或达 token 上限时外层括号未闭合,抢救已闭合的条目对象。
             items = salvageItems(body);
             if (items.length() < result.length) {
-                Log.w(TAG, "classify JSON truncated, salvaged " + items.length()
+                DiagnosticLog.w(TAG, "classify JSON truncated, salvaged " + items.length()
                         + "/" + result.length + " items");
             }
         }

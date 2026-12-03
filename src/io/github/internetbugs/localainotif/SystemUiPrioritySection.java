@@ -94,9 +94,9 @@ final class SystemUiPrioritySection {
     static void install(ModuleMain module, ClassLoader loader) {
         try {
             new SystemUiPrioritySection(module, loader);
-            module.log(Log.INFO, TAG, "Hooked priority section for lockscreen and notification shade");
+            DiagnosticLog.xposed(module, Log.INFO, TAG, "Hooked priority section for lockscreen and notification shade");
         } catch (Exception e) {
-            module.log(Log.ERROR, TAG, "Failed to hook priority section", e);
+            DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed to hook priority section", e);
         }
     }
 
@@ -193,7 +193,7 @@ final class SystemUiPrioritySection {
                     SystemUiReduceInterruptions.setLockQuietCount(0);
                 }
             } catch (Exception e) {
-                module.log(Log.WARN, TAG, "Failed to apply lockscreen quiet filter", e);
+                DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to apply lockscreen quiet filter", e);
                 visible = entries;
                 SystemUiReduceInterruptions.setLockQuietCount(0);
             }
@@ -209,7 +209,7 @@ final class SystemUiPrioritySection {
                 addHeader(root, nodeBuilder, visible, stackRoot instanceof ViewGroup vg ? vg : null);
                 addReducePill(root);
             } catch (Exception e) {
-                module.log(Log.WARN, TAG, "Failed to render priority section heading", e);
+                DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to render priority section heading", e);
             }
             return root;
         });
@@ -218,7 +218,7 @@ final class SystemUiPrioritySection {
             try {
                 return isPriorityRow(chain.getArg(0));
             } catch (Exception e) {
-                module.log(Log.WARN, TAG, "Failed to read priority section membership", e);
+                DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to read priority section membership", e);
                 return false;
             }
         });
@@ -232,29 +232,29 @@ final class SystemUiPrioritySection {
             try {
                 updated = addSection(original);
             } catch (Exception e) {
-                module.log(Log.WARN, TAG, "Failed to register priority section", e);
+                DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to register priority section", e);
             }
             return updated == original ? chain.proceed() : chain.proceed(new Object[]{updated});
         });
         try {
             hookGestureStability(module, loader, stack, pipelineEntry);
         } catch (ReflectiveOperationException e) {
-            module.log(Log.WARN, TAG, "Failed to hook priority gesture handling", e);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook priority gesture handling", e);
         }
         try {
             new LockscreenRevealGesture(module, loader);
         } catch (ReflectiveOperationException e) {
-            module.log(Log.WARN, TAG, "Failed to hook lockscreen reveal gesture", e);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook lockscreen reveal gesture", e);
         }
         try {
             hookIslandQuietFilter(module, loader, builder);
         } catch (ReflectiveOperationException | RuntimeException e) {
-            module.log(Log.WARN, TAG, "Could not connect to the keyguard island filter", e);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Could not connect to the keyguard island filter", e);
         }
         try {
             shadeRevealAnimator = new PriorityShadeRevealAnimator(module, loader, stack);
         } catch (ReflectiveOperationException | RuntimeException e) {
-            module.log(Log.ERROR, TAG, "Failed to hook priority shade reveal animator", e);
+            DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed to hook priority shade reveal animator", e);
         }
     }
 
@@ -314,7 +314,7 @@ final class SystemUiPrioritySection {
                 Object owner = parent.get(attachState.get(entry));
                 if (!groupType.isInstance(owner) || groupSummary.get(owner) != entry) islandQuietCount++;
             } catch (ReflectiveOperationException | RuntimeException e) {
-                module.log(Log.WARN, TAG, "Could not determine island reveal eligibility", e);
+                DiagnosticLog.xposed(module, Log.WARN, TAG, "Could not determine island reveal eligibility", e);
             }
             return true;
         });
@@ -406,7 +406,7 @@ final class SystemUiPrioritySection {
         try {
             invalidate.invoke(manager, LABEL);
         } catch (ReflectiveOperationException e) {
-            Log.w(TAG, "Failed to refresh priority order after touch", e);
+            DiagnosticLog.w(TAG, "Failed to refresh priority order after touch", e);
         }
     }
 
@@ -425,7 +425,7 @@ final class SystemUiPrioritySection {
         try {
             invalidate.invoke(manager, REDUCE_LABEL);
         } catch (Throwable t) {
-            Log.w(TAG, "Failed to refresh notification list after reduce state change", t);
+            DiagnosticLog.w(TAG, "Failed to refresh notification list after reduce state change", t);
         }
     }
 
@@ -543,7 +543,7 @@ final class SystemUiPrioritySection {
             try {
                 notifyHeaderHeightChanged.invoke(view, REDUCE_LABEL, false);
             } catch (ReflectiveOperationException e) {
-                Log.w(TAG, "Failed to update reduce pill height", e);
+                DiagnosticLog.w(TAG, "Failed to update reduce pill height", e);
             }
         });
 
@@ -592,7 +592,7 @@ final class SystemUiPrioritySection {
                 promoters.add(promoter);
                 addPromoter.invoke(chain.getArg(0), promoter);
             } catch (ReflectiveOperationException e) {
-                module.log(Log.WARN, TAG, "Failed to register priority notification promoter", e);
+                DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to register priority notification promoter", e);
             }
             return result;
         });
@@ -741,7 +741,7 @@ final class SystemUiPrioritySection {
                 }
             });
         } catch (Throwable t) {
-            module.log(Log.WARN, TAG, "Failed to hook StackScrollAlgorithm gap for merged priority card", t);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook StackScrollAlgorithm gap for merged priority card", t);
         }
 
         // 2. Unified native HyperOS NotificationBackgroundView height, Liquid Glass SDF & outline
@@ -818,7 +818,7 @@ final class SystemUiPrioritySection {
                     return chain.proceed();
                 });
             } catch (Throwable t) {
-                module.log(Log.WARN, TAG, "Failed to hook updateSummaryBackgroundOutline", t);
+                DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook updateSummaryBackgroundOutline", t);
             }
 
             // Keep HyperOS Liquid Glass SDF height locked to merged height across relayout/effect updates
@@ -838,10 +838,10 @@ final class SystemUiPrioritySection {
                     return chain.proceed();
                 });
             } catch (Throwable t) {
-                module.log(Log.WARN, TAG, "Failed to hook MiGlassCompat SDF max size", t);
+                DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook MiGlassCompat SDF max size", t);
             }
         } catch (Throwable t) {
-            module.log(Log.WARN, TAG, "Failed to hook NotificationBackgroundView for unified glass card", t);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook NotificationBackgroundView for unified glass card", t);
         }
 
         // 3. Airtight host backdrop locking & suppressed background blocking across all HyperOS animators
@@ -992,7 +992,7 @@ final class SystemUiPrioritySection {
                     return result;
                 });
             } catch (Throwable t) {
-                module.log(Log.WARN, TAG, "Failed to hook stackingOutlineProvider for priority merge", t);
+                DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook stackingOutlineProvider for priority merge", t);
             }
 
             Class<?> rowClass = loader.loadClass(NOTIFICATION + "row.ExpandableNotificationRow");
@@ -1023,7 +1023,7 @@ final class SystemUiPrioritySection {
                     return result;
                 });
             } catch (Throwable t) {
-                module.log(Log.WARN, TAG, "Failed to hook NotificationViewState.applyToView", t);
+                DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook NotificationViewState.applyToView", t);
             }
 
             // Re-assert managed background states at the end of MIUI group expand ($3) & collapse ($5) animators
@@ -1051,11 +1051,11 @@ final class SystemUiPrioritySection {
                         return result;
                     });
                 } catch (Throwable t) {
-                    module.log(Log.WARN, TAG, "Failed to hook group background animation listener " + suffix, t);
+                    DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook group background animation listener " + suffix, t);
                 }
             }
         } catch (Throwable t) {
-            module.log(Log.WARN, TAG, "Failed to hook group background / clip state for priority merge", t);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook group background / clip state for priority merge", t);
         }
 
         // 4. Keep HyperOS Lockscreen / viewport stacking harmonious with our unified Priority Card & Footer
@@ -1071,7 +1071,29 @@ final class SystemUiPrioritySection {
                     "com.miui.systemui.notification.view.NotificationRowStackingInfo");
             Field emptyInfoField = requireField(infoClass, "EMPTY");
             Object emptyInfo = emptyInfoField.get(null);
+            // Verified against HyperOS 4 MiuiSystemUI.apk: NotificationRowStackingInfo.clipAmount (int)
+            Field resolvedInfoClipField = ModuleMain.findField(infoClass, "clipAmount");
+            if (resolvedInfoClipField == null) {
+                resolvedInfoClipField = ModuleMain.findField(infoClass, "extClipBottomAmount");
+            }
+            final Field infoClipField = resolvedInfoClipField;
             Field miuiBigHeightField = ModuleMain.findField(interactorClass, "miuiBigNotificationHeight");
+            Field googleBigHeightField = ModuleMain.findField(interactorClass, "googleBigNotificationHeight");
+            Field stackingBoundaryField = ModuleMain.findField(interactorClass, "stackingBoundary");
+            Field stackingHeight1Field = ModuleMain.findField(interactorClass, "stackingHeight1");
+            Field stackingHeight2Field = ModuleMain.findField(interactorClass, "stackingHeight2");
+            Field ambientLazyField = ModuleMain.findField(interactorClass, "ambientState");
+            Method lazyGetMethod = ambientLazyField != null
+                    ? ModuleMain.findMethod(ambientLazyField.getType(), "get") : null;
+            Field ambientStackYField = ModuleMain.findField(
+                    loader.loadClass(NOTIFICATION + "stack.AmbientState"), "mStackY");
+            Method resolvedShowGoogleStyle = null;
+            try {
+                Class<?> settingsHelper = loader.loadClass(
+                        "com.miui.systemui.notification.NotificationSettingsHelper");
+                resolvedShowGoogleStyle = ModuleMain.findMethod(settingsHelper, "showGoogleStyle");
+            } catch (Throwable ignored) {}
+            final Method showGoogleStyleMethod = resolvedShowGoogleStyle;
             Method calcStacking = requireMethod(interactorClass, "calculateStackingInfo",
                     expBaseClass, float.class, float.class, boolean.class, float.class);
             Method updateChildStacking = ModuleMain.findMethod(interactorClass, "updateChildStackingInfo",
@@ -1219,31 +1241,58 @@ final class SystemUiPrioritySection {
             module.hook(calcStacking).intercept(chain -> {
                 Object view = chain.getArg(0);
                 if (view != null) {
-                    int bigNotifH = 0;
-                    if (miuiBigHeightField != null) {
-                        try {
-                            bigNotifH = miuiBigHeightField.getInt(chain.getThisObject());
-                        } catch (Throwable ignored) {}
-                    }
+                    Object interactor = chain.getThisObject();
+                    int bigNotifH = resolveBigNotifThreshold(
+                            interactor, miuiBigHeightField, googleBigHeightField, showGoogleStyleMethod);
                     for (PrioritySectionFrame frame : activeFrames.values()) {
                         if (frame == null) continue;
                         if (frame.isFooter(view) || frame.isChildOfPriorityGroup(view)) {
                             return emptyInfo;
                         }
+                        float origY = (float) chain.getArg(1);
                         float origH = (float) chain.getArg(2);
                         float footerReserve = frame.footerHeightReserveForDockedTail(view, origH, bigNotifH);
                         if (footerReserve > 0f) {
-                            return chain.proceed(new Object[]{
-                                    view,
-                                    chain.getArg(1),
-                                    origH + footerReserve,
-                                    chain.getArg(3),
-                                    chain.getArg(4)
-                            });
+                            float minReadableH = frame.minReadableHeightForTail(view, origH);
+                            float availableH = readAvailableHeightAboveStackingBottom(
+                                    interactor, origY, stackingBoundaryField, stackingHeight1Field,
+                                    stackingHeight2Field, ambientLazyField, lazyGetMethod, ambientStackYField);
+                            float safeReserve;
+                            if (!Float.isNaN(availableH)) {
+                                safeReserve = PrioritySectionFrame.computeSafeFooterReserveFromAvailable(
+                                        footerReserve, availableH, minReadableH);
+                            } else {
+                                float neededH = minReadableH + footerReserve;
+                                float testH = bigNotifH > 0 ? Math.max(neededH, bigNotifH + 1f) : neededH;
+                                float probeY = Math.max(0f, origY + neededH - testH);
+                                Object probe = chain.proceed(new Object[]{
+                                        view,
+                                        probeY,
+                                        testH,
+                                        chain.getArg(3),
+                                        chain.getArg(4)
+                                });
+                                boolean probeEmpty = probe == null || probe == emptyInfo || emptyInfo.equals(probe);
+                                float probeClip = probeEmpty
+                                        ? 0f
+                                        : readStackingInfoClipBottom(probe, infoClipField);
+                                safeReserve = PrioritySectionFrame.computeSafeFooterReserve(
+                                        footerReserve, probeEmpty, probeClip);
+                            }
+                            frame.recordTailFooterReserve(view, safeReserve);
+                            if (safeReserve > 0.5f) {
+                                return chain.proceed(new Object[]{
+                                        view,
+                                        origY,
+                                        origH + safeReserve,
+                                        chain.getArg(3),
+                                        chain.getArg(4)
+                                });
+                            }
+                            return chain.proceed();
                         }
                         float footerShift = frame.lockscreenStackingOffsetFor(view);
                         if (footerShift > 0f) {
-                            float origY = (float) chain.getArg(1);
                             return chain.proceed(new Object[]{
                                      view,
                                      origY - footerShift,
@@ -1257,8 +1306,64 @@ final class SystemUiPrioritySection {
                 return chain.proceed();
             });
         } catch (Throwable t) {
-            module.log(Log.WARN, TAG, "Failed to hook NotificationStackingInteractor for priority footer", t);
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Failed to hook NotificationStackingInteractor for priority footer", t);
         }
+    }
+
+    private static int resolveBigNotifThreshold(
+            Object interactor, Field miuiBigField, Field googleBigField, Method showGoogleStyle) {
+        if (interactor == null) return 0;
+        boolean googleStyle = false;
+        if (showGoogleStyle != null) {
+            try {
+                googleStyle = Boolean.TRUE.equals(showGoogleStyle.invoke(null));
+            } catch (Throwable ignored) {}
+        }
+        Field preferred = googleStyle && googleBigField != null ? googleBigField : miuiBigField;
+        if (preferred == null) preferred = googleBigField != null ? googleBigField : miuiBigField;
+        if (preferred == null) return 0;
+        try {
+            return preferred.getInt(interactor);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static float readAvailableHeightAboveStackingBottom(
+            Object interactor, float origY,
+            Field boundaryField, Field height1Field, Field height2Field,
+            Field ambientLazyField, Method lazyGetMethod, Field stackYField) {
+        if (interactor == null || boundaryField == null || height1Field == null || height2Field == null) {
+            return Float.NaN;
+        }
+        try {
+            float stackingBottom = boundaryField.getFloat(interactor)
+                    + height1Field.getInt(interactor)
+                    + height2Field.getInt(interactor);
+            if (stackingBottom <= 0f) return Float.NaN;
+            float stackY = 0f;
+            if (ambientLazyField != null && lazyGetMethod != null && stackYField != null) {
+                Object lazy = ambientLazyField.get(interactor);
+                Object ambient = lazy != null ? lazyGetMethod.invoke(lazy) : null;
+                if (ambient != null) {
+                    stackY = stackYField.getFloat(ambient);
+                }
+            }
+            return stackingBottom - (origY - stackY);
+        } catch (Throwable ignored) {
+            return Float.NaN;
+        }
+    }
+
+    private static float readStackingInfoClipBottom(Object info, Field field) {
+        if (info == null || field == null) return -1f;
+        try {
+            Object val = field.get(info);
+            if (val instanceof Number n) {
+                return Math.max(0f, n.floatValue());
+            }
+        } catch (Throwable ignored) {}
+        return -1f;
     }
 
     private PriorityPresentation headerFor(Object rootController) throws Exception {
@@ -1314,7 +1419,7 @@ final class SystemUiPrioritySection {
             try {
                 notifyHeaderHeightChanged.invoke(view, LABEL, false);
             } catch (ReflectiveOperationException e) {
-                Log.w(TAG, "Failed to update priority section footer height", e);
+                DiagnosticLog.w(TAG, "Failed to update priority section footer height", e);
             }
         });
 

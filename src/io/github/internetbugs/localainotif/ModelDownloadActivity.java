@@ -22,8 +22,10 @@ import android.widget.Toast;
 import java.io.File;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * HyperOS secondary page for downloading, inspecting, activating, and deleting
@@ -99,6 +101,9 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
     private String mActiveModelPath = Config.DEFAULT_MODEL_PATH;
     private boolean mEngineLoaded;
     private boolean mEngineLoading;
+    private String mActiveBackend = "";
+    private int mHexagonArch;
+    private String mFallbackReason = "";
     private boolean mAlwaysLoadModel = Config.DEFAULT_ALWAYS_LOAD_MODEL;
     private String mDownloadSource = Config.DEFAULT_DOWNLOAD_SOURCE;
     private boolean mWifiOnly = Config.DEFAULT_WIFI_ONLY_DOWNLOAD;
@@ -252,16 +257,15 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
         content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "下载设置", 18));
         LinearLayout prefCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
 
-        mSourceRow = HyperSettingsUi.createNavRow(
+        mSourceRow = HyperSettingsUi.createDropdownRow(
                 this,
                 mPalette,
                 "下载源",
                 ModelCatalog.sourceDisplaySubtitle(mDownloadSource),
                 ModelCatalog.sourceDisplayName(mDownloadSource),
-                false,
                 true,
                 false);
-        mSourceRow.row.setOnClickListener(v -> showSourceDialog());
+        mSourceRow.row.setOnClickListener(v -> showSourceMenu());
         prefCard.addView(mSourceRow.row);
         prefCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
 
@@ -307,9 +311,11 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
     private void buildLocalRows() {
         mLocalCard.removeAllViews();
         mCatalogCard.removeAllViews();
+        Set<String> installedPresetIds = new HashSet<>();
         for (File dir : mLocalModels) {
             ModelCatalog.ModelSpec preset = ModelCatalog.findByPath(this, dir.getPath());
             if (preset != null) {
+                installedPresetIds.add(preset.id);
                 addPresetRow(mLocalCard, preset, false);
             } else {
                 boolean selected = ModelCatalog.canonicalOrAbsolute(dir)
@@ -324,7 +330,7 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
         }
         List<ModelCatalog.ModelSpec> available = new java.util.ArrayList<>();
         for (ModelCatalog.ModelSpec spec : ModelCatalog.PRESETS) {
-            if (!mLocalModels.contains(ModelCatalog.modelDir(this, spec))) available.add(spec);
+            if (!installedPresetIds.contains(spec.id)) available.add(spec);
         }
         for (int index = 0; index < available.size(); index++) {
             if (index > 0) mCatalogCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
@@ -657,14 +663,20 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
         if (spec != null) {
             addSpecLine(specBox, "推理峰值内存", spec.peakRamLabel, true);
             addSpecLine(specBox, "响应速度", spec.speedLabel, true);
+            if (spec == ModelCatalog.RECOMMENDED) {
+                addSpecLine(specBox, "NPU 摘要后内存", "进程 RSS 279.3 MiB\n共享 DMA 缓冲区 1.07 GiB", true);
+            }
         }
         if (source != null) addPathLine(specBox, "原文件夹", LocalModels.sourceLabel(source));
         addPathLine(specBox, "模块保存位置", "files/" + getFilesDir().toPath().relativize(dir.toPath()));
         sheet.addView(specBox, specBoxLp);
         if (spec != null) {
+            String sampleNote = spec == ModelCatalog.RECOMMENDED
+                    ? "NPU 采样版测八次，CPU 和 GPU 后端各测三次。NPU 加载含首次探测约 1.65 秒，解码约 34.9 token/s。共享缓冲区与进程 RSS 可能重叠。"
+                    : "各后端测三次。";
             TextView note = HyperSettingsUi.createFooter(this, mPalette,
-                    "骁龙 8 至尊版实测，取三次中位数。内存为进程峰值 RSS，GPU 和 NPU 专用内存未单独计量。"
-                            + "响应用时为生成同一条短通知摘要的耗时，不含模型加载。");
+                    "小米 15 实测。峰值内存为进程 RSS，响应速度为模型就绪后生成一条短通知摘要的耗时，均取中位数。"
+                            + sampleNote);
             LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             noteLp.topMargin = dp(8);
@@ -826,9 +838,9 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
     private void confirmDeleteModel(File dir, String name, boolean wasActive) {
         String note = "仅删除模块保存的副本，手机上的原文件夹和文件会保留。";
         if (wasActive) {
-            File fallback = new File(Config.DEFAULT_MODEL_PATH);
+            File fallback = ModelCatalog.modelDir(this, ModelCatalog.RECOMMENDED);
             note += !ModelCatalog.canonicalOrAbsolute(dir).equals(ModelCatalog.canonicalOrAbsolute(fallback))
-                    && mModelSizes.containsKey(fallback) ? "删除后将切回 Qwen3.5-0.8B。" : "删除后当前模型将卸载。";
+                    && mModelSizes.containsKey(fallback) ? "删除后将切回 " + ModelCatalog.RECOMMENDED.displayName + "。" : "删除后当前模型将卸载。";
         }
         HyperSettingsUi.showConfirmDialog(
                 this,
@@ -859,7 +871,7 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
                 boolean cleared = LocalModels.deleteCopy(this, dir);
                 if (active) {
                     Bundle input = new Bundle();
-                    input.putString(Config.KEY_MODEL_PATH, Config.DEFAULT_MODEL_PATH);
+                    input.putString(Config.KEY_MODEL_PATH, ModelCatalog.modelDir(this, ModelCatalog.RECOMMENDED).getAbsolutePath());
                     Bundle result = getContentResolver().call(HyperSettingsUi.PROVIDER, Config.METHOD_SET_MODEL_PATH, null, input);
                     if (result == null || !"0".equals(result.getString("status")))
                         throw new java.io.IOException("副本已移除，重置引擎失败");
@@ -924,6 +936,7 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
             try {
                 Bundle input = new Bundle();
                 input.putBoolean(Config.KEY_RESET_PRELOAD, shouldPreload);
+                input.putBoolean(Config.KEY_CLEAR_TRIPPED_BACKENDS, true);
                 Bundle res = getContentResolver().call(HyperSettingsUi.PROVIDER, Config.METHOD_RESET_ENGINE, null, input);
                 ok = res != null && "0".equals(res.getString("status"));
             } catch (RuntimeException ignored) {
@@ -943,7 +956,8 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
         }, "LocalAiNotif-reset-engine").start();
     }
 
-    private void showSourceDialog() {
+    private void showSourceMenu() {
+        if (mSourceRow == null) return;
         List<HyperSettingsUi.ChoiceItem> items = Arrays.asList(
                 new HyperSettingsUi.ChoiceItem("魔搭社区（ModelScope）", "国内高速直连，推荐默认使用"),
                 new HyperSettingsUi.ChoiceItem("HF-Mirror", "Hugging Face 国内镜像站"),
@@ -956,7 +970,7 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
                 break;
             }
         }
-        HyperSettingsUi.showChoiceDialog(this, mPalette, "选择下载源", items, selected, idx -> {
+        HyperSettingsUi.showChoiceMenu(this, mPalette, mSourceRow.row, items, selected, idx -> {
             String target = DOWNLOAD_SOURCES[idx];
             if (target.equals(mDownloadSource)) return;
             Bundle delta = new Bundle();
@@ -1016,6 +1030,9 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
         mActiveModelPath = config.getString(Config.KEY_MODEL_PATH, Config.DEFAULT_MODEL_PATH);
         mEngineLoaded = config.getBoolean(Config.KEY_ENGINE_LOADED, false);
         mEngineLoading = config.getBoolean(Config.KEY_ENGINE_LOADING, false);
+        mActiveBackend = config.getString(Config.KEY_ACTIVE_BACKEND, "");
+        mHexagonArch = config.getInt(Config.KEY_HEXAGON_ARCH, 0);
+        mFallbackReason = config.getString(Config.KEY_BACKEND_FALLBACK_REASON, "");
         mAlwaysLoadModel = config.getBoolean(Config.KEY_ALWAYS_LOAD_MODEL, Config.DEFAULT_ALWAYS_LOAD_MODEL);
         mDownloadSource = config.getString(Config.KEY_DOWNLOAD_SOURCE, Config.DEFAULT_DOWNLOAD_SOURCE);
         mWifiOnly = config.getBoolean(Config.KEY_WIFI_ONLY_DOWNLOAD, Config.DEFAULT_WIFI_ONLY_DOWNLOAD);
@@ -1055,16 +1072,22 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
             if (mEngineLoading) {
                 engineNote = "正在加载推理引擎至内存";
             } else if (mEngineLoaded) {
-                engineNote = mAlwaysLoadModel
+                String activeLabel = Config.formatActiveBackendLabel(mActiveBackend, mHexagonArch);
+                String backendTag = activeLabel.isEmpty() ? "" : " · " + activeLabel;
+                engineNote = (mAlwaysLoadModel
                         ? "推理引擎已常驻内存就绪"
-                        : "推理引擎已按需加载（空闲 3 分钟自动释放）";
+                        : "推理引擎已按需加载（空闲 3 分钟自动释放）") + backendTag;
             } else {
                 engineNote = mAlwaysLoadModel
                         ? "已开启始终加载，等待引擎常驻就绪"
                         : "文件已就绪，收到通知时按需加载并在空闲 3 分钟后释放";
             }
+            String fallbackNote = mFallbackReason != null && !mFallbackReason.isEmpty()
+                    ? "（" + mFallbackReason + "）"
+                    : "";
             String prefix = matched != null ? "" : "检测到自定义本地模型，";
-            mStatusDesc.setText(prefix + engineNote + "，占用 " + ModelCatalog.formatBytes(sizeBytes) + "。");
+            mStatusDesc.setText(prefix + engineNote + fallbackNote + "，占用 "
+                    + ModelCatalog.formatBytes(sizeBytes) + "。");
         } else {
             mStatusDot.setColor(mPalette.statusWarn);
             mStatusTitle.setText("未部署端侧模型");

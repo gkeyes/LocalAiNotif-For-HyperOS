@@ -18,7 +18,7 @@ public final class ModelKeepAliveService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        Log.i(TAG, "ModelKeepAliveService created");
+        DiagnosticLog.i(TAG, "ModelKeepAliveService created");
         InferenceProvider.triggerPreloadIfEnabled();
     }
 
@@ -37,7 +37,7 @@ public final class ModelKeepAliveService extends Service {
 
     @Override
     public void onDestroy() {
-        Log.i(TAG, "ModelKeepAliveService destroyed");
+        DiagnosticLog.i(TAG, "ModelKeepAliveService destroyed");
         super.onDestroy();
     }
 }

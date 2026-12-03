@@ -39,7 +39,7 @@ public final class ModelDownloadService extends Service implements ModelDownload
         try {
             context.startForegroundService(intent);
         } catch (Throwable t) {
-            Log.w(TAG, "Unable to start foreground download service: " + t);
+            DiagnosticLog.w(TAG, "Unable to start foreground download service: " + t);
         }
     }
 
@@ -130,7 +130,7 @@ public final class ModelDownloadService extends Service implements ModelDownload
         try {
             startForeground(PROGRESS_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } catch (Throwable t) {
-            Log.w(TAG, "startForeground failed: " + t);
+            DiagnosticLog.w(TAG, "startForeground failed: " + t);
             stopSelf();
             return START_NOT_STICKY;
         }

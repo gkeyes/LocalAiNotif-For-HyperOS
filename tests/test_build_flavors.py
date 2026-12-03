@@ -127,7 +127,7 @@ class BuildFlavorTest(unittest.TestCase):
             '"Java_io_github_internetbugs_localainotif_LlmEngine_nativeHexagonArch"',
             source,
         )
-        for signature in ('"()I"', '"([B[B[B)J"', '"(J[B[BII)[B"', '"(J)V"'):
+        for signature in ('"()I"', '"([B[B[BZ)J"', '"(J[B[BII)[B"', '"(J)V"'):
             self.assertIn(signature, source)
 
     def test_config_version_constants_match_the_manifest(self) -> None:

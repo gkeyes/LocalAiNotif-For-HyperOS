@@ -81,7 +81,7 @@ final class SystemUiReduceIsland {
             islandDataClass = loader.loadClass(CNAME_ISLAND_DATA);
             Method getContent = ModuleMain.findMethod(ctrlClass, METHOD_GET_CONTENT);
             if (getContent == null) {
-                Log.w(TAG, "getContent$...MiuiNotification not found; island effect disabled");
+                DiagnosticLog.w(TAG, "getContent$...MiuiNotification not found; island effect disabled");
                 return;
             }
             m.hook(getContent).intercept(chain -> {
@@ -99,9 +99,9 @@ final class SystemUiReduceIsland {
                 }
                 return res;
             });
-            Log.i(TAG, "DynamicIsland hook installed");
+            DiagnosticLog.i(TAG, "DynamicIsland hook installed");
         } catch (Throwable t) {
-            Log.e(TAG, "install failed", t);
+            DiagnosticLog.e(TAG, "install failed", t);
         }
 
         // Also hook PluginFactory.createPluginContext so plugin hooks attach immediately on load/reload.
@@ -118,7 +118,7 @@ final class SystemUiReduceIsland {
                 return result;
             });
         } catch (Throwable t) {
-            Log.w(TAG, "PluginFactory hook unavailable; will attach via DynamicIslandContent", t);
+            DiagnosticLog.w(TAG, "PluginFactory hook unavailable; will attach via DynamicIslandContent", t);
         }
     }
 
@@ -165,7 +165,7 @@ final class SystemUiReduceIsland {
                 });
             }
         } catch (Throwable t) {
-            Log.w(TAG, "DynamicIslandUtils glow hook unavailable", t);
+            DiagnosticLog.w(TAG, "DynamicIslandUtils glow hook unavailable", t);
         }
 
         try {
@@ -195,10 +195,10 @@ final class SystemUiReduceIsland {
                     }
                     return chain.proceed();
                 });
-                Log.i(TAG, "Hooked native LightBgShader for dual-style Super Island glow");
+                DiagnosticLog.i(TAG, "Hooked native LightBgShader for dual-style Super Island glow");
             }
         } catch (Throwable t) {
-            Log.w(TAG, "LightBgShader hook unavailable", t);
+            DiagnosticLog.w(TAG, "LightBgShader hook unavailable", t);
         }
     }
 
@@ -240,14 +240,14 @@ final class SystemUiReduceIsland {
                             detachTextGlow(tv);
                         }
                     } catch (Throwable t) {
-                        Log.w(TAG, "Failed to apply Super Island text glow", t);
+                        DiagnosticLog.w(TAG, "Failed to apply Super Island text glow", t);
                     }
                     return result;
                 });
             }
-            Log.i(TAG, "Hooked " + className + " for Super Island text glow");
+            DiagnosticLog.i(TAG, "Hooked " + className + " for Super Island text glow");
         } catch (Throwable t) {
-            Log.w(TAG, "TextViewHolder hook unavailable for " + className, t);
+            DiagnosticLog.w(TAG, "TextViewHolder hook unavailable for " + className, t);
         }
     }
 
@@ -285,7 +285,7 @@ final class SystemUiReduceIsland {
 
     private static void showCard(boolean active) {
         if (islandContent == null || islandDataClass == null || systemUiContext == null) {
-            Log.w(TAG, "island content not ready, skip card");
+            DiagnosticLog.w(TAG, "island content not ready, skip card");
             return;
         }
         try {
@@ -328,9 +328,9 @@ final class SystemUiReduceIsland {
             Method add = islandContent.getClass().getMethod(
                     "addDynamicIslandView", islandDataClass, boolean.class);
             add.invoke(islandContent, data, Boolean.FALSE);
-            Log.i(TAG, "island card shown: " + title + " (glow=" + (active ? GlowStyle.currentKey() : "off") + ")");
+            DiagnosticLog.i(TAG, "island card shown: " + title + " (glow=" + (active ? GlowStyle.currentKey() : "off") + ")");
         } catch (Throwable t) {
-            Log.e(TAG, "showCard failed", t);
+            DiagnosticLog.e(TAG, "showCard failed", t);
         }
     }
 
@@ -341,7 +341,7 @@ final class SystemUiReduceIsland {
             Method remove = content.getClass().getMethod("removeDynamicIslandView", String.class);
             remove.invoke(content, CARD_KEY);
         } catch (Throwable t) {
-            Log.w(TAG, "removeCard failed", t);
+            DiagnosticLog.w(TAG, "removeCard failed", t);
         }
     }
 
