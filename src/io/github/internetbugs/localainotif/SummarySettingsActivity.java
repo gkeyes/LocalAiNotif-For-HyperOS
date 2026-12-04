@@ -29,6 +29,7 @@ public final class SummarySettingsActivity extends Activity {
     private int mThreshold = Config.DEFAULT_NOTIFICATION_THRESHOLD;
     private int mMinLength = Config.DEFAULT_MIN_LENGTH;
 
+    private HyperSettingsUi.SwitchRowParts mMergeRow;
     private boolean mScreenOnBusy;
 
     @Override
@@ -116,9 +117,22 @@ public final class SummarySettingsActivity extends Activity {
                 "普通折叠通知总正文超过此字数才生成摘要，重要通知不受限制。",
                 formatMinLength(mMinLength),
                 true,
-                true);
+                false);
         mMinLengthRow.row.setOnClickListener(v -> showMinLengthMenu());
         scopeCard.addView(mMinLengthRow.row);
+        scopeCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
+        mMergeRow = HyperSettingsUi.createSwitchRow(this, mPalette, "合并重复通知",
+                "生成新摘要时，标题和正文完全相同的提醒只列一次。", false, false, true);
+        mMergeRow.row.setOnClickListener(v -> {
+            boolean target = !mMergeRow.toggle.isChecked();
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            mMergeRow.row.setClickable(false);
+            Bundle delta = new Bundle();
+            delta.putBoolean(Config.KEY_MERGE_DUPLICATE_NOTIFICATIONS, target);
+            Runnable enable = () -> mMergeRow.row.setClickable(true);
+            saveConfig(delta, enable, enable);
+        });
+        scopeCard.addView(mMergeRow.row);
         content.addView(scopeCard);
 
         content.addView(HyperSettingsUi.createFooter(
@@ -212,6 +226,7 @@ public final class SummarySettingsActivity extends Activity {
     }
 
     private void applyConfig(Bundle config, boolean animate) {
+        mMergeRow.toggle.setChecked(config.getBoolean(Config.KEY_MERGE_DUPLICATE_NOTIFICATIONS, false), animate);
         mScreenOn = config.getBoolean(Config.KEY_SUMMARIZE_SCREEN_ON, Config.DEFAULT_SUMMARIZE_SCREEN_ON);
         mWaitSeconds = config.getInt(Config.KEY_WAIT_SECONDS, Config.DEFAULT_WAIT_SECONDS);
         mThreshold = config.getInt(Config.KEY_NOTIFICATION_THRESHOLD, Config.DEFAULT_NOTIFICATION_THRESHOLD);

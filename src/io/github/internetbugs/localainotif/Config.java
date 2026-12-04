@@ -46,6 +46,7 @@ public final class Config {
     public static final String ACTION_CONFIG_CHANGED = "io.github.internetbugs.localainotif.CONFIG_CHANGED";
 
     public static final String KEY_MIN_LENGTH = "min_length";
+    static final String KEY_MERGE_DUPLICATE_NOTIFICATIONS = "merge_duplicate_notifications";
     public static final String KEY_GROUP_SUMMARY = "group_summary";
     public static final boolean DEFAULT_GROUP_SUMMARY = true;
     static final String KEY_INCLUDE_ITEM_SUMMARIES = "include_item_summaries";

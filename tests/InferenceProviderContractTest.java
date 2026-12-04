@@ -27,6 +27,31 @@ public final class InferenceProviderContractTest {
         require("large IPC logs keep a bounded tail without splitting a surrogate pair",
                 tail.length() <= 32 * 1024 && tail.startsWith(marker + "z") && tail.endsWith("zzz"));
 
+        var senders = java.util.List.of("银行", "银行");
+        for (var pair : java.util.List.of(
+                java.util.List.of("到账1.23元", "到账123元"),
+                java.util.List.of("变动+100元", "变动-100元"),
+                java.util.List.of("验证码0123", "验证码123"),
+                java.util.List.of("来过啦", "来过啦，点击查看详情"),
+                java.util.List.of("甲".repeat(130) + "A", "甲".repeat(130) + "B"))) {
+            require("different full bodies remain separate", GroupRepeats.count(pair, senders, 8) == null);
+        }
+        var same = java.util.List.of("来过啦", "来过啦");
+        require("different or unknown senders remain separate",
+                GroupRepeats.count(same, java.util.List.of("甲", "乙"), 8) == null
+                && GroupRepeats.count(same, java.util.List.of("", ""), 8) == null);
+        var bodies = java.util.List.of("甲消息", "甲消息", "乙消息", "甲消息");
+        var titles = java.util.List.of("甲", "甲", "乙", "甲");
+        int[] counts = GroupRepeats.count(bodies, titles, 3);
+        require("count only the window and retain latest position",
+                java.util.Arrays.equals(counts, new int[]{0, 1, 2}));
+        String merged = InferenceProvider.buildGroupUserPrompt("应用", 4, bodies, titles,
+                GroupRepeats.count(bodies, titles, 8));
+        require("both backend prompts retain repeat count",
+                merged.contains("2. 甲（相同提醒共3条）")
+                && MiMoWorker.compactSummaryTask(merged).contains("2. 甲（相同提醒共3条）"));
+        require("disabled mode preserves all rows",
+                InferenceProvider.buildGroupUserPrompt("应用", 4, bodies, titles, null).contains("4. 甲: 甲消息"));
         String title = "登录验证更新";
         String body = "旧验证码123456已失效，新验证码839201，10分钟内有效，请使用新验证码完成登录。";
         require("latest verification code is accepted",
