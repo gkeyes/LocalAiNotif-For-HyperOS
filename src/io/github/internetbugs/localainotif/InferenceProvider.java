@@ -338,6 +338,8 @@ public final class InferenceProvider extends ContentProvider {
                 prefs.getInt(Config.KEY_WAIT_SECONDS, Config.DEFAULT_WAIT_SECONDS));
         out.putInt(Config.KEY_MIN_LENGTH,
                 prefs.getInt(Config.KEY_MIN_LENGTH, Config.DEFAULT_MIN_LENGTH));
+        out.putBoolean(Config.KEY_MERGE_DUPLICATE_NOTIFICATIONS,
+                prefs.getBoolean(Config.KEY_MERGE_DUPLICATE_NOTIFICATIONS, false));
         out.putBoolean(Config.KEY_GROUP_SUMMARY,
                 prefs.getBoolean(Config.KEY_GROUP_SUMMARY, Config.DEFAULT_GROUP_SUMMARY));
         out.putBoolean(Config.KEY_NOTIFICATION_RECAP,
@@ -425,6 +427,11 @@ public final class InferenceProvider extends ContentProvider {
         String newBackend = currentBackend;
         boolean backendChanged = false;
 
+        if (input.containsKey(Config.KEY_MERGE_DUPLICATE_NOTIFICATIONS)) {
+            editor.putBoolean(Config.KEY_MERGE_DUPLICATE_NOTIFICATIONS,
+                    input.getBoolean(Config.KEY_MERGE_DUPLICATE_NOTIFICATIONS));
+            changed = true;
+        }
         if (input.containsKey(Config.KEY_INFERENCE_BACKEND)) {
             newBackend = Config.sanitizeInferenceBackend(
                     input.getString(Config.KEY_INFERENCE_BACKEND));
@@ -1974,12 +1981,18 @@ public final class InferenceProvider extends ContentProvider {
      */
     private String generateGroup(TextGenerator generator, String app, int total, int distinctTitles,
             List<String> messages, List<String> titles) {
-        String userPrompt = buildGroupUserPrompt(app, total, messages, titles);
-        String raw = generator.generate(SYSTEM_PROMPT, userPrompt, 128);
+        boolean merge = getContext().getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(Config.KEY_MERGE_DUPLICATE_NOTIFICATIONS, false);
+        int[] repeats = merge ? GroupRepeats.count(messages, titles, GROUP_PROMPT_ITEMS) : null;
+        String userPrompt = buildGroupUserPrompt(app, total, messages, titles, repeats);
+        String rules = repeats == null ? SYSTEM_PROMPT : SYSTEM_PROMPT
+                + "相同提醒只写一次。重复次数只表示收到几条相同通知，不代表交易或事件发生次数。";
+        String raw = generator.generate(rules, userPrompt, 128);
         return finalizeGroupSummary(raw, app, total, distinctTitles, messages, titles);
     }
 
-    static String buildGroupUserPrompt(String app, int total, List<String> messages, List<String> titles) {
+    static String buildGroupUserPrompt(String app, int total, List<String> messages, List<String> titles,
+            int[] repeats) {
         int count = messages.size();
         int shown = Math.min(count, GROUP_PROMPT_ITEMS);
         int start = count - shown;
@@ -1987,14 +2000,20 @@ public final class InferenceProvider extends ContentProvider {
         StringBuilder sb = new StringBuilder("以下是按时间从早到晚的通知")
                 .append(shown < total ? "（共" + total + "条中最新" + shown + "条）" : "")
                 .append("：\n<notif>\n");
+        int line = 0;
         for (int k = 0; k < shown; k++) {
+            if (repeats != null && repeats[k] == 0) continue;
             int i = start + k;
             String t = untag(safe(titles.get(i)));
             String c = LlmEngine.clip(untag(safe(messages.get(i))), GROUP_ITEM_TEXT_CLIP);
             if (!hasExplicitCode && !extractExplicitCodes(t + " " + c).isEmpty()) {
                 hasExplicitCode = true;
             }
-            sb.append(k + 1).append(". ").append(t.isEmpty() ? app : t).append(": ").append(c)
+            sb.append(++line).append(". ").append(t.isEmpty() ? app : t);
+            if (repeats != null && repeats[k] > 1) {
+                sb.append("（相同提醒共").append(repeats[k]).append("条）");
+            }
+            sb.append(": ").append(c)
               .append('\n');
         }
         String lengthHint = shown >= 4
