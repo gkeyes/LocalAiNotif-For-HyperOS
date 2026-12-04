@@ -227,6 +227,8 @@ final class DiagnosticLog {
                 sb.append(entry);
                 first = false;
             }
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(PerfBench.snapshot());
             return new Snapshot(sProcessName, safePid(), sRing.size(), sDroppedCount, sb.toString());
         }
     }

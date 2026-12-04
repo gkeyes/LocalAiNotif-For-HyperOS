@@ -85,6 +85,7 @@ public final class MiMoBroker {
         store = new Store(context);
         // Open eagerly so InferenceProvider.onCreate fails early instead of on the first notification.
         store.getWritableDatabase();
+        PerfBench.hit(PerfBench.OPEN);
         aiServiceUid = resolveAiServiceUid();
     }
 
@@ -204,6 +205,8 @@ public final class MiMoBroker {
                 // Do not silently resurrect a terminal request: Binder retries must join its result.
                 if (MiMoProtocol.isTerminalState(existing.state)) return resultBundle(existing);
             } else {
+                slot.benchQueuedAtNs = SystemClock.elapsedRealtimeNanos();
+                PerfBench.hit(PerfBench.ACCEPT);
                 prune(db, now);
             }
             return await(id, slot, waitMs);
@@ -285,6 +288,7 @@ public final class MiMoBroker {
                             COL_DEADLINE},
                     selection, selectionArgs, null, null, COL_CREATED + " ASC", "1");
             if (!cursor.moveToFirst()) {
+                PerfBench.hit(PerfBench.EMPTY);
                 db.setTransactionSuccessful();
                 Bundle out = ok();
                 out.putBoolean(MiMoProtocol.KEY_FOUND, false);
@@ -308,6 +312,9 @@ public final class MiMoBroker {
                     new String[]{id, MiMoProtocol.STATE_PENDING});
             if (changed != 1) return error("claim race");
             db.setTransactionSuccessful();
+            PerfBench.hit(PerfBench.CLAIM);
+            WaitSlot benchSlot = waiters.get(id);
+            if (attempts == 1) PerfBench.firstClaim(benchSlot != null ? benchSlot.benchQueuedAtNs : 0L);
 
             Bundle out = ok();
             out.putBoolean(MiMoProtocol.KEY_FOUND, true);
@@ -747,6 +754,7 @@ public final class MiMoBroker {
 
     private static final class WaitSlot {
         int references;
+        volatile long benchQueuedAtNs; // in-process; lost/stale stamps are not counted as latency samples
         private long generation;
 
         synchronized long version() {

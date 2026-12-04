@@ -239,6 +239,17 @@ public final class InferenceProvider extends ContentProvider {
         }
     }
 
+    @Override public void dump(java.io.FileDescriptor fd, java.io.PrintWriter out, String[] args) {
+        if (args != null && args.length == 1 && "perf-bench".equals(args[0])) {
+            int uid = Binder.getCallingUid();
+            if (uid == Process.myUid() || uid == Process.SHELL_UID || uid == Process.SYSTEM_UID || uid == Process.ROOT_UID) {
+                out.println(PerfBench.snapshot());
+            }
+            return;
+        }
+        super.dump(fd, out, args);
+    }
+
     static void markSystemServerActive() {
         InferenceProvider instance = sInstance;
         if (instance != null) {
@@ -317,6 +328,7 @@ public final class InferenceProvider extends ContentProvider {
     }
 
     private Bundle getConfig() {
+        PerfBench.hit(PerfBench.FULL);
         Context context = getContext();
         SharedPreferences prefs = context.getSharedPreferences(
                 Config.PREFS_NAME, Context.MODE_PRIVATE);
@@ -567,6 +579,7 @@ public final class InferenceProvider extends ContentProvider {
                     input.getBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS));
             changed = true;
         }
+        if (input.containsKey(Config.KEY_INK_SHIMMER) || input.containsKey(Config.KEY_GLOW_STYLE)) PerfBench.hit(PerfBench.WRITE);
         boolean inkChanged = input.containsKey(Config.KEY_INK_SHIMMER);
         if (inkChanged) {
             editor.putBoolean(Config.KEY_INK_SHIMMER, input.getBoolean(Config.KEY_INK_SHIMMER));
@@ -832,8 +845,10 @@ public final class InferenceProvider extends ContentProvider {
 
     private String buildInferenceDiagnosticsSummary() {
         Context context = getContext();
+        String countsBeforeDiagnosticRead = PerfBench.snapshot();
         Bundle cfg = getConfig();
         StringBuilder sb = new StringBuilder(2048);
+        sb.append(countsBeforeDiagnosticRead).append('\n');
         sb.append("inference_pid=").append(Process.myPid()).append('\n');
 
         String loadedPath;
@@ -1118,6 +1133,7 @@ public final class InferenceProvider extends ContentProvider {
             Intent intent = new Intent().setClassName(MiMoProtocol.AI_SERVICE_PACKAGE,
                     "com.xiaomi.aiservice.llmmanager.LLMManagerService");
             try {
+                PerfBench.hit(PerfBench.BIND);
                 mMiMoWakeBound = context.bindService(
                         intent, mMiMoWakeConnection, Context.BIND_AUTO_CREATE);
                 if (mMiMoWakeBound) {

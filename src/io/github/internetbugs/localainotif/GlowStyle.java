@@ -350,6 +350,7 @@ final class GlowStyle {
                     try {
                         android.os.UserManager users = receiverCtx.getSystemService(android.os.UserManager.class);
                         if (users != null && users.isUserUnlocked()) {
+                            PerfBench.hit(PerfBench.SOURCE);
                             cfg = ModuleMain.callProvider(receiverCtx, "get_config", null);
                         }
                     } catch (RuntimeException ignored) { /* boot/unlock may still be in progress */ }

@@ -70,6 +70,7 @@ final class GlyphShimmer {
             canvas.clipRect(left, top, right, bottom);
             canvas.translate(left - view.getScrollX(), top + offset - view.getScrollY());
             layout.draw(canvas);
+            PerfBench.hit(PerfBench.LAYOUT);
         } finally {
             paint.setColor(oldColor);
             paint.drawableState = oldState;

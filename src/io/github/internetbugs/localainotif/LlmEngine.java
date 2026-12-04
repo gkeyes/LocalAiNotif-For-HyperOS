@@ -132,6 +132,7 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
 
     /** Loads the model at configPath (MNN llm config.json). Returns null on failure. */
     static LlmEngine create(Context context, String configPath, String preferredBackend) {
+        PerfBench.hit(PerfBench.LOAD);
         if (sNativeWedged) {
             DiagnosticLog.w(TAG, "Cannot create LlmEngine: native worker wedged on " + sWedgedBackend);
             return null;
@@ -461,6 +462,7 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
     }
 
     static int detectHexagonArch(Context context) {
+        PerfBench.hit(PerfBench.HWPROBE);
         return detectHexagonArch(context, false);
     }
 
