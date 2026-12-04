@@ -549,16 +549,23 @@ final class SystemUiGroupText {
         state.mode = resolved.mode;
         state.activeSlots = slots;
 
+        // Refresh even on a direct reveal with no preceding Thinking frame.
+        state.view.inkRows.clear();
+        if (GlowStyle.inkShimmer) {
+            for (int i = 0; i < slots; i++) {
+                View hybrid = (View) getSingleLine.invoke(children.get(i));
+                if (hybrid == null) continue;
+                TextView title = (TextView) getHybridTitleView.invoke(hybrid);
+                TextView text = (TextView) getHybridTextView.invoke(hybrid);
+                if (title != null) state.view.inkRows.add(new WeakReference<>(title));
+                if (text != null && text != title) state.view.inkRows.add(new WeakReference<>(text));
+            }
+        }
         if (resolved.mode == Mode.THINKING) {
             // Keep original single-line notifications completely readable underneath the scan wave.
-            state.view.inkRows.clear();
             for (int i = 0; i < children.size(); i++) {
                 View hybrid = (View) getSingleLine.invoke(children.get(i));
                 restoreSingleLine(hybrid);
-                if (i < slots && hybrid != null) {
-                    TextView text = activeInnerText(hybrid);
-                    if (text != null) state.view.inkRows.add(new WeakReference<>(text));
-                }
             }
             state.rawText = null;
             if (state.view.length() != 0) state.view.setText(null);
@@ -1378,8 +1385,14 @@ final class SystemUiGroupText {
         private final Consumer<Canvas> superDrawer = c -> super.onDraw(c);
 
         private final ArrayList<WeakReference<TextView>> inkRows = new ArrayList<>();
-        private final GlyphShimmer ink = new GlyphShimmer();
-        private final int[] origin = new int[2], rowPosition = new int[2];
+        private final android.graphics.Matrix rowToOverlay = new android.graphics.Matrix();
+        private final Rect visibleInk = new Rect();
+        private final Consumer<Canvas> originalInk = this::drawOriginalInk;
+        private final Consumer<Canvas> summaryInk = c -> GlyphShimmer.drawLayout(c, this);
+        private final Consumer<Canvas> washInk = c -> {
+            drawOriginalInk(c);
+            GlyphShimmer.drawLayout(c, this); // includes the positioned inline badge span
+        };
         private boolean thinkingMode;
         private boolean darkSurface = true;
         private boolean xiaoAiStyle = GlowStyle.isXiaoAi();
@@ -1703,12 +1716,36 @@ final class SystemUiGroupText {
             super.onDetachedFromWindow();
         }
 
-        private boolean isInSameGroup(View row) {
+        private void drawOriginalInk(Canvas canvas) {
             ViewParent container = getParent();
-            for (ViewParent p = row.getParent(); p != null; p = p.getParent()) {
-                if (p == container) return true;
+            if (container == null) return;
+            for (int i = 0; i < inkRows.size(); i++) {
+                TextView row = inkRows.get(i).get();
+                if (row == null || !row.isShown() || row.getWindowToken() != getWindowToken()
+                        || !row.getLocalVisibleRect(visibleInk)) continue;
+                float alpha = row.getAlpha();
+                ViewParent p = row.getParent();
+                while (p instanceof View ancestor && p != container) {
+                    alpha *= ancestor.getAlpha();
+                    p = ancestor.getParent();
+                }
+                if (p != container || alpha <= 0f) continue;
+                // Both transforms include parent scroll, translation, pivot and scale.
+                rowToOverlay.reset();
+                row.transformMatrixToGlobal(rowToOverlay);
+                transformMatrixToLocal(rowToOverlay);
+                int save = canvas.save();
+                try {
+                    canvas.concat(rowToOverlay);
+                    visibleInk.offset(-row.getScrollX(), -row.getScrollY());
+                    canvas.clipRect(visibleInk);
+                    if (alpha < 1f) canvas.saveLayerAlpha(0f, 0f, row.getWidth(), row.getHeight(),
+                            NebulaSummaryVisuals.clamp255(Math.round(255f * alpha)));
+                    GlyphShimmer.drawLayout(canvas, row);
+                } finally {
+                    canvas.restoreToCount(save);
+                }
             }
-            return false;
         }
 
         @Override
@@ -1719,29 +1756,33 @@ final class SystemUiGroupText {
 
             boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
 
-            if (thinkingMode) {
-                if (GlowStyle.inkShimmer) {
-                    getLocationInWindow(origin);
-                    for (int i = 0; i < inkRows.size(); i++) {
-                        TextView row = inkRows.get(i).get();
-                        if (row == null || !row.isShown() || row.getWindowToken() != getWindowToken()
-                                || !isInSameGroup(row)) continue;
-                        row.getLocationInWindow(rowPosition);
-                        int save = canvas.save();
-                        canvas.translate(rowPosition[0] - origin[0], rowPosition[1] - origin[1]);
-                        ink.draw(canvas, row, thinkingPhase, thinkingFadeAlpha, darkSurface);
-                        canvas.restoreToCount(save);
-                    }
-                    return;
+            boolean glyphs = GlowStyle.inkShimmer;
+            if (glyphs && (thinkingMode || washAnimating)) {
+                // onDraw receives content coordinates; the wave and glyph sources use viewport pixels.
+                int viewport = canvas.save();
+                try {
+                    canvas.translate(getScrollX(), getScrollY());
+                    drawFrame(canvas, w, h, rtl, true);
+                } finally {
+                    canvas.restoreToCount(viewport);
                 }
+            } else {
+                drawFrame(canvas, w, h, rtl, false);
+            }
+        }
+
+        private void drawFrame(Canvas canvas, float w, float h, boolean rtl, boolean glyphs) {
+            if (thinkingMode) {
                 washRenderer.drawThinking(canvas, 0f, 0f, w, h, density, rtl,
-                        thinkingFadeAlpha, thinkingPhase, darkSurface, xiaoAiStyle);
+                        thinkingFadeAlpha, thinkingPhase, darkSurface, xiaoAiStyle,
+                        glyphs ? originalInk : null);
                 return;
             }
 
+            boolean singleFront = glyphs && washAnimating;
             badgeSpan.syncAnimationState(
-                    darkSurface, xiaoAiStyle, dragLuminescence, sparkleBloom,
-                    badgeGlintProgress, badgeGlintIntensity);
+                    darkSurface, xiaoAiStyle, dragLuminescence, singleFront ? 0f : sparkleBloom,
+                    singleFront ? -1f : badgeGlintProgress, singleFront ? 0f : badgeGlintIntensity);
 
             if (!washAnimating) {
                 super.onDraw(canvas);
@@ -1749,7 +1790,8 @@ final class SystemUiGroupText {
             }
 
             washRenderer.drawWashReveal(canvas, w, h, getLayout(), density, rtl, washProgress,
-                    darkSurface, xiaoAiStyle, 1f, superDrawer);
+                    darkSurface, xiaoAiStyle, 1f, glyphs ? summaryInk : superDrawer,
+                    glyphs ? washInk : null);
         }
     }
 }

@@ -350,13 +350,16 @@ final class SystemUiNotificationRecap {
                 && body.getHeight() > 0
                 && body.getParent() instanceof ViewGroup;
 
+        // Latch the mode with the snapshot; a live setting change must never turn
+        // a legacy whole-view snapshot into a glyph mask mid-reveal.
+        boolean glyphs = GlowStyle.inkShimmer;
         Bitmap oldSnapshot = null;
         float savedAlpha = 1f;
         if (canWashHere) {
             slot.stopThinkingOnly();
             savedAlpha = body.getAlpha();
             if (savedAlpha > 0.02f) {
-                oldSnapshot = captureTextSnapshot(body);
+                oldSnapshot = captureTextSnapshot(body, glyphs);
             }
         } else {
             slot.stopTransientVisuals();
@@ -378,7 +381,7 @@ final class SystemUiNotificationRecap {
         slot.bindApplied(body, original, originalDesc, displayString, darkSurface, xiaoAi, tintedInk);
 
         if (oldSnapshot != null) {
-            return slot.startWaveWash(body, oldSnapshot, savedAlpha);
+            return slot.startWaveWash(body, oldSnapshot, savedAlpha, glyphs);
         }
         return false;
     }
@@ -451,14 +454,17 @@ final class SystemUiNotificationRecap {
         return true;
     }
 
-    private static Bitmap captureTextSnapshot(TextView body) {
+    private static Bitmap captureTextSnapshot(TextView body, boolean glyphs) {
         int w = body.getWidth();
         int h = body.getHeight();
-        if (w <= 0 || h <= 0 || (long) w * h > MAX_SNAPSHOT_PIXELS) return null;
+        if (w <= 0 || h <= 0 || (long) w * h > MAX_SNAPSHOT_PIXELS
+                || (glyphs && !GlyphShimmer.hasInkLayout(body))) return null;
         try {
             Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            if (glyphs) bmp.setDensity(Bitmap.DENSITY_NONE); // snapshot units are viewport pixels
             Canvas c = new Canvas(bmp);
-            body.draw(c);
+            if (glyphs) GlyphShimmer.drawLayout(c, body);
+            else body.draw(c); // legacy dissolve image only, never a glyph mask
             return bmp;
         } catch (Throwable ignored) {
             return null;
@@ -828,7 +834,7 @@ final class SystemUiNotificationRecap {
             thinkingPhase = 0f;
         }
 
-        boolean startWaveWash(TextView body, Bitmap oldSnapshot, float savedAlpha) {
+        boolean startWaveWash(TextView body, Bitmap oldSnapshot, float savedAlpha, boolean glyphs) {
             cancelWaveWash();
             cancelBadgeGlint();
             stopThinkingOnly();
@@ -849,7 +855,7 @@ final class SystemUiNotificationRecap {
 
             float density = body.getResources().getDisplayMetrics().density;
             washOverlay = new WashOverlayDrawable(body, oldSnapshot, savedAlpha, density,
-                    darkSurface, xiaoAiStyle);
+                    darkSurface, xiaoAiStyle, glyphs);
             washOverlay.setBounds(0, 0, parent.getWidth(), parent.getHeight());
 
             body.setAlpha(0f);
@@ -872,7 +878,8 @@ final class SystemUiNotificationRecap {
                 badgeGlintIntensity = sparkleBloom;
                 if (badgeSpan != null) {
                     badgeSpan.syncAnimationState(darkSurface, xiaoAiStyle, 1f,
-                            sparkleBloom, badgeGlintProgress, badgeGlintIntensity);
+                            glyphs ? 0f : sparkleBloom, glyphs ? -1f : badgeGlintProgress,
+                            glyphs ? 0f : badgeGlintIntensity);
                 }
                 if (washOverlay != null) {
                     washOverlay.setBounds(0, 0, activeParent.getWidth(), activeParent.getHeight());
@@ -1003,7 +1010,10 @@ final class SystemUiNotificationRecap {
 
     private static final class ScanOverlayDrawable extends Drawable {
         private WeakReference<TextView> bodyRef;
-        private final GlyphShimmer ink = new GlyphShimmer();
+        private final Consumer<Canvas> bodyInk = c -> {
+            TextView body = bodyRef == null ? null : bodyRef.get();
+            if (body != null) GlyphShimmer.drawLayout(c, body);
+        };
         private final float density;
         private final NebulaSummaryVisuals.WaveWashRenderer renderer =
                 new NebulaSummaryVisuals.WaveWashRenderer();
@@ -1034,13 +1044,20 @@ final class SystemUiNotificationRecap {
         @Override
         public void draw(Canvas canvas) {
             android.graphics.Rect b = getBounds();
-            if (GlowStyle.inkShimmer) {
+            boolean glyphs = GlowStyle.inkShimmer;
+            int viewport = -1;
+            if (glyphs) {
                 TextView body = bodyRef == null ? null : bodyRef.get();
-                if (body != null) ink.draw(canvas, body, phase, fadeAlpha, darkSurface);
-                return;
+                if (body == null) return;
+                viewport = canvas.save();
+                canvas.translate(body.getScrollX(), body.getScrollY());
             }
-            renderer.drawThinking(canvas, b.left, b.top, b.right, b.bottom, density, rtl,
-                    fadeAlpha, phase, darkSurface, xiaoAiStyle);
+            try {
+                renderer.drawThinking(canvas, b.left, b.top, b.right, b.bottom, density, rtl,
+                        fadeAlpha, phase, darkSurface, xiaoAiStyle, glyphs ? bodyInk : null);
+            } finally {
+                if (viewport >= 0) canvas.restoreToCount(viewport);
+            }
         }
 
         @Override public void setAlpha(int alpha) {}
@@ -1060,24 +1077,40 @@ final class SystemUiNotificationRecap {
         private final NebulaSummaryVisuals.WaveWashRenderer renderer =
                 new NebulaSummaryVisuals.WaveWashRenderer();
         private final Consumer<Canvas> bodyDrawer;
+        private final Consumer<Canvas> glyphMask;
+        private final boolean glyphs;
         private float progress;
 
         WashOverlayDrawable(TextView body, Bitmap oldBitmap, float savedAlpha,
-                float density, boolean darkSurface, boolean xiaoAiStyle) {
+                float density, boolean darkSurface, boolean xiaoAiStyle, boolean glyphs) {
             this.bodyRef = new WeakReference<>(body);
             this.oldBitmap = oldBitmap;
             this.savedAlpha = savedAlpha;
             this.density = density;
             this.darkSurface = darkSurface;
             this.xiaoAiStyle = xiaoAiStyle;
+            this.glyphs = glyphs;
             this.bodyDrawer = c -> {
                 TextView b = bodyRef.get();
-                if (b != null) b.draw(c);
+                if (b == null) return;
+                if (glyphs) GlyphShimmer.drawLayout(c, b);
+                else b.draw(c); // legacy content only
             };
+            this.glyphMask = glyphs ? c -> {
+                drawOldText(c, 1f); // savedAlpha already modulates the wave
+                bodyDrawer.accept(c);
+            } : null;
         }
 
         void setProgress(float progress) {
             this.progress = progress;
+        }
+
+        private void drawOldText(Canvas canvas, float alphaScale) {
+            float rawAlpha = Math.max(0f, Math.min(1f, 1f - progress / 0.44f));
+            if (rawAlpha <= 0.005f || oldBitmap == null || oldBitmap.isRecycled()) return;
+            oldPaint.setAlpha(NebulaSummaryVisuals.clamp255(Math.round(255f * rawAlpha * alphaScale)));
+            canvas.drawBitmap(oldBitmap, 0f, 0f, oldPaint);
         }
 
         @Override
@@ -1093,23 +1126,23 @@ final class SystemUiNotificationRecap {
             float offsetY = body.getTop() + body.getTranslationY();
 
             int outerSave = canvas.save();
-            canvas.translate(offsetX, offsetY);
+            if (glyphs) {
+                // The parent's overlay canvas is already in its content coordinates.
+                canvas.translate(body.getLeft(), body.getTop());
+                canvas.concat(body.getMatrix());
+            } else {
+                canvas.translate(offsetX, offsetY);
+            }
 
             // 1. Dissolve original text snapshot during the first 44% of the wash
-            float rawAlpha = progress >= 0.44f
-                    ? 0f
-                    : Math.max(0f, Math.min(1f, 1f - progress / 0.44f));
-            if (rawAlpha > 0.005f && oldBitmap != null && !oldBitmap.isRecycled()) {
-                int clipSave = canvas.save();
-                canvas.clipRect(0f, 0f, w, h);
-                oldPaint.setAlpha(NebulaSummaryVisuals.clamp255(Math.round(255f * rawAlpha * savedAlpha)));
-                canvas.drawBitmap(oldBitmap, 0f, 0f, oldPaint);
-                canvas.restoreToCount(clipSave);
-            }
+            int clipSave = canvas.save();
+            canvas.clipRect(0f, 0f, w, h);
+            drawOldText(canvas, savedAlpha);
+            canvas.restoreToCount(clipSave);
 
             // 2. Uncover new recap text with soft feathered mask, trail highlight & tilted wavefront
             renderer.drawWashReveal(canvas, w, h, body.getLayout(), density, rtl, progress,
-                    darkSurface, xiaoAiStyle, savedAlpha, bodyDrawer);
+                    darkSurface, xiaoAiStyle, savedAlpha, bodyDrawer, glyphMask);
 
             canvas.restoreToCount(outerSave);
         }

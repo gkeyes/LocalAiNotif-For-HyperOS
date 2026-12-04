@@ -1,66 +1,80 @@
 package io.github.internetbugs.localainotif;
 
-import android.graphics.BlendMode;
 import android.graphics.Canvas;
-import android.graphics.LinearGradient;
-import android.graphics.Matrix;
 import android.graphics.Paint;
-import android.graphics.Shader;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.text.Layout;
+import android.text.Spanned;
+import android.text.TextPaint;
+import android.text.style.BackgroundColorSpan;
+import android.text.style.LineBackgroundSpan;
 import android.view.Gravity;
-import android.view.View;
 import android.widget.TextView;
 
-/** Draws a moving highlight through the host's actual shaped and ellipsized glyphs. */
+import java.util.function.Consumer;
+
+/** Compositing only: the wash renderer owns the wave's shader, geometry and clock. */
 final class GlyphShimmer {
-    private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Matrix transform = new Matrix();
-    private final LinearGradient light = band(GlowStyle.XIAOAI_LIGHT_ORANGE, GlowStyle.XIAOAI_LIGHT_ROSE,
-            GlowStyle.XIAOAI_LIGHT_VIOLET, GlowStyle.XIAOAI_LIGHT_BLUE);
-    private final LinearGradient dark = band(GlowStyle.XIAOAI_DARK_ORANGE, GlowStyle.XIAOAI_DARK_ROSE,
-            GlowStyle.XIAOAI_DARK_VIOLET, GlowStyle.XIAOAI_DARK_BLUE);
+    private final Paint dstIn = new Paint();
 
     GlyphShimmer() {
-        ink.setBlendMode(BlendMode.SRC_IN);
+        dstIn.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
     }
 
-    private static LinearGradient band(int orange, int rose, int violet, int blue) {
-        return new LinearGradient(0, 0, 1, 0,
-                new int[]{orange & 0xffffff, orange, rose, violet, blue, blue & 0xffffff},
-                new float[]{0, .19f, .39f, .61f, .81f, 1}, Shader.TileMode.CLAMP);
+    // Call on an isolated layer containing only the wave. Compositing the *whole*
+    // transparent mask (not individual glyph primitives) also clears the gaps.
+    void retainInk(Canvas canvas, float l, float t, float r, float b, Consumer<Canvas> drawInk) {
+        int mask = canvas.saveLayer(l, t, r, b, dstIn);
+        try {
+            drawInk.accept(canvas);
+        } finally {
+            canvas.restoreToCount(mask);
+        }
     }
 
-    void draw(Canvas canvas, TextView view, float phase, float alpha, boolean darkSurface) {
+    // Layout.draw() includes span-drawn backgrounds. Skip these uncommon source
+    // rows instead of treating a rectangular background as ink or modifying spans.
+    static boolean hasInkLayout(TextView view) {
         Layout layout = view.getLayout();
-        if (layout == null || alpha <= 0 || view.getWidth() <= 0) return;
+        if (layout == null || view.length() == 0) return false;
+        if (!(layout.getText() instanceof Spanned text)) return true;
+        int end = text.length();
+        return text.nextSpanTransition(-1, end, BackgroundColorSpan.class) == end
+                && text.nextSpanTransition(-1, end, LineBackgroundSpan.class) == end;
+    }
+
+    /** Canvas origin is the view's viewport, not its scrolled content origin. */
+    static void drawLayout(Canvas canvas, TextView view) {
+        Layout layout = view.getLayout();
+        if (!hasInkLayout(view)) return;
         int left = view.getCompoundPaddingLeft(), top = view.getExtendedPaddingTop();
         int right = view.getWidth() - view.getCompoundPaddingRight();
         int bottom = view.getHeight() - view.getExtendedPaddingBottom();
-        int width = right - left;
-        if (width <= 0 || bottom <= top) return;
-        float bandWidth = Math.max(24 * view.getResources().getDisplayMetrics().density, width * .48f);
-        float progress = view.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? 1f - phase : phase;
-        float x = left - bandWidth + progress * (width + bandWidth);
-        float start = Math.max(left, x), end = Math.min(right, x + bandWidth);
-        if (end <= start) return;
-        int save = canvas.save();
-        canvas.clipRect(start, top, end, bottom);
-        int layer = canvas.saveLayer(start, top, end, bottom, null);
+        if (right <= left || bottom <= top) return;
         int spare = Math.max(0, bottom - top - layout.getHeight());
         int gravity = view.getGravity() & Gravity.VERTICAL_GRAVITY_MASK;
         int offset = gravity == Gravity.BOTTOM ? spare : gravity == Gravity.CENTER_VERTICAL ? spare / 2 : 0;
-        int position = canvas.save();
-        canvas.translate(left - view.getScrollX(), top + offset - view.getScrollY());
-        layout.draw(canvas);
-        canvas.restoreToCount(position);
-        LinearGradient gradient = darkSurface ? dark : light;
-        transform.setScale(bandWidth, 1f);
-        transform.postTranslate(x, 0);
-        gradient.setLocalMatrix(transform);
-        ink.setShader(gradient);
-        ink.setAlpha(Math.round(245 * alpha));
-        canvas.drawRect(start, top, end, bottom, ink);
-        canvas.restoreToCount(layer);
-        canvas.restoreToCount(save);
+        // TextView normally applies its current state color in onDraw. A recap
+        // being revealed may not have had a native draw since it was rebound.
+        TextPaint paint = layout.getPaint();
+        int oldColor = paint.getColor();
+        int[] oldState = paint.drawableState;
+        float radius = paint.getShadowLayerRadius(), dx = paint.getShadowLayerDx(), dy = paint.getShadowLayerDy();
+        int shadow = paint.getShadowLayerColor();
+        int save = canvas.save();
+        try {
+            paint.setColor(view.getCurrentTextColor());
+            paint.drawableState = view.getDrawableState();
+            if (radius > 0f) paint.clearShadowLayer();
+            canvas.clipRect(left, top, right, bottom);
+            canvas.translate(left - view.getScrollX(), top + offset - view.getScrollY());
+            layout.draw(canvas);
+        } finally {
+            paint.setColor(oldColor);
+            paint.drawableState = oldState;
+            if (radius > 0f) paint.setShadowLayer(radius, dx, dy, shadow);
+            canvas.restoreToCount(save);
+        }
     }
 }

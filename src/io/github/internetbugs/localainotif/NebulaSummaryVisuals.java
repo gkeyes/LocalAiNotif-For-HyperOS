@@ -425,6 +425,7 @@ final class NebulaSummaryVisuals {
      * {@link SystemUiGroupText} and {@link SystemUiNotificationRecap}.
      */
     static final class WaveWashRenderer {
+        private final GlyphShimmer ink = new GlyphShimmer();
         private final Paint wavePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint maskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint trailPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -490,33 +491,22 @@ final class NebulaSummaryVisuals {
 
         void drawThinking(Canvas canvas, float left, float top, float right, float bottom,
                 float density, boolean rtl, float fadeAlpha, float phase,
-                boolean darkSurface, boolean xiaoAiStyle) {
-            if (fadeAlpha <= 0.01f) return;
+                boolean darkSurface, boolean xiaoAiStyle, Consumer<Canvas> glyphMask) {
+            if (fadeAlpha <= 0.01f || right <= left || bottom <= top) return;
             ensureWaveShader(darkSurface, xiaoAiStyle);
-            drawThinkingScanWave(canvas, left, top, right, bottom, density, rtl, fadeAlpha, phase,
-                    darkSurface, scanWaveShader, shaderMatrix, wavePaint);
+            int layer = glyphMask == null ? -1 : canvas.saveLayer(left, top, right, bottom, null);
+            try {
+                drawThinkingScanWave(canvas, left, top, right, bottom, density, rtl, fadeAlpha, phase,
+                        darkSurface, scanWaveShader, shaderMatrix, wavePaint);
+                if (glyphMask != null) ink.retainInk(canvas, left, top, right, bottom, glyphMask);
+            } finally {
+                if (layer >= 0) canvas.restoreToCount(layer);
+            }
         }
 
         void drawWashReveal(Canvas canvas, float w, float h, Layout layout, float density,
                 boolean rtl, float progress, boolean darkSurface, boolean xiaoAiStyle,
-                float alphaScale, Consumer<Canvas> drawContent) {
-            if (GlowStyle.inkShimmer) {
-                // Crossfade with the original rows/snapshot, then tint only the new text layer.
-                float opacity = Math.min(1f, progress / 0.44f) * alphaScale;
-                int layer = canvas.saveLayerAlpha(0f, 0f, w, h, clamp255(Math.round(255f * opacity)));
-                drawContent.accept(canvas);
-                float bandWidth = Math.max(24f * density, w * 0.48f);
-                ensureTextTrailShader(bandWidth, darkSurface, true);
-                float phase = rtl ? 1f - progress : progress;
-                shaderMatrix.setTranslate(-bandWidth + phase * (w + bandWidth), 0f);
-                textTrailShader.setLocalMatrix(shaderMatrix);
-                trailPaint.setShader(textTrailShader);
-                trailPaint.setAlpha(255);
-                canvas.drawRect(0f, 0f, w, h, trailPaint);
-                trailPaint.setShader(null);
-                canvas.restoreToCount(layer);
-                return;
-            }
+                float alphaScale, Consumer<Canvas> drawContent, Consumer<Canvas> glyphMask) {
             float contentSpan = w;
             if (layout != null && layout.getLineCount() > 0) {
                 float maxLineW = 0f;
@@ -565,10 +555,16 @@ final class NebulaSummaryVisuals {
             if (waveEnvelope > 0.01f) {
                 float bandW = Math.max(62f * density, contentSpan * 0.38f);
                 ensureWaveShader(darkSurface, xiaoAiStyle);
-                drawTiltedNebulaWave(
-                        canvas, 0f, 0f, w, h, waveX, bandW,
-                        waveEnvelope * (darkSurface ? 1.0f : 0.94f) * alphaScale,
-                        darkSurface, scanWaveShader, shaderMatrix, wavePaint);
+                int front = glyphMask == null ? -1 : canvas.saveLayer(0f, 0f, w, h, null);
+                try {
+                    drawTiltedNebulaWave(
+                            canvas, 0f, 0f, w, h, waveX, bandW,
+                            waveEnvelope * (darkSurface ? 1.0f : 0.94f) * alphaScale,
+                            darkSurface, scanWaveShader, shaderMatrix, wavePaint);
+                    if (glyphMask != null) ink.retainInk(canvas, 0f, 0f, w, h, glyphMask);
+                } finally {
+                    if (front >= 0) canvas.restoreToCount(front);
+                }
             }
         }
     }
