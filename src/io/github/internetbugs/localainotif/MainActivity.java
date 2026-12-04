@@ -1004,7 +1004,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         if (inkBusy) return;
         List<HyperSettingsUi.ChoiceItem> items = Arrays.asList(
                 new HyperSettingsUi.ChoiceItem("默认扫光", "沿用当前光效风格"),
-                new HyperSettingsUi.ChoiceItem("字面反光", "生成时反复扫过原文字形，结果显示后停止"));
+                new HyperSettingsUi.ChoiceItem("字面反光", "仅在生成时沿原文字形循环扫光，结果动效不变"));
         HyperSettingsUi.showChoiceMenu(this, mPalette, inkRow.row, items, inkActive ? 1 : 0, index -> {
             if (inkBusy || (index == 1) == inkActive) return;
             inkBusy = true;

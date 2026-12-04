@@ -589,8 +589,7 @@ final class SystemUiGroupText {
         boolean isFreshReveal = !revealToken.equals(revealedSummaries.get(resolved.groupKey));
         revealedSummaries.put(resolved.groupKey, revealToken);
 
-        boolean ink = GlowStyle.inkShimmer;
-        boolean canAnimateWash = !ink && isFreshReveal
+        boolean canAnimateWash = isFreshReveal
                 && container.isShown()
                 && hybrid0.getVisibility() == View.VISIBLE
                 && ValueAnimator.areAnimatorsEnabled();
@@ -603,7 +602,7 @@ final class SystemUiGroupText {
             state.view.setWashProgressListener(p -> applyHybridWashAlpha(container, p));
             state.view.startWaveWashReveal();
             applyHybridWashAlpha(container, state.view.getWashProgress());
-        } else if (!ink && state.view.isWashAnimating()) {
+        } else if (state.view.isWashAnimating()) {
             applyHybridWashAlpha(container, state.view.getWashProgress());
         } else {
             if (isFreshReveal && !container.isShown()) {
@@ -801,12 +800,6 @@ final class SystemUiGroupText {
             return;
         }
         if (state.mode != Mode.SUMMARY) return;
-        if (GlowStyle.inkShimmer) {
-            // The initial preference may arrive between binds, even during a default-style wash.
-            state.view.enterSteadySummaryMode();
-            state.wasVisibleOnScreen = visibleNow;
-            return;
-        }
 
         if (!visibleNow) {
             if (state.wasVisibleOnScreen) {
@@ -1488,14 +1481,9 @@ final class SystemUiGroupText {
             thinkingDesiredVisible = visible;
             if (!visible || !ValueAnimator.areAnimatorsEnabled()) {
                 stopThinkingAnimators();
-            } else if (thinkingScanAnimator == null) {
-                if (GlowStyle.inkShimmer && isShown() && isAttachedToWindow()) {
-                    if (thinkingScheduled) removeCallbacks(startThinkingRunnable);
-                    beginThinkingVisuals();
-                } else if (!thinkingScheduled && !GlowStyle.inkShimmer) {
-                    thinkingScheduled = true;
-                    postDelayed(startThinkingRunnable, THINKING_DEBOUNCE_MS);
-                }
+            } else if (!thinkingScheduled && thinkingScanAnimator == null) {
+                thinkingScheduled = true;
+                postDelayed(startThinkingRunnable, THINKING_DEBOUNCE_MS);
             }
         }
 
@@ -1528,7 +1516,6 @@ final class SystemUiGroupText {
         }
 
         void enterSteadySummaryMode() {
-            if (GlowStyle.inkShimmer && glintAnimator != null) cancelGlintAnimator();
             if (!thinkingMode && !washAnimating && washProgress == 1f) return;
             thinkingMode = false;
             stopThinkingAnimators();
@@ -1590,7 +1577,7 @@ final class SystemUiGroupText {
         }
 
         void startBadgeGlint(long durationMs, float peakIntensity) {
-            if (GlowStyle.inkShimmer || thinkingMode || washAnimating || !ValueAnimator.areAnimatorsEnabled()
+            if (thinkingMode || washAnimating || !ValueAnimator.areAnimatorsEnabled()
                     || !isAttachedToWindow()) {
                 return;
             }
@@ -1728,6 +1715,8 @@ final class SystemUiGroupText {
                 transformMatrixToLocal(rowToOverlay);
                 int save = canvas.save();
                 try {
+                    // The transform maps viewports; compensate only the mask for overlay scroll.
+                    canvas.translate(getScrollX(), getScrollY());
                     canvas.concat(rowToOverlay);
                     visibleInk.offset(-row.getScrollX(), -row.getScrollY());
                     canvas.clipRect(visibleInk);
@@ -1748,24 +1737,18 @@ final class SystemUiGroupText {
 
             boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
 
-            boolean ink = GlowStyle.inkShimmer;
             if (thinkingMode) {
-                int saved = canvas.save();
-                try {
-                    // Only the glyph mask needs viewport (rather than content) coordinates.
-                    if (ink) canvas.translate(getScrollX(), getScrollY());
-                    washRenderer.drawThinking(canvas, 0f, 0f, w, h, density, rtl,
-                            thinkingFadeAlpha, thinkingPhase, darkSurface, xiaoAiStyle,
-                            ink ? originalInk : null);
-                } finally {
-                    canvas.restoreToCount(saved);
-                }
+                washRenderer.drawThinking(canvas, 0f, 0f, w, h, density, rtl,
+                        thinkingFadeAlpha, thinkingPhase, darkSurface, xiaoAiStyle,
+                        GlowStyle.inkShimmer ? originalInk : null);
                 return;
             }
 
-            badgeSpan.syncAnimationState(darkSurface, xiaoAiStyle, ink ? 1f : dragLuminescence,
-                    ink ? 0f : sparkleBloom, ink ? -1f : badgeGlintProgress, ink ? 0f : badgeGlintIntensity);
-            if (ink || !washAnimating) {
+            badgeSpan.syncAnimationState(
+                    darkSurface, xiaoAiStyle, dragLuminescence, sparkleBloom,
+                    badgeGlintProgress, badgeGlintIntensity);
+
+            if (!washAnimating) {
                 super.onDraw(canvas);
                 return;
             }

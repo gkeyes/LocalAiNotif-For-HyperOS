@@ -87,6 +87,7 @@ final class SystemUiNotificationRecap {
     private final SlotAccessor expanded;
 
     private final WeakHashMap<View, RowState> rowStates = new WeakHashMap<>();
+    private boolean lastXiaoAiStyle = GlowStyle.isXiaoAi();
     private final Runnable glowStyleListener = this::onGlowStyleChanged;
     private final Map<String, String> revealedRecaps = new LinkedHashMap<>(32, 0.75f, true) {
         @Override
@@ -154,6 +155,11 @@ final class SystemUiNotificationRecap {
     }
 
     private void onGlowStyleChanged() {
+        // A mask-only change is picked up on the next thinking frame. Do not glint
+        // or rebind an already landed result unless the palette actually changed.
+        boolean xiaoAi = GlowStyle.isXiaoAi();
+        if (xiaoAi == lastXiaoAiStyle) return;
+        lastXiaoAiStyle = xiaoAi;
         List<View> snapshot = new ArrayList<>(rowStates.keySet());
         for (View row : snapshot) {
             RowState state = rowStates.get(row);
@@ -229,17 +235,12 @@ final class SystemUiNotificationRecap {
 
         Object layout = getPrivateLayout.invoke(row);
         if (layout == null) {
-            if (GlowStyle.inkShimmer) {
-                // RemoteViews may arrive after the notification update. Resolve fresh
-                // extras and slots at layout, never keep the old body's overlay alive.
-                state.contracted.restoreAll();
-                state.expanded.restoreAll();
-                state.pendingFirstRevealGlint = false;
-                state.mode = hasInFlight ? Mode.THINKING : Mode.RECAP;
-                state.ensureObserversAttached();
-            } else {
-                state.clearAll();
-            }
+            // RemoteViews may bind after this update. Resolve the current slots on layout
+            // instead of leaving an overlay attached to the previous body.
+            state.contracted.restoreAll();
+            state.expanded.restoreAll();
+            state.mode = hasInFlight ? Mode.THINKING : Mode.RECAP;
+            state.ensureObserversAttached();
             return;
         }
 
@@ -252,7 +253,7 @@ final class SystemUiNotificationRecap {
                 state.clearAll();
                 return;
             }
-            if (GlowStyle.inkShimmer && state.mode == Mode.THINKING
+            if (state.mode == Mode.THINKING
                     && (newKey || !inFlightFp.equals(state.activeInFlightFp))) {
                 state.contracted.stopThinkingOnly();
                 state.expanded.stopThinkingOnly();
@@ -272,7 +273,7 @@ final class SystemUiNotificationRecap {
         // Mode.RECAP
         String revealToken = postTime + "#" + recap.hashCode();
         boolean isFreshReveal = !revealToken.equals(revealedRecaps.get(key));
-        boolean allowLiveWash = !GlowStyle.inkShimmer && isFreshReveal
+        boolean allowLiveWash = isFreshReveal
                 && visibleNow
                 && !collapsedReturn
                 && ValueAnimator.areAnimatorsEnabled()
@@ -280,20 +281,14 @@ final class SystemUiNotificationRecap {
 
         if (isFreshReveal) {
             revealedRecaps.put(key, revealToken);
-            if (!allowLiveWash && !GlowStyle.inkShimmer) {
+            if (!allowLiveWash) {
                 state.pendingFirstRevealGlint = true;
             }
         }
 
-        if (GlowStyle.inkShimmer) {
-            // Includes a live switch from legacy wash/glint on an already-bound result.
-            state.pendingFirstRevealGlint = false;
-            if (state.mode == Mode.THINKING) {
-                state.contracted.stopThinkingOnly();
-                state.expanded.stopThinkingOnly();
-            }
-            state.contracted.stopResultAnimations();
-            state.expanded.stopResultAnimations();
+        if (state.mode == Mode.THINKING) {
+            state.contracted.stopThinkingOnly();
+            state.expanded.stopThinkingOnly();
         }
         state.mode = Mode.RECAP;
         state.activeRecap = recap;
@@ -329,7 +324,7 @@ final class SystemUiNotificationRecap {
         if (slot.hasAppliedText()) {
             slot.restoreText();
         }
-        if (body == null || (GlowStyle.inkShimmer && !showsSource(body, rawBody, notification))) {
+        if (body == null || !showsSource(body, rawBody, notification)) {
             slot.stopTransientVisuals();
             return;
         }
@@ -385,16 +380,13 @@ final class SystemUiNotificationRecap {
                 && body.getHeight() > 0
                 && body.getParent() instanceof ViewGroup;
 
-        // Latch the mode with the snapshot; a live setting change must never turn
-        // a legacy whole-view snapshot into a glyph mask mid-reveal.
-        boolean glyphs = GlowStyle.inkShimmer;
         Bitmap oldSnapshot = null;
         float savedAlpha = 1f;
         if (canWashHere) {
             slot.stopThinkingOnly();
             savedAlpha = body.getAlpha();
             if (savedAlpha > 0.02f) {
-                oldSnapshot = captureTextSnapshot(body, glyphs);
+                oldSnapshot = captureTextSnapshot(body);
             }
         } else {
             slot.stopTransientVisuals();
@@ -416,7 +408,7 @@ final class SystemUiNotificationRecap {
         slot.bindApplied(body, original, originalDesc, displayString, darkSurface, xiaoAi, tintedInk);
 
         if (oldSnapshot != null) {
-            return slot.startWaveWash(body, oldSnapshot, savedAlpha, glyphs);
+            return slot.startWaveWash(body, oldSnapshot, savedAlpha);
         }
         return false;
     }
@@ -428,10 +420,16 @@ final class SystemUiNotificationRecap {
 
         // RemoteViews can bind or replace a slot after onNotificationUpdated. Retry
         // on layout/reattach, not on each animation frame; never replay cached work.
-        if (GlowStyle.inkShimmer && visibleNow && state.slotsDirty) {
+        if (visibleNow && state.slotsDirty) {
             state.slotsDirty = false;
+            boolean revisiting = state.mode == Mode.RECAP && !state.wasVisibleOnScreen;
             try {
                 update(row);
+                // Rebinding a slot must not consume the hidden -> visible transition.
+                if (revisiting && state.mode == Mode.RECAP
+                        && !state.contracted.washAnimating && !state.expanded.washAnimating) {
+                    state.wasVisibleOnScreen = false;
+                }
             } catch (Exception ignored) {
                 state.clearAll();
             }
@@ -444,11 +442,6 @@ final class SystemUiNotificationRecap {
             if (visibleNow) state.sawOriginalWhileVisible = true;
             state.wasVisibleOnScreen = visibleNow;
             return;
-        }
-
-        if (GlowStyle.inkShimmer) {
-            state.wasVisibleOnScreen = visibleNow;
-            return; // Static result, including first visibility and later revisits.
         }
 
         if (!visibleNow) {
@@ -506,17 +499,13 @@ final class SystemUiNotificationRecap {
         return true;
     }
 
-    private static Bitmap captureTextSnapshot(TextView body, boolean glyphs) {
+    private static Bitmap captureTextSnapshot(TextView body) {
         int w = body.getWidth();
         int h = body.getHeight();
-        if (w <= 0 || h <= 0 || (long) w * h > MAX_SNAPSHOT_PIXELS
-                || (glyphs && !GlyphShimmer.hasInkLayout(body))) return null;
+        if (w <= 0 || h <= 0 || (long) w * h > MAX_SNAPSHOT_PIXELS) return null;
         try {
             Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-            if (glyphs) bmp.setDensity(Bitmap.DENSITY_NONE); // snapshot units are viewport pixels
-            Canvas c = new Canvas(bmp);
-            if (glyphs) GlyphShimmer.drawLayout(c, body);
-            else body.draw(c); // legacy dissolve image only, never a glyph mask
+            body.draw(new Canvas(bmp));
             return bmp;
         } catch (Throwable ignored) {
             return null;
@@ -627,7 +616,6 @@ final class SystemUiNotificationRecap {
         }
 
         void startVisibleSlotBadgeGlint(long durationMs, float peakIntensity) {
-            if (GlowStyle.inkShimmer) return;
             if (!contracted.startBadgeGlintIfVisible(durationMs, peakIntensity)) {
                 expanded.startBadgeGlintIfVisible(durationMs, peakIntensity);
             }
@@ -784,7 +772,7 @@ final class SystemUiNotificationRecap {
             if (scanOverlay != null) scanOverlay.updateStyle(darkSurface, xiaoAiStyle);
             // A RemoteViews update can briefly clear Layout even on the same TextView.
             // Let pre-draw check its final visibility instead of restarting the clock.
-            if (GlowStyle.inkShimmer && prev == body && visible
+            if (prev == body && visible
                     && (thinkingScheduled || thinkingScanAnimator != null)) return;
             syncThinkingVisibility(visible);
         }
@@ -805,7 +793,6 @@ final class SystemUiNotificationRecap {
 
         private boolean canShowThinking(TextView body) {
             if (body == null || !body.isAttachedToWindow() || !body.isShown()) return false;
-            if (!GlowStyle.inkShimmer) return true;
             return body.getWindowVisibility() == View.VISIBLE && body.getAlpha() > 0f
                     && body.getGlobalVisibleRect(visibleInkBounds) && GlyphShimmer.hasInkLayout(body);
         }
@@ -902,7 +889,7 @@ final class SystemUiNotificationRecap {
             thinkingPhase = 0f;
         }
 
-        boolean startWaveWash(TextView body, Bitmap oldSnapshot, float savedAlpha, boolean glyphs) {
+        boolean startWaveWash(TextView body, Bitmap oldSnapshot, float savedAlpha) {
             cancelWaveWash();
             cancelBadgeGlint();
             stopThinkingOnly();
@@ -923,7 +910,7 @@ final class SystemUiNotificationRecap {
 
             float density = body.getResources().getDisplayMetrics().density;
             washOverlay = new WashOverlayDrawable(body, oldSnapshot, savedAlpha, density,
-                    darkSurface, xiaoAiStyle, glyphs);
+                    darkSurface, xiaoAiStyle);
             washOverlay.setBounds(0, 0, parent.getWidth(), parent.getHeight());
 
             body.setAlpha(0f);
@@ -946,8 +933,7 @@ final class SystemUiNotificationRecap {
                 badgeGlintIntensity = sparkleBloom;
                 if (badgeSpan != null) {
                     badgeSpan.syncAnimationState(darkSurface, xiaoAiStyle, 1f,
-                            glyphs ? 0f : sparkleBloom, glyphs ? -1f : badgeGlintProgress,
-                            glyphs ? 0f : badgeGlintIntensity);
+                            sparkleBloom, badgeGlintProgress, badgeGlintIntensity);
                 }
                 if (washOverlay != null) {
                     washOverlay.setBounds(0, 0, activeParent.getWidth(), activeParent.getHeight());
@@ -1150,29 +1136,20 @@ final class SystemUiNotificationRecap {
         private final NebulaSummaryVisuals.WaveWashRenderer renderer =
                 new NebulaSummaryVisuals.WaveWashRenderer();
         private final Consumer<Canvas> bodyDrawer;
-        private final Consumer<Canvas> glyphMask;
-        private final boolean glyphs;
         private float progress;
 
         WashOverlayDrawable(TextView body, Bitmap oldBitmap, float savedAlpha,
-                float density, boolean darkSurface, boolean xiaoAiStyle, boolean glyphs) {
+                float density, boolean darkSurface, boolean xiaoAiStyle) {
             this.bodyRef = new WeakReference<>(body);
             this.oldBitmap = oldBitmap;
             this.savedAlpha = savedAlpha;
             this.density = density;
             this.darkSurface = darkSurface;
             this.xiaoAiStyle = xiaoAiStyle;
-            this.glyphs = glyphs;
             this.bodyDrawer = c -> {
                 TextView b = bodyRef.get();
-                if (b == null) return;
-                if (glyphs) GlyphShimmer.drawLayout(c, b);
-                else b.draw(c); // legacy content only
+                if (b != null) b.draw(c);
             };
-            this.glyphMask = glyphs ? c -> {
-                drawOldText(c, 1f); // savedAlpha already modulates the wave
-                bodyDrawer.accept(c);
-            } : null;
         }
 
         void setProgress(float progress) {
@@ -1199,13 +1176,7 @@ final class SystemUiNotificationRecap {
             float offsetY = body.getTop() + body.getTranslationY();
 
             int outerSave = canvas.save();
-            if (glyphs) {
-                // The parent's overlay canvas is already in its content coordinates.
-                canvas.translate(body.getLeft(), body.getTop());
-                canvas.concat(body.getMatrix());
-            } else {
-                canvas.translate(offsetX, offsetY);
-            }
+            canvas.translate(offsetX, offsetY);
 
             // 1. Dissolve original text snapshot during the first 44% of the wash
             int clipSave = canvas.save();
@@ -1215,7 +1186,7 @@ final class SystemUiNotificationRecap {
 
             // 2. Uncover new recap text with soft feathered mask, trail highlight & tilted wavefront
             renderer.drawWashReveal(canvas, w, h, body.getLayout(), density, rtl, progress,
-                    darkSurface, xiaoAiStyle, savedAlpha, bodyDrawer, glyphMask);
+                    darkSurface, xiaoAiStyle, savedAlpha, bodyDrawer, null);
 
             canvas.restoreToCount(outerSave);
         }
