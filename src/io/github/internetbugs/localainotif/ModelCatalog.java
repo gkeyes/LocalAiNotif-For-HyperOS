@@ -225,8 +225,10 @@ final class ModelCatalog {
 
     record ActiveSize(String path, long bytes) {
         static ActiveSize read(android.os.Bundle config) {
-            if (config == null || !config.getBoolean(Config.KEY_MODEL_READY)) return null;
+            if (config == null || !config.getBoolean(Config.KEY_MODEL_READY)
+                    || Config.INFERENCE_BACKEND_MIMO.equals(config.getString(Config.KEY_INFERENCE_BACKEND))) return null;
             String path = config.getString(Config.KEY_MODEL_PATH, Config.DEFAULT_MODEL_PATH);
+            if (path == null || Config.INFERENCE_BACKEND_MIMO.equals(path)) return null;
             return new ActiveSize(path, directorySizeBytes(new File(path)));
         }
     }

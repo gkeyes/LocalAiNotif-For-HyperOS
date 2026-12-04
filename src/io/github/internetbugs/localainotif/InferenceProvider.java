@@ -181,6 +181,7 @@ public final class InferenceProvider extends ContentProvider {
     private final Object mVisualLock = new Object();
     private final Object mMiMoWakeLock = new Object();
     private boolean mMiMoWakeBound;
+    private long mMiMoWakeEpoch;
     private final ServiceConnection mMiMoWakeConnection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder service) {}
         @Override public void onServiceDisconnected(ComponentName name) {
@@ -243,7 +244,7 @@ public final class InferenceProvider extends ContentProvider {
                 } catch (RuntimeException visibilityError) {
                     Log.w(TAG, "Could not grant AIService provider visibility", visibilityError);
                 }
-                broker = new MiMoBroker(context);
+                broker = new MiMoBroker(context, this::wakeMiMoWorker, this::notifyMiMoConnectionChanged);
                 broker.configure(!isMnnBackend());
                 mMiMoBroker = broker;
                 return broker;
@@ -296,7 +297,7 @@ public final class InferenceProvider extends ContentProvider {
             boolean wasVerified = broker.isGenerationVerified();
             Bundle result = broker.handleWorkerCall(method, arg, extras);
             if (wasVerified != broker.isGenerationVerified()) notifyEngineStateChanged();
-            if (!wasReady && broker.isWorkerReady()) notifyMiMoWorkerReady();
+            if (!wasReady && broker.isWorkerReady()) notifyMiMoConnectionChanged();
             return result;
         }
         if (caller == Process.SYSTEM_UID) {
@@ -469,9 +470,10 @@ public final class InferenceProvider extends ContentProvider {
         out.putBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS, prefs.getBoolean(
                 Config.KEY_SHOW_IN_SYSTEM_SETTINGS, Config.DEFAULT_SHOW_IN_SYSTEM_SETTINGS));
         readVisualInto(prefs, out);
-        MiMoBroker broker = mimoBackend ? getOrCreateMiMoBroker() : null;
+        MiMoBroker broker = mimoBackend ? mMiMoBroker : null;
         boolean mimoReady = broker != null && broker.isWorkerReady();
-        if (broker != null && !mimoReady) wakeMiMoWorker();
+        // A settings snapshot never opens the queue or starts a service just to test it.
+        out.putBoolean(MiMoProtocol.KEY_CAN_ENQUEUE, mimoBackend && (mimoReady || hasMiMoHost(context)));
         out.putBoolean(MiMoProtocol.KEY_CONNECTED, mimoReady);
         boolean verified = mimoReady && broker.isGenerationVerified();
         out.putBoolean(Config.KEY_MODEL_READY, mimoBackend
@@ -1171,14 +1173,37 @@ public final class InferenceProvider extends ContentProvider {
     }
 
     private void reconfigureMiMo(boolean enabled) {
-        MiMoBroker broker = enabled ? getOrCreateMiMoBroker() : mMiMoBroker;
+        // Explicit setting/reset: invalidate persisted work even after a cold provider restart.
+        MiMoBroker broker = getOrCreateMiMoBroker();
         if (broker == null) return;
         String previous = broker.configure(enabled);
-        android.app.BroadcastOptions options = android.app.BroadcastOptions.makeBasic();
-        options.setShareIdentityEnabled(true);
-        getContext().sendBroadcast(new Intent(MiMoProtocol.ACTION_RECHECK)
-                .setPackage(MiMoProtocol.AI_SERVICE_PACKAGE)
-                .putExtra(MiMoProtocol.KEY_PREVIOUS_REVISION, previous), null, options.toBundle());
+        if (!enabled) releaseMiMoWakeBinding(0L);
+        long identity = Binder.clearCallingIdentity();
+        try {
+            android.app.BroadcastOptions options = android.app.BroadcastOptions.makeBasic();
+            options.setShareIdentityEnabled(true);
+            getContext().sendBroadcast(new Intent(MiMoProtocol.ACTION_RECHECK)
+                    .setPackage(MiMoProtocol.AI_SERVICE_PACKAGE).addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY)
+                    .putExtra(MiMoProtocol.KEY_PREVIOUS_REVISION, previous), null, options.toBundle());
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
+    }
+
+    private static ComponentName miMoService() {
+        return new ComponentName(MiMoProtocol.AI_SERVICE_PACKAGE,
+                "com.xiaomi.aiservice.llmmanager.LLMManagerService");
+    }
+
+    private static boolean hasMiMoHost(Context context) {
+        // Eligibility, not proof we can bind a particular OEM service or produce a result.
+        // An existing host can receive the edge even on a ROM that restricts its service binding.
+        try {
+            ApplicationInfo app = context.getPackageManager().getApplicationInfo(MiMoProtocol.AI_SERVICE_PACKAGE, 0);
+            return app.enabled && (app.flags & ApplicationInfo.FLAG_SUSPENDED) == 0;
+        } catch (PackageManager.NameNotFoundException | SecurityException unavailable) {
+            return false;
+        }
     }
 
     private void wakeMiMoWorker() {
@@ -1186,14 +1211,13 @@ public final class InferenceProvider extends ContentProvider {
         if (context == null) return;
         synchronized (mMiMoWakeLock) {
             if (mMiMoWakeBound) return;
-            Intent intent = new Intent().setClassName(MiMoProtocol.AI_SERVICE_PACKAGE,
-                    "com.xiaomi.aiservice.llmmanager.LLMManagerService");
+            Intent intent = new Intent().setComponent(miMoService());
             try {
                 mMiMoWakeBound = context.bindService(
                         intent, mMiMoWakeConnection, Context.BIND_AUTO_CREATE);
                 if (mMiMoWakeBound) {
-                    mIdleScheduler.schedule(this::releaseMiMoWakeBinding,
-                            15L, TimeUnit.SECONDS);
+                    long epoch = ++mMiMoWakeEpoch;
+                    mIdleScheduler.schedule(() -> releaseMiMoWakeBinding(epoch), 15L, TimeUnit.SECONDS);
                 }
             } catch (Throwable t) {
                 mMiMoWakeBound = false;
@@ -1202,10 +1226,10 @@ public final class InferenceProvider extends ContentProvider {
         }
     }
 
-    private void releaseMiMoWakeBinding() {
+    private void releaseMiMoWakeBinding(long epoch) {
         Context context = getContext();
         synchronized (mMiMoWakeLock) {
-            if (!mMiMoWakeBound || context == null) return;
+            if (!mMiMoWakeBound || context == null || (epoch != 0L && epoch != mMiMoWakeEpoch)) return;
             try {
                 context.unbindService(mMiMoWakeConnection);
             } catch (Throwable ignored) {
@@ -1229,7 +1253,7 @@ public final class InferenceProvider extends ContentProvider {
                     budget.retryNeeded = true;
                     return "";
                 }
-                wakeMiMoWorker();
+                // The broker rings only after committing a new pending row.
                 Bundle result;
                 try {
                     result = broker.enqueueAndAwait(systemPrompt, userPrompt,
@@ -1958,7 +1982,7 @@ public final class InferenceProvider extends ContentProvider {
         }
     }
 
-    private void notifyMiMoWorkerReady() {
+    private void notifyMiMoConnectionChanged() {
         notifyEngineStateChanged();
         Context context = getContext();
         if (context == null) return;
@@ -1987,8 +2011,7 @@ public final class InferenceProvider extends ContentProvider {
         }
         startInferenceRuntime(false);
         if (!isMnnBackend()) {
-            reconfigureMiMo(true);
-            wakeMiMoWorker();
+            reconfigureMiMo(true); // reset the revision; do not cold-start an idle host
             Bundle out = new Bundle();
             out.putString(OUT_STATUS, STATUS_OK);
             return out;
