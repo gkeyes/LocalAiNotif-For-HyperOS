@@ -1722,7 +1722,7 @@ final class SystemUiGroupText {
                     canvas.clipRect(visibleInk);
                     if (alpha < 1f) canvas.saveLayerAlpha(0f, 0f, row.getWidth(), row.getHeight(),
                             NebulaSummaryVisuals.clamp255(Math.round(255f * alpha)));
-                    GlyphShimmer.drawLayout(canvas, row);
+                    GlyphShimmer.drawLayout(canvas, row, !darkSurface);
                 } finally {
                     canvas.restoreToCount(save);
                 }

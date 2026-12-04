@@ -45,7 +45,7 @@ final class GlyphShimmer {
     }
 
     /** Canvas origin is the view's viewport, not its scrolled content origin. */
-    static void drawLayout(Canvas canvas, TextView view) {
+    static void drawLayout(Canvas canvas, TextView view, boolean daylightCoverage) {
         Layout layout = view.getLayout();
         if (!hasInkLayout(view)) return;
         int left = view.getCompoundPaddingLeft(), top = view.getExtendedPaddingTop();
@@ -64,7 +64,8 @@ final class GlyphShimmer {
         int shadow = paint.getShadowLayerColor();
         int save = canvas.save();
         try {
-            paint.setColor(view.getCurrentTextColor());
+            int color = view.getCurrentTextColor();
+            paint.setColor(daylightCoverage ? DaylightInk.coverageColor(color) : color);
             paint.drawableState = view.getDrawableState();
             if (radius > 0f) paint.clearShadowLayer();
             canvas.clipRect(left, top, right, bottom);

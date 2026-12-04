@@ -1071,7 +1071,7 @@ final class SystemUiNotificationRecap {
         private WeakReference<TextView> bodyRef;
         private final Consumer<Canvas> bodyInk = c -> {
             TextView body = bodyRef == null ? null : bodyRef.get();
-            if (body != null) GlyphShimmer.drawLayout(c, body);
+            if (body != null) GlyphShimmer.drawLayout(c, body, !this.darkSurface);
         };
         private final float density;
         private final NebulaSummaryVisuals.WaveWashRenderer renderer =
