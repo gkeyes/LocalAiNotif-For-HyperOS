@@ -19,6 +19,7 @@ sources.extend([
     str(root / "tests" / "GlowSeedContractTest.java"),
     str(root / "tests" / "ReleaseVersionContractTest.java"),
     str(root / "tests" / "DaylightInkContractTest.java"),
+    str(root / "tests" / "SpectrumInkContractTest.java"),
     str(root / "tests" / "MixedGroupSummaryContractTest.java"),
     str(root / "tests" / "NativeSummaryScopeContractTest.java"),
 ])
@@ -45,3 +46,5 @@ java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.GlowSeedContractTest
 java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.DaylightInkContractTest
+java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
+  io.github.internetbugs.localainotif.SpectrumInkContractTest

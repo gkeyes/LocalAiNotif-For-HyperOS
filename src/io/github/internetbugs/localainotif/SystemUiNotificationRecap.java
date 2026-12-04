@@ -820,7 +820,8 @@ final class SystemUiNotificationRecap {
             thinkingScanAnimator = ValueAnimator.ofFloat(0f, 1f);
             thinkingScanAnimator.setDuration(THINKING_CYCLE_MS);
             thinkingScanAnimator.setRepeatCount(ValueAnimator.INFINITE);
-            thinkingScanAnimator.setInterpolator(THINKING_EASE);
+            // Keep a linear raw cycle; ScanOverlayDrawable applies the old easing only to the whole row.
+            thinkingScanAnimator.setInterpolator(null);
             thinkingScanAnimator.addUpdateListener(anim -> {
                 thinkingPhase = (float) anim.getAnimatedValue();
                 updateScanOverlayFrame();
@@ -1069,10 +1070,14 @@ final class SystemUiNotificationRecap {
 
     private static final class ScanOverlayDrawable extends Drawable {
         private WeakReference<TextView> bodyRef;
-        private final Consumer<Canvas> bodyInk = c -> {
+        private final android.text.TextPaint savedInkPaint = new android.text.TextPaint();
+        private final Consumer<Canvas> bodyInk = c -> drawBodyInk(c, false);
+        private final Consumer<Canvas> bodyRim = c -> drawBodyInk(c, true);
+
+        private void drawBodyInk(Canvas canvas, boolean rim) {
             TextView body = bodyRef == null ? null : bodyRef.get();
-            if (body != null) GlyphShimmer.drawLayout(c, body, !this.darkSurface);
-        };
+            if (body != null) GlyphShimmer.drawLayout(canvas, body, rim, savedInkPaint);
+        }
         private final float density;
         private final NebulaSummaryVisuals.WaveWashRenderer renderer =
                 new NebulaSummaryVisuals.WaveWashRenderer();
@@ -1113,7 +1118,8 @@ final class SystemUiNotificationRecap {
             }
             try {
                 renderer.drawThinking(canvas, b.left, b.top, b.right, b.bottom, density, rtl,
-                        fadeAlpha, phase, darkSurface, xiaoAiStyle, glyphs ? bodyInk : null);
+                        fadeAlpha, glyphs ? phase : THINKING_EASE.getInterpolation(phase),
+                        darkSurface, xiaoAiStyle, glyphs ? bodyInk : null, glyphs ? bodyRim : null);
             } finally {
                 if (viewport >= 0) canvas.restoreToCount(viewport);
             }

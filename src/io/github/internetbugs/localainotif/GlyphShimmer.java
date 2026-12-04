@@ -8,7 +8,9 @@ import android.text.Layout;
 import android.text.Spanned;
 import android.text.TextPaint;
 import android.text.style.BackgroundColorSpan;
+import android.text.style.CharacterStyle;
 import android.text.style.LineBackgroundSpan;
+import android.text.style.ParagraphStyle;
 import android.view.Gravity;
 import android.widget.TextView;
 
@@ -44,10 +46,25 @@ final class GlyphShimmer {
                 && text.nextSpanTransition(-1, end, LineBackgroundSpan.class) == end;
     }
 
-    /** Canvas origin is the view's viewport, not its scrolled content origin. */
-    static void drawLayout(Canvas canvas, TextView view, boolean daylightCoverage) {
+    /** Canvas origin is the view's viewport. saved is per-overlay scratch, not a new paint per draw. */
+    static void drawLayout(Canvas canvas, TextView view, boolean rim, TextPaint saved) {
         Layout layout = view.getLayout();
-        if (!hasInkLayout(view)) return;
+        int color = view.getCurrentTextColor();
+        if (layout == null || !hasInkLayout(view) || (color >>> 24) == 0 || !view.isShown()
+                || view.getWindowVisibility() != android.view.View.VISIBLE || !(view.getAlpha() > 0f)) return;
+        TextPaint paint = layout.getPaint();
+        if (paint.bgColor != 0) return; // a backing rectangle is not glyph coverage
+        boolean plain = paint.getShader() == null && paint.getColorFilter() == null && paint.getXfermode() == null
+                && paint.getMaskFilter() == null && paint.getPathEffect() == null
+                && paint.getStyle() == Paint.Style.FILL;
+        if (plain && layout.getText() instanceof Spanned text) {
+            int end = text.length();
+            plain = text.nextSpanTransition(-1, end, CharacterStyle.class) == end
+                    && text.nextSpanTransition(-1, end, ParagraphStyle.class) == end;
+        }
+        // A styled run can be intentionally transparent or do its own drawing: keep its live
+        // coverage in the fill, but never add a shadow/stroke or promote its opacity.
+        if (rim && !plain) return;
         int left = view.getCompoundPaddingLeft(), top = view.getExtendedPaddingTop();
         int right = view.getWidth() - view.getCompoundPaddingRight();
         int bottom = view.getHeight() - view.getExtendedPaddingBottom();
@@ -57,24 +74,25 @@ final class GlyphShimmer {
         int offset = gravity == Gravity.BOTTOM ? spare : gravity == Gravity.CENTER_VERTICAL ? spare / 2 : 0;
         // TextView normally applies its current state color in onDraw. A recap
         // being revealed may not have had a native draw since it was rebound.
-        TextPaint paint = layout.getPaint();
-        int oldColor = paint.getColor();
-        int[] oldState = paint.drawableState;
-        float radius = paint.getShadowLayerRadius(), dx = paint.getShadowLayerDx(), dy = paint.getShadowLayerDy();
-        int shadow = paint.getShadowLayerColor();
+        saved.set(paint);
         int save = canvas.save();
         try {
-            int color = view.getCurrentTextColor();
-            paint.setColor(daylightCoverage ? DaylightInk.coverageColor(color) : color);
+            paint.setColor(plain ? (color | 0xff000000) : color);
             paint.drawableState = view.getDrawableState();
-            if (radius > 0f) paint.clearShadowLayer();
+            if (rim) {
+                float density = view.getResources().getDisplayMetrics().density;
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeJoin(Paint.Join.ROUND);
+                paint.setStrokeWidth(.24f * density);
+                paint.setShadowLayer(1.12f * density, 0f, 0f, 0x99ffffff);
+            } else if (paint.getShadowLayerRadius() > 0f) {
+                paint.clearShadowLayer();
+            }
             canvas.clipRect(left, top, right, bottom);
             canvas.translate(left - view.getScrollX(), top + offset - view.getScrollY());
             layout.draw(canvas);
         } finally {
-            paint.setColor(oldColor);
-            paint.drawableState = oldState;
-            if (radius > 0f) paint.setShadowLayer(radius, dx, dy, shadow);
+            paint.set(saved);
             canvas.restoreToCount(save);
         }
     }

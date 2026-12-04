@@ -432,9 +432,8 @@ final class NebulaSummaryVisuals {
         private final Matrix shaderMatrix = new Matrix();
 
         private Shader scanWaveShader;
-        private LinearGradient daylightShader;
-        private float daylightBandDp;
-        private boolean daylightWarm, daylightRtl;
+        private LinearGradient spectrumShader, rimShader;
+        private boolean spectrumDark, spectrumWarm;
         private boolean cachedWaveDark;
         private boolean cachedWaveXiaoAi;
         private LinearGradient revealMaskShader;
@@ -455,21 +454,34 @@ final class NebulaSummaryVisuals {
 
         void invalidateStyle() {
             scanWaveShader = null;
-            daylightShader = null;
+            spectrumShader = rimShader = null;
             textTrailShader = null;
         }
 
-        private LinearGradient daylightShader(float bandDp, boolean warm, boolean rtl) {
-            if (daylightShader == null || daylightBandDp != bandDp || daylightWarm != warm || daylightRtl != rtl) {
-                // Unit-space shader: the same renderer matrix moves it every frame. Reverse the
-                // colour order for RTL so the bright seam stays on the leading side of the band.
-                daylightShader = new LinearGradient(rtl ? 1f : 0f, 0f, rtl ? 0f : 1f, 0f,
-                        DaylightInk.colors(warm), DaylightInk.stops(bandDp), Shader.TileMode.CLAMP);
-                daylightBandDp = bandDp;
-                daylightWarm = warm;
-                daylightRtl = rtl;
+        private void ensureSpectrum(boolean dark, boolean warm) {
+            if (spectrumShader != null && spectrumDark == dark && spectrumWarm == warm) return;
+            spectrumShader = new LinearGradient(0f, 0f, 1f, 0f, SpectrumInk.colors(dark, warm),
+                    SpectrumInk.positions(), Shader.TileMode.REPEAT);
+            rimShader = new LinearGradient(0f, 0f, 1f, 0f, SpectrumInk.rimColors(dark, warm),
+                    SpectrumInk.rimPositions(), Shader.TileMode.REPEAT);
+            spectrumDark = dark;
+            spectrumWarm = warm;
+        }
+
+        private void drawInkPass(Canvas c, float l, float t, float r, float b,
+                Shader shader, int opacity, Consumer<Canvas> stencil) {
+            int layer = c.saveLayer(l, t, r, b, null);
+            try {
+                shader.setLocalMatrix(shaderMatrix);
+                wavePaint.setShader(shader);
+                wavePaint.setAlpha(opacity);
+                c.drawRect(l, t, r, b, wavePaint);
+                ink.retainInk(c, l, t, r, b, stencil);
+            } finally {
+                wavePaint.setShader(null);
+                wavePaint.setAlpha(255);
+                c.restoreToCount(layer);
             }
-            return daylightShader;
         }
 
         private void ensureWaveShader(boolean darkSurface, boolean xiaoAiStyle) {
@@ -508,28 +520,21 @@ final class NebulaSummaryVisuals {
 
         void drawThinking(Canvas canvas, float left, float top, float right, float bottom,
                 float density, boolean rtl, float fadeAlpha, float phase,
-                boolean darkSurface, boolean xiaoAiStyle, Consumer<Canvas> glyphMask) {
+                boolean darkSurface, boolean xiaoAiStyle, Consumer<Canvas> glyphMask, Consumer<Canvas> rimMask) {
             if (fadeAlpha <= 0.01f || right <= left || bottom <= top) return;
-            boolean daylight = !darkSurface && glyphMask != null;
-            float inkAlpha = daylight ? fadeAlpha * DaylightInk.gate(phase) : 0f;
-            if (daylight && inkAlpha <= 0.01f) return;
-            int layer = glyphMask == null ? -1 : canvas.saveLayer(left, top, right, bottom, null);
-            try {
-                if (daylight) {
-                    float w = right - left;
-                    float band = DaylightInk.bandWidth(w, density);
-                    drawTiltedNebulaWave(canvas, left, top, right, bottom,
-                            left + DaylightInk.center(w, density, phase, rtl), band, inkAlpha, false,
-                            daylightShader(band / density, xiaoAiStyle, rtl), shaderMatrix, wavePaint);
-                } else {
-                    ensureWaveShader(darkSurface, xiaoAiStyle);
-                    drawThinkingScanWave(canvas, left, top, right, bottom, density, rtl, fadeAlpha, phase,
-                            darkSurface, scanWaveShader, shaderMatrix, wavePaint);
-                }
-                if (glyphMask != null) ink.retainInk(canvas, left, top, right, bottom, glyphMask);
-            } finally {
-                if (layer >= 0) canvas.restoreToCount(layer);
+            if (glyphMask == null) {
+                ensureWaveShader(darkSurface, xiaoAiStyle);
+                drawThinkingScanWave(canvas, left, top, right, bottom, density, rtl, fadeAlpha, phase,
+                        darkSurface, scanWaveShader, shaderMatrix, wavePaint);
+                return;
             }
+            ensureSpectrum(darkSurface, xiaoAiStyle);
+            float width = right - left;
+            shaderMatrix.setScale(rtl ? -width : width, 1f);
+            shaderMatrix.postTranslate(SpectrumInk.origin(left, width, phase, rtl), 0f);
+            int alpha = Math.round(Math.min(1f, fadeAlpha) * 255f);
+            if (rimMask != null) drawInkPass(canvas, left, top, right, bottom, rimShader, alpha, rimMask);
+            drawInkPass(canvas, left, top, right, bottom, spectrumShader, alpha, glyphMask);
         }
 
         void drawWashReveal(Canvas canvas, float w, float h, Layout layout, float density,

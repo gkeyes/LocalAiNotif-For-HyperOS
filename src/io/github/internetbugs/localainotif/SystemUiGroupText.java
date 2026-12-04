@@ -1386,7 +1386,9 @@ final class SystemUiGroupText {
         private final ArrayList<WeakReference<TextView>> inkRows = new ArrayList<>();
         private final android.graphics.Matrix rowToOverlay = new android.graphics.Matrix();
         private final Rect visibleInk = new Rect();
-        private final Consumer<Canvas> originalInk = this::drawOriginalInk;
+        private final android.text.TextPaint savedInkPaint = new android.text.TextPaint();
+        private final Consumer<Canvas> originalInk = c -> drawOriginalInk(c, false);
+        private final Consumer<Canvas> originalRim = c -> drawOriginalInk(c, true);
         private boolean thinkingMode;
         private boolean darkSurface = true;
         private boolean xiaoAiStyle = GlowStyle.isXiaoAi();
@@ -1507,7 +1509,8 @@ final class SystemUiGroupText {
             thinkingScanAnimator = ValueAnimator.ofFloat(0f, 1f);
             thinkingScanAnimator.setDuration(THINKING_CYCLE_MS);
             thinkingScanAnimator.setRepeatCount(ValueAnimator.INFINITE);
-            thinkingScanAnimator.setInterpolator(THINKING_EASE);
+            // null is ValueAnimator's linear interpolator. Choose glyph vs legacy row easing at draw time.
+            thinkingScanAnimator.setInterpolator(null);
             thinkingScanAnimator.addUpdateListener(anim -> {
                 thinkingPhase = (float) anim.getAnimatedValue();
                 invalidate();
@@ -1695,7 +1698,7 @@ final class SystemUiGroupText {
             super.onDetachedFromWindow();
         }
 
-        private void drawOriginalInk(Canvas canvas) {
+        private void drawOriginalInk(Canvas canvas, boolean rim) {
             ViewParent container = getParent();
             if (container == null) return;
             for (int i = 0; i < inkRows.size(); i++) {
@@ -1722,7 +1725,7 @@ final class SystemUiGroupText {
                     canvas.clipRect(visibleInk);
                     if (alpha < 1f) canvas.saveLayerAlpha(0f, 0f, row.getWidth(), row.getHeight(),
                             NebulaSummaryVisuals.clamp255(Math.round(255f * alpha)));
-                    GlyphShimmer.drawLayout(canvas, row, !darkSurface);
+                    GlyphShimmer.drawLayout(canvas, row, rim, savedInkPaint);
                 } finally {
                     canvas.restoreToCount(save);
                 }
@@ -1738,9 +1741,10 @@ final class SystemUiGroupText {
             boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
 
             if (thinkingMode) {
+                boolean glyphs = GlowStyle.inkShimmer;
                 washRenderer.drawThinking(canvas, 0f, 0f, w, h, density, rtl,
-                        thinkingFadeAlpha, thinkingPhase, darkSurface, xiaoAiStyle,
-                        GlowStyle.inkShimmer ? originalInk : null);
+                        thinkingFadeAlpha, glyphs ? thinkingPhase : THINKING_EASE.getInterpolation(thinkingPhase),
+                        darkSurface, xiaoAiStyle, glyphs ? originalInk : null, glyphs ? originalRim : null);
                 return;
             }
 
