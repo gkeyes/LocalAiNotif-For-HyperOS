@@ -16,6 +16,7 @@ sources = sorted(str(p) for p in (root / "src").rglob("*.java"))
 sources.extend([
     str(root / "tests" / "InferenceProviderContractTest.java"),
     str(root / "tests" / "MiMoWorkerContractTest.java"),
+    str(root / "tests" / "GlowSeedContractTest.java"),
     str(root / "tests" / "ReleaseVersionContractTest.java"),
     str(root / "tests" / "MixedGroupSummaryContractTest.java"),
     str(root / "tests" / "NativeSummaryScopeContractTest.java"),
@@ -39,3 +40,5 @@ java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.MixedGroupSummaryContractTest
 java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.NativeSummaryScopeContractTest
+java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
+  io.github.internetbugs.localainotif.GlowSeedContractTest
