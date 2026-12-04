@@ -64,7 +64,7 @@ public final class AboutActivity extends Activity {
     private static final int REQUEST_CODE_SAVE_LOG_AS = 1042;
     private static final String STATE_PENDING_LOG_PATH = "state_pending_log_path";
     private static final String DEFAULT_EXPORT_LOG_SUMMARY =
-            "汇总诊断信息与各进程运行日志，自动隐藏通知标题。";
+            "字面反光诊断版 diag1：复现后导出，搜索 InkTrace 查看 SystemUI 绘制记录。";
 
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
     private HyperSettingsUi.Palette mPalette;

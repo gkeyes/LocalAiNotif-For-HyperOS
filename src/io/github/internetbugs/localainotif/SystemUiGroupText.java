@@ -465,7 +465,8 @@ final class SystemUiGroupText {
         return false;
     }
 
-    private GroupState resolveState(ViewGroup container, Object parent, List<?> children) throws Exception {
+    private GroupState resolveState(ViewGroup container, Object parent, List<?> children,
+            OverlayState overlay) throws Exception {
         if (container == null || parent == null || children == null || children.size() < 2) {
             return GroupState.NONE;
         }
@@ -485,7 +486,6 @@ final class SystemUiGroupText {
         if (needsPublicView(parent)) return GroupState.NONE;
 
         boolean priorityGroup = PriorityNotification.isGroupSummary(summary);
-        OverlayState overlay = overlayFor(container);
         ArrayList<StatusBarNotification> active = overlay == null
                 ? new ArrayList<>(children.size()) : overlay.versionChildren;
         if (active.size() != children.size()) {
@@ -536,12 +536,18 @@ final class SystemUiGroupText {
             return;
         }
 
-        GroupState resolved = resolveState(container, parent, children);
+        // resolveState refreshes the existing version cache. Compare locally only: the trace
+        // never receives (or retains) notification identity, content, or fingerprints.
+        OverlayState previous = overlayFor(container);
+        String previousVersion = previous == null ? null : previous.versionFingerprint;
+        GroupState resolved = resolveState(container, parent, children, previous);
         if (resolved.mode == Mode.NONE) {
-            clearOverlay(container, parent, overlayFor(container), children, false);
+            clearOverlay(container, parent, previous, children, false);
             return;
         }
 
+        if (previous != null && previous.trace != null
+                && !Objects.equals(previousVersion, resolved.versionFp)) previous.trace = null;
         View hybrid0 = (View) getSingleLine.invoke(children.get(0));
         if (hybrid0 == null) return;
 
@@ -552,8 +558,13 @@ final class SystemUiGroupText {
 
         if (resolved.mode == Mode.THINKING) {
             // A cancelled result wash may synchronously deliver its final (hide raw lines) callback.
+            if (state.trace == null) state.trace = new InkTrace("group");
+            // First bind created the overlay after resolveState. Its empty versionChildren
+            // still forces normal cache validation on the next bind.
+            if (previous == null) state.versionFingerprint = resolved.versionFp;
             state.view.setWashProgressListener(null);
             state.view.inkRows.clear();
+            boolean hasBoundLayout = false;
             for (int i = 0; i < children.size(); i++) {
                 View hybrid = (View) getSingleLine.invoke(children.get(i));
                 restoreSingleLine(hybrid);
@@ -561,6 +572,9 @@ final class SystemUiGroupText {
                 if (i >= slots || hybrid == null) continue;
                 TextView title = (TextView) getHybridTitleView.invoke(hybrid);
                 TextView text = (TextView) getHybridTextView.invoke(hybrid);
+                // Bind-time presence only. The mask reports accepted layouts at draw time.
+                hasBoundLayout |= (title != null && title.getLayout() != null && title.length() != 0)
+                        || (text != null && text.getLayout() != null && text.length() != 0);
                 if (title != null) state.view.inkRows.add(new WeakReference<>(title));
                 if (text != null && text != title) state.view.inkRows.add(new WeakReference<>(text));
             }
@@ -573,7 +587,11 @@ final class SystemUiGroupText {
             boolean darkSurface = NebulaSummaryVisuals.isDarkSurface(container, refText);
             boolean visible = hybrid0.getVisibility() == View.VISIBLE;
             state.view.setGlowStyle(GlowStyle.isXiaoAi());
-            state.view.enterThinkingMode(darkSurface, container.isShown() && visible);
+            boolean shown = container.isShown() && visible;
+            state.view.enterThinkingMode(darkSurface, shown);
+            // bind: 1=original TextView present, 2=nonempty source has Layout, 4=shown.
+            state.trace.event("bind", (state.view.inkRows.isEmpty() ? 0 : 1)
+                    | (hasBoundLayout ? 2 : 0) | (shown ? 4 : 0));
 
             if (!state.animating) {
                 resetRestTransform(state);
@@ -596,6 +614,10 @@ final class SystemUiGroupText {
 
         // Bind the result before retiring the pending scan, in the same UI update.
         syncStyleAndText(container, state, hybrid0, resolved.summaryText, MAX_ADAPTIVE_LINES);
+        if (state.trace != null) {
+            state.trace.event("result", 0); // Matching episode's summary was bound.
+            state.trace = null;
+        }
         state.view.inkRows.clear();
 
         if (canAnimateWash) {
@@ -718,6 +740,7 @@ final class SystemUiGroupText {
         if (state != null && (state.mode != Mode.NONE || state.rawText != null || state.adaptiveHeight != 0)) {
             cancelExpandAnimation(state);
             state.mode = Mode.NONE;
+            state.trace = null;
             state.rawText = null;
             state.activeSlots = 0;
             state.measuredWidth = 0;
@@ -1330,6 +1353,7 @@ final class SystemUiGroupText {
         String versionFingerprint;
         boolean versionPriorityGroup;
         Mode mode = Mode.NONE;
+        InkTrace trace; // Scoped to this overlay's current real thinking episode only.
         String rawText;
         boolean darkSurface;
         boolean xiaoAiStyle = GlowStyle.isXiaoAi();
@@ -1480,6 +1504,8 @@ final class SystemUiGroupText {
             if (!thinkingMode) return;
             thinkingDesiredVisible = visible;
             if (!visible || !ValueAnimator.areAnimatorsEnabled()) {
+                // blocked: 1=not visible, otherwise 2=system animators disabled.
+                if (state.trace != null) state.trace.event("blocked", visible ? 2 : 1);
                 stopThinkingAnimators();
             } else if (!thinkingScheduled && thinkingScanAnimator == null) {
                 thinkingScheduled = true;
@@ -1697,8 +1723,9 @@ final class SystemUiGroupText {
 
         private void drawOriginalInk(Canvas canvas) {
             ViewParent container = getParent();
-            if (container == null) return;
-            for (int i = 0; i < inkRows.size(); i++) {
+            // mask: callback actually entered; 1=hardware Canvas, 2=at least one Layout.draw returned.
+            int flags = canvas.isHardwareAccelerated() ? 1 : 0;
+            for (int i = 0; container != null && i < inkRows.size(); i++) {
                 TextView row = inkRows.get(i).get();
                 if (row == null || !row.isShown() || row.getWindowToken() != getWindowToken()
                         || !row.getLocalVisibleRect(visibleInk)) continue;
@@ -1722,11 +1749,12 @@ final class SystemUiGroupText {
                     canvas.clipRect(visibleInk);
                     if (alpha < 1f) canvas.saveLayerAlpha(0f, 0f, row.getWidth(), row.getHeight(),
                             NebulaSummaryVisuals.clamp255(Math.round(255f * alpha)));
-                    GlyphShimmer.drawLayout(canvas, row);
+                    if (GlyphShimmer.drawLayout(canvas, row)) flags |= 2;
                 } finally {
                     canvas.restoreToCount(save);
                 }
             }
+            if (state.trace != null) state.trace.event("mask", flags);
         }
 
         @Override
@@ -1738,9 +1766,16 @@ final class SystemUiGroupText {
             boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
 
             if (thinkingMode) {
+                boolean ink = GlowStyle.inkShimmer;
                 washRenderer.drawThinking(canvas, 0f, 0f, w, h, density, rtl,
                         thinkingFadeAlpha, thinkingPhase, darkSurface, xiaoAiStyle,
-                        GlowStyle.inkShimmer ? originalInk : null);
+                        ink ? originalInk : null);
+                // Only count completed draws that passed drawThinking's early-out, not style intent.
+                if (state.trace != null && thinkingFadeAlpha > 0.01f) {
+                    int flags = canvas.isHardwareAccelerated() ? 1 : 0; // draw*: 1=hardware Canvas
+                    if (ink) state.trace.event("drawInk", flags);
+                    else state.trace.event("drawRow", flags);
+                }
                 return;
             }
 

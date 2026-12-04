@@ -199,6 +199,7 @@ final class SystemUiNotificationRecap {
         RowState state = rowStates.get(row);
         if (!hasRecap && !hasInFlight) {
             if (state != null) {
+                state.endThinkingTraces(0);
                 state.clearAll();
                 state.wasUserExpanded = isExpandedByUser;
                 state.sawOriginalWhileVisible = false;
@@ -216,6 +217,17 @@ final class SystemUiNotificationRecap {
         String key = sbn.getKey();
         long postTime = sbn.getPostTime();
         boolean newKey = !Objects.equals(state.observedKey, key);
+        if (hasInFlight) {
+            // Use the same key/work transition as the animation. A timestamp-only update
+            // or a slot rebind within this thinking episode must keep the diagnostic id.
+            if (newKey || (state.activeInFlightFp != null && !inFlightFp.equals(state.activeInFlightFp))) {
+                state.endThinkingTraces(2);
+            }
+            state.contracted.ensureThinkingTrace(false);
+            state.expanded.ensureThinkingTrace(true);
+        } else {
+            state.endThinkingTraces(newKey ? 2 : 1);
+        }
         if (newKey || state.observedPostTime != postTime) {
             state.observedKey = key;
             state.observedPostTime = postTime;
@@ -225,6 +237,7 @@ final class SystemUiNotificationRecap {
         }
 
         if (blocked) {
+            if (hasInFlight) state.traceThinkingSkip(1);
             state.clearAll();
             state.wasUserExpanded = isExpandedByUser;
             return;
@@ -235,6 +248,7 @@ final class SystemUiNotificationRecap {
 
         Object layout = getPrivateLayout.invoke(row);
         if (layout == null) {
+            if (hasInFlight) state.traceThinkingSkip(2);
             // RemoteViews may bind after this update. Resolve the current slots on layout
             // instead of leaving an overlay attached to the previous body.
             state.contracted.restoreAll();
@@ -250,6 +264,7 @@ final class SystemUiNotificationRecap {
             String rawBody = NotificationRecap.body(notification);
             boolean matchesBody = inFlightFp.equals(NotificationRecap.bodyFingerprint(rawBody));
             if (!matchesBody) {
+                state.traceThinkingSkip(3);
                 state.clearAll();
                 return;
             }
@@ -325,12 +340,15 @@ final class SystemUiNotificationRecap {
             slot.restoreText();
         }
         if (body == null || !showsSource(body, rawBody, notification)) {
+            slot.event("skip", body == null ? 4 : 5);
             slot.stopTransientVisuals();
             return;
         }
         boolean darkSurface = NebulaSummaryVisuals.isDarkSurface(body, body);
         boolean xiaoAi = GlowStyle.isXiaoAi();
         boolean slotVisible = rowVisible && body.isShown();
+        slot.event("bind", (rowVisible ? 1 : 0) | (slotVisible ? 2 : 0)
+                | (body.getLayout() != null ? 4 : 0));
         slot.enterThinkingMode(body, darkSurface, xiaoAi, slotVisible);
     }
 
@@ -626,6 +644,16 @@ final class SystemUiNotificationRecap {
             expanded.stopTransientVisuals();
         }
 
+        void traceThinkingSkip(int reason) {
+            contracted.event("skip", reason);
+            expanded.event("skip", reason);
+        }
+
+        void endThinkingTraces(int result) {
+            contracted.endThinkingTrace(result);
+            expanded.endThinkingTrace(result);
+        }
+
         void clearAll() {
             mode = Mode.NONE;
             activeRecap = null;
@@ -675,6 +703,25 @@ final class SystemUiNotificationRecap {
     }
 
     private static final class SlotState {
+        // Temporary diagnostic identity: one opaque trace per slot/episode, never derived
+        // from the notification. Keep it across body rebinds and visibility/debounce retries.
+        private InkTrace trace;
+
+        void ensureThinkingTrace(boolean expanded) {
+            if (trace != null) return;
+            trace = new InkTrace("recap");
+            event("slot", expanded ? 1 : 0);
+        }
+
+        void endThinkingTrace(int result) {
+            event("end", result);
+            trace = null;
+        }
+
+        void event(String stage, int flags) {
+            if (trace != null) trace.event(stage, flags);
+        }
+
         private WeakReference<TextView> viewRef;
         CharSequence originalText;
         CharSequence originalContentDescription;
@@ -780,7 +827,9 @@ final class SystemUiNotificationRecap {
         void syncThinkingVisibility(boolean rowVisible) {
             if (!thinkingMode) return;
             TextView body = thinkingViewRef == null ? null : thinkingViewRef.get();
-            boolean visible = rowVisible && canShowThinking(body) && ValueAnimator.areAnimatorsEnabled();
+            int gate = rowVisible ? thinkingGate(body) : 1;
+            event("gate", gate);
+            boolean visible = gate == 0;
             thinkingDesiredVisible = visible;
             if (!visible) {
                 stopThinkingAnimators();
@@ -788,22 +837,26 @@ final class SystemUiNotificationRecap {
             } else if (!thinkingScheduled && thinkingScanAnimator == null) {
                 // Repeated row updates must not restart the debounce or reset the phase.
                 thinkingScheduled = body.postDelayed(startThinkingRunnable, THINKING_DEBOUNCE_MS);
+                event("scheduled", thinkingScheduled ? 1 : 0);
             }
         }
 
-        private boolean canShowThinking(TextView body) {
-            if (body == null || !body.isAttachedToWindow() || !body.isShown()) return false;
-            return body.getWindowVisibility() == View.VISIBLE && body.getAlpha() > 0f
-                    && body.getGlobalVisibleRect(visibleInkBounds) && GlyphShimmer.hasInkLayout(body);
+        // Keep the original visibility/layout/animation checks in short-circuit order.
+        private int thinkingGate(TextView body) {
+            if (body == null) return 2;
+            if (!body.isAttachedToWindow() || !body.isShown()) return 3;
+            if (body.getWindowVisibility() != View.VISIBLE || !(body.getAlpha() > 0f)) return 4;
+            if (!body.getGlobalVisibleRect(visibleInkBounds)) return 5;
+            if (!GlyphShimmer.hasInkLayout(body)) return body.getLayout() == null ? 6 : 7;
+            return ValueAnimator.areAnimatorsEnabled() ? 0 : 8;
         }
 
         private void beginThinkingVisuals() {
             thinkingScheduled = false;
             TextView body = thinkingViewRef == null ? null : thinkingViewRef.get();
-            if (!thinkingMode || !thinkingDesiredVisible || !canShowThinking(body)
-                    || !ValueAnimator.areAnimatorsEnabled()) {
-                return;
-            }
+            int gate = !thinkingMode || !thinkingDesiredVisible ? 1 : thinkingGate(body);
+            event("begin", gate);
+            if (gate != 0) return;
             attachScanOverlay(body);
 
             if (thinkingFadeAnimator != null) thinkingFadeAnimator.cancel();
@@ -830,7 +883,7 @@ final class SystemUiNotificationRecap {
 
         private void attachScanOverlay(TextView body) {
             if (scanOverlay == null) {
-                scanOverlay = new ScanOverlayDrawable(body.getResources().getDisplayMetrics().density);
+                scanOverlay = new ScanOverlayDrawable(this, body.getResources().getDisplayMetrics().density);
             }
             scanOverlay.updateStyle(darkSurface, xiaoAiStyle);
             scanOverlay.bodyRef = thinkingViewRef;
@@ -1068,11 +1121,20 @@ final class SystemUiNotificationRecap {
     // ---------------------------------------------------------------- optical overlays
 
     private static final class ScanOverlayDrawable extends Drawable {
+        private final SlotState slot;
         private WeakReference<TextView> bodyRef;
-        private final Consumer<Canvas> bodyInk = c -> {
+        private boolean maskCalled;
+        private final Consumer<Canvas> bodyInk = this::drawBodyInk;
+
+        private void drawBodyInk(Canvas canvas) {
+            maskCalled = true;
             TextView body = bodyRef == null ? null : bodyRef.get();
-            if (body != null) GlyphShimmer.drawLayout(c, body);
-        };
+            slot.event("callback", (canvas.isHardwareAccelerated() ? 1 : 0) | (body != null ? 2 : 0)
+                    | (body != null && body.getLayout() != null ? 4 : 0));
+            boolean submitted = body != null && GlyphShimmer.drawLayout(canvas, body);
+            slot.event("layoutSubmitted", submitted ? 1 : 0);
+        }
+
         private final float density;
         private final NebulaSummaryVisuals.WaveWashRenderer renderer =
                 new NebulaSummaryVisuals.WaveWashRenderer();
@@ -1082,7 +1144,8 @@ final class SystemUiNotificationRecap {
         private float phase;
         private boolean rtl;
 
-        ScanOverlayDrawable(float density) {
+        ScanOverlayDrawable(SlotState slot, float density) {
+            this.slot = slot;
             this.density = density;
         }
 
@@ -1104,16 +1167,27 @@ final class SystemUiNotificationRecap {
         public void draw(Canvas canvas) {
             android.graphics.Rect b = getBounds();
             boolean glyphs = GlowStyle.inkShimmer;
+            TextView body = bodyRef == null ? null : bodyRef.get();
+            slot.event("draw", (glyphs ? 1 : 0) | (canvas.isHardwareAccelerated() ? 2 : 0)
+                    | (body != null && body.getLayout() != null ? 4 : 0)
+                    | (!b.isEmpty() ? 8 : 0) | (fadeAlpha > 0.01f ? 16 : 0));
             int viewport = -1;
             if (glyphs) {
-                TextView body = bodyRef == null ? null : bodyRef.get();
-                if (body == null) return;
+                if (body == null) {
+                    slot.event("skip", 6);
+                    return;
+                }
                 viewport = canvas.save();
                 canvas.translate(body.getScrollX(), body.getScrollY());
             }
             try {
+                Consumer<Canvas> mask = glyphs ? bodyInk : null;
+                maskCalled = false;
+                slot.event("pass", mask == null ? 0 : 1);
                 renderer.drawThinking(canvas, b.left, b.top, b.right, b.bottom, density, rtl,
-                        fadeAlpha, phase, darkSurface, xiaoAiStyle, glyphs ? bodyInk : null);
+                        fadeAlpha, phase, darkSurface, xiaoAiStyle, mask);
+                // Synchronous renderer returned, NOT proof of visible pixels.
+                slot.event("result", (mask != null ? 1 : 0) | (maskCalled ? 2 : 0));
             } finally {
                 if (viewport >= 0) canvas.restoreToCount(viewport);
             }

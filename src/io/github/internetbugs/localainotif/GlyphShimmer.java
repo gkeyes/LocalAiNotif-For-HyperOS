@@ -45,13 +45,13 @@ final class GlyphShimmer {
     }
 
     /** Canvas origin is the view's viewport, not its scrolled content origin. */
-    static void drawLayout(Canvas canvas, TextView view) {
+    static boolean drawLayout(Canvas canvas, TextView view) {
         Layout layout = view.getLayout();
-        if (!hasInkLayout(view)) return;
+        if (!hasInkLayout(view)) return false;
         int left = view.getCompoundPaddingLeft(), top = view.getExtendedPaddingTop();
         int right = view.getWidth() - view.getCompoundPaddingRight();
         int bottom = view.getHeight() - view.getExtendedPaddingBottom();
-        if (right <= left || bottom <= top) return;
+        if (right <= left || bottom <= top) return false;
         int spare = Math.max(0, bottom - top - layout.getHeight());
         int gravity = view.getGravity() & Gravity.VERTICAL_GRAVITY_MASK;
         int offset = gravity == Gravity.BOTTOM ? spare : gravity == Gravity.CENTER_VERTICAL ? spare / 2 : 0;
@@ -70,6 +70,7 @@ final class GlyphShimmer {
             canvas.clipRect(left, top, right, bottom);
             canvas.translate(left - view.getScrollX(), top + offset - view.getScrollY());
             layout.draw(canvas);
+            return true; // Submitted a layout, not proof of visible pixels.
         } finally {
             paint.setColor(oldColor);
             paint.drawableState = oldState;

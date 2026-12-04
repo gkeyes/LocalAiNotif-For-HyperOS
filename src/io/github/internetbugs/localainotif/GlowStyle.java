@@ -342,6 +342,8 @@ final class GlowStyle {
         final Context receiverCtx = app;
         // Main-thread only. An older async seed must not overwrite newer setting broadcasts.
         final boolean[] received = new boolean[2]; // ink, colour
+        final InkTrace trace = new InkTrace("config");
+        trace.event("systemuiInit", inkShimmer ? 1 : 0);
         try {
             DiagnosticLog.installDumpReceiverOnce(receiverCtx, "com.android.systemui");
             IntentFilter filter = new IntentFilter(Config.ACTION_GLOW_STYLE_CHANGED);
@@ -354,6 +356,7 @@ final class GlowStyle {
                         received[0] = true;
                         inkShimmer = intent.getBooleanExtra(Config.KEY_INK_SHIMMER, false);
                     }
+                    trace.event("broadcast", (intent.hasExtra(Config.KEY_INK_SHIMMER) ? 2 : 0) | (inkShimmer ? 1 : 0));
                     String raw = intent.getStringExtra(Config.KEY_GLOW_STYLE);
                     if (raw != null) {
                         received[1] = true;
@@ -376,6 +379,7 @@ final class GlowStyle {
                         boolean oldInk = inkShimmer, oldColour = sXiaoAi;
                         if (!received[0]) inkShimmer = ink;
                         if (!received[1]) sXiaoAi = colour;
+                        trace.event("seed", (cfg.containsKey(Config.KEY_INK_SHIMMER) ? 8 : 0) | (received[0] ? 4 : 0) | (ink ? 2 : 0) | (inkShimmer ? 1 : 0));
                         if (oldInk != inkShimmer || oldColour != sXiaoAi) notifyListenersOnMain();
                     });
                 }
