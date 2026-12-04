@@ -102,6 +102,7 @@ public final class Config {
     static final String KEY_RESET_PRELOAD = "preload";
     static final String KEY_CLEAR_TRIPPED_BACKENDS = "clear_tripped_backends";
     static final String STATUS_RESTARTING = "2";
+    static final int HEXAGON_ARCH_V75 = 0x75;
     static final int MIN_AUTO_HEXAGON_ARCH = 0x79;
     static final String METHOD_REPORT_HOOK_ACTIVE = "report_hook_active";
     static final String METHOD_BEGIN_LOG_EXPORT = "begin_log_export";
@@ -167,7 +168,7 @@ public final class Config {
     }
 
     static boolean isHexagonAutoVerified(int arch) {
-        return arch >= MIN_AUTO_HEXAGON_ARCH;
+        return arch == HEXAGON_ARCH_V75 || arch >= MIN_AUTO_HEXAGON_ARCH;
     }
 
     static String formatActiveBackendLabel(String activeBackend, int hexagonArch) {

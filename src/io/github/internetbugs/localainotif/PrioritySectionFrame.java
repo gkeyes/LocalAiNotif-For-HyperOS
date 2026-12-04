@@ -19,6 +19,7 @@ import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
+import android.view.animation.AnimationUtils;
 import android.view.animation.PathInterpolator;
 import android.widget.TextView;
 
@@ -110,7 +111,7 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     // Main-thread shared registry queried by SystemUiPrioritySection hooks
     private static final Map<View, Integer> sMergedBgHeightOverrides = new IdentityHashMap<>();
     private static final Map<View, Float> sMergedBgRadii = new IdentityHashMap<>();
-    private static final Map<View, Integer> sMergedRowHeightOverrides = new IdentityHashMap<>();
+    private static final Map<View, HostRowClip> sHostRowClips = new IdentityHashMap<>();
     private static final Map<View, Float> sDockedSuperTransZOverrides = new IdentityHashMap<>();
     private static final Set<View> sSuppressedBgs = Collections.newSetFromMap(new IdentityHashMap<>());
     private static final Set<View> sForcedVisibleHostBgs = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -149,6 +150,7 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     // Optional row / background reflection handles (resolved lazily, fail-open)
     private boolean rowMetaLookupDone;
     private Method getRadiusTopMethod;
+    private Method getSwipeTranslationMethod;
     private Method getRadiusBottomMethod;
     private Method isPinnedMethod;
     private Method isGroupExpandedMethod;
@@ -185,11 +187,14 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     private final RuntimeShader perimeterShader = GlowStyle.createPriorityCardGlowShader();
 
     private final Rect hostClipRect = new Rect();
+    private final Rect stackViewportRect = new Rect();
+    private final Rect stackedGlowViewport = new Rect();
     private final RectF scratchRect = new RectF();
     private final RectF footerRect = new RectF();
     private final RectF outlineDrawRect = new RectF();
     private final RectF haloDrawRect = new RectF();
     private final Matrix shaderMatrix = new Matrix();
+    private final Matrix stackToRow = new Matrix();
 
     private final ArrayList<RowSlot> visibleSlots = new ArrayList<>(4);
     private final ArrayList<RowSlot> dockedSlots = new ArrayList<>(4);
@@ -202,7 +207,6 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     private final Set<View> knownRows = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<View> ownedSuppressedBgs = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<View, View> ownedSuppressedBgOwners = new IdentityHashMap<>();
-    private final Set<ViewGroup> clipDisabledRows = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<View> ownedDockedZViews = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<View> ownedNonHostDockedRows = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<View> clippedChildrenContainers = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -214,6 +218,11 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     private final RectF mergedRimBounds = new RectF();
     private final Path mergedPath = new Path();
     private final Path mergedRimPath = new Path();
+    private final Path stackViewportPath = new Path();
+    private final Path exposedStackedPath = new Path();
+    private final Path stackedCover = new Path();
+    private final Path localStackedCover = new Path();
+    private final Path changedStackedCover = new Path();
     private float mergedTopRadius;
     private float mergedBotRadius;
     private float mergedAlpha;
@@ -230,13 +239,19 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     private int activeHostMergedHeightPx = -1;
     private int activeHostBgWidthPx = -1;
     private int activeHostBgOrigBottom = -1;
+    private boolean activeHostClipChildren;
+    private boolean activeHostClipToPadding;
     private View lastTailFooterReserveRow;
     private float lastTailFooterReservePx;
+    private float lockscreenStackingBottom = Float.NaN;
 
     private final float density;
     private ViewGroup stack;
+    private Field stackAmbientState;
+    private Method ambientIsOnKeyguard;
     private boolean stackOrigClipChildren = true;
     private ViewTreeObserver observer;
+    private long lastPreDrawFrameTimeMs = Long.MIN_VALUE;
     private List<View> rows = List.of();
 
     private int alpha;
@@ -317,8 +332,16 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     }
 
     static Integer mergedRowHeightOverrideFor(Object rowView) {
-        return rowView instanceof View v ? sMergedRowHeightOverrides.get(v) : null;
+        HostRowClip clip = sHostRowClips.get(rowView);
+        return clip == null ? null : clip.backdropBottom();
     }
+
+    static int hostContentBottomFor(Object row, Object child) {
+        HostRowClip clip = sHostRowClips.get(row);
+        return clip == null || child == clip.backdrop() ? 0 : clip.contentBottom();
+    }
+
+    private record HostRowClip(View backdrop, int backdropBottom, int contentBottom) {}
 
     static Float dockedSuperTransZOverrideFor(Object view) {
         return view instanceof View v ? sDockedSuperTransZOverrides.get(v) : null;
@@ -502,6 +525,9 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
 
     void attach(ViewGroup parent) {
         stack = parent;
+        stackAmbientState = ModuleMain.findField(parent.getClass(), "mAmbientState");
+        ambientIsOnKeyguard = stackAmbientState == null ? null
+                : ModuleMain.findMethod(stackAmbientState.getType(), "isOnKeyguard");
         stackOrigClipChildren = parent.getClipChildren();
         parent.setClipChildren(false);
         observer = parent.getViewTreeObserver();
@@ -516,6 +542,7 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         ViewGroup previous = stack;
         if (observer != null && observer.isAlive()) observer.removeOnPreDrawListener(this);
         observer = null;
+        lastPreDrawFrameTimeMs = Long.MIN_VALUE;
         stack = null;
         if (previous != null) previous.setClipChildren(stackOrigClipChildren);
         releaseSlots();
@@ -530,6 +557,7 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         appearanceRetryPending = false;
         lastTailFooterReserveRow = null;
         lastTailFooterReservePx = 0f;
+        lockscreenStackingBottom = Float.NaN;
         if (previous != null) previous.invalidate();
         return previous;
     }
@@ -542,6 +570,21 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
 
     boolean isPriorityRow(Object child) {
         return child instanceof View v && rowMembership.contains(v);
+    }
+
+    float firstVisiblePriorityTop() {
+        float top = Float.POSITIVE_INFINITY;
+        for (View row : rows) {
+            if (row == null || isPinnedRow(row)) continue;
+            try {
+                if (getDrawnAlpha(row) > 0f && getVisibleBounds(row, scratchRect, true)) {
+                    top = Math.min(top, scratchRect.top);
+                }
+            } catch (ReflectiveOperationException ignored) {
+                break;
+            }
+        }
+        return top;
     }
 
     boolean shouldUnifyGroupStacking(Object candidate) {
@@ -672,11 +715,69 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         }
     }
 
+    void recordStackingBottom(float bottom) {
+        lockscreenStackingBottom = bottom;
+    }
+
+    private boolean isOnKeyguard() {
+        if (ambientIsOnKeyguard == null) return false;
+        try {
+            Object ambient = stackAmbientState.get(stack);
+            return ambient != null && Boolean.TRUE.equals(ambientIsOnKeyguard.invoke(ambient));
+        } catch (ReflectiveOperationException ignored) {
+            return false;
+        }
+    }
+
+    private boolean footerFitsBelow(RowSlot tail, float left, float right, float footerTop)
+            throws ReflectiveOperationException {
+        float footerHeight = footerRect.height();
+        float footerBottom = footerTop + footerHeight;
+        // A peeking row can occupy the footer's space even when the viewport has room.
+        for (RowSlot slot : stackedSlots) {
+            if (slot.bounds.intersects(left, footerTop, right, footerBottom)) {
+                return false;
+            }
+        }
+
+        int nativeBottomClip = getRowExtClipBottomAmount(tail.row);
+        boolean onKeyguard = isOnKeyguard();
+        if (!onKeyguard && nativeBottomClip <= 0) return true;
+        if (!stack.getLocalVisibleRect(stackViewportRect) || footerTop < stackViewportRect.top) return false;
+
+        // Match the Footer's rendered scale and skip a partially clipped label.
+        scratchRect.set(0f, 0f, footer.getWidth(), footer.getHeight());
+        footer.getMatrix().mapRect(scratchRect);
+        if (footerHeight + 0.5f < scratchRect.height()) return false;
+
+        float bottom = stackViewportRect.bottom;
+        if (onKeyguard && Float.isFinite(lockscreenStackingBottom)) {
+            bottom = Math.min(bottom, lockscreenStackingBottom);
+        } else if (nativeBottomClip > 0) {
+            float reserve = tail.row == lastTailFooterReserveRow ? lastTailFooterReservePx : 0f;
+            bottom = Math.min(bottom, tail.bounds.bottom + reserve * Math.max(0f, tail.scaleY));
+        }
+        if (footerBottom > bottom + 0.5f) return false;
+
+        if (onKeyguard && backgroundNormalField != null) {
+            // During keyguard scrolling, ordinary rows can reach the footer before it moves.
+            Class<?> notificationRow = backgroundNormalField.getDeclaringClass();
+            for (int i = stack.indexOfChild(footer) + 1; i < stack.getChildCount(); i++) {
+                View child = stack.getChildAt(i);
+                if (notificationRow.isInstance(child) && getVisibleBounds(child, scratchRect, true)
+                        && getDrawnAlpha(child) > 0f
+                        && scratchRect.intersects(left, footerTop, right, footerBottom - 0.5f)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     /**
-     * Returns the vertical offset (equal to the unclipped shared Priority Footer height) that must
-     * be subtracted from {@code yTranslation} when HyperOS computes Lockscreen card stacking for
-     * any card positioned after the leading priority row, so peeking stacked cards sit cleanly
-     * below the Priority Footer instead of colliding behind/on top of it.
+     * Compensates for the footer height included in the layout Y of subsequent notifications.
+     * Priority rows precede the footer. Using their last rendered stacking state to decide
+     * this offset feeds the result back into the next frame's stacking calculation.
      */
     float lockscreenStackingOffsetFor(Object candidate) {
         if (!(candidate instanceof View v) || stack == null || rows.isEmpty()
@@ -684,56 +785,31 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
                 || footer.getVisibility() != View.VISIBLE) {
             return 0f;
         }
-        if (v == footer || isChildOfPriorityGroup(v)) return 0f;
-
-        View leading = null;
-        for (int i = 0; i < rows.size(); i++) {
-            View r = rows.get(i);
-            if (r != null && r.getParent() == stack && r.getVisibility() == View.VISIBLE && !isPinnedRow(r)) {
-                leading = r;
-                break;
-            }
-        }
-        if (leading == null) return 0f;
-
-        // Walk up to the direct child of NSSL (covers both top-level rows and expanded ordinary group children)
+        // A child notification shares its top-level group's layout position.
         View topLevel = v;
         while (topLevel.getParent() instanceof View parentView && parentView != stack) {
             topLevel = parentView;
         }
-        if (topLevel.getParent() != stack || topLevel == leading || topLevel == footer) {
+        if (topLevel.getParent() != stack || topLevel == footer || rowMembership.contains(topLevel)) {
             return 0f;
         }
 
         int footerIdx = stack.indexOfChild(footer);
         int candIdx = stack.indexOfChild(topLevel);
-        if (candIdx < 0) return 0f;
-
-        boolean inStackedSlots = false;
-        for (int i = 0; i < stackedSlots.size(); i++) {
-            if (stackedSlots.get(i).row == topLevel) {
-                inStackedSlots = true;
-                break;
-            }
-        }
-        // Only offset views positioned below the shared Footer (ordinary notifications)
-        // or priority rows actively stacked behind the front card on Lockscreen.
-        // Never shift docked multi-app priority rows above the Footer.
-        if (!inStackedSlots && (footerIdx < 0 || candIdx <= footerIdx)) {
+        if (footerIdx < 0 || candIdx <= footerIdx) {
             return 0f;
         }
 
         float fh = currentFooterHeightPx();
         View tailDocked = findTailDockedPriorityRow();
-        if (tailDocked != null) {
-            int extClip = getRowExtClipBottomAmount(tailDocked);
-            if (extClip > 0) {
-                float appliedReserve = (tailDocked == lastTailFooterReserveRow)
-                        ? lastTailFooterReservePx : 0f;
-                float sy = invokeFloatGetter(sGetViewSuperScaleYMethod, tailDocked, tailDocked.getScaleY());
-                float scaledReserve = appliedReserve * (sy > 0.05f ? sy : 1f);
-                return Math.max(0f, fh - scaledReserve);
-            }
+        if (tailDocked == null) return 0f;
+        int extClip = getRowExtClipBottomAmount(tailDocked);
+        if (extClip > 0) {
+            float appliedReserve = (tailDocked == lastTailFooterReserveRow)
+                    ? lastTailFooterReservePx : 0f;
+            float sy = invokeFloatGetter(sGetViewSuperScaleYMethod, tailDocked, tailDocked.getScaleY());
+            float scaledReserve = appliedReserve * (sy > 0.05f ? sy : 1f);
+            return Math.max(0f, fh - scaledReserve);
         }
         return fh;
     }
@@ -769,6 +845,20 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
 
     @Override
     public boolean onPreDraw() {
+        lastPreDrawFrameTimeMs = AnimationUtils.currentAnimationTimeMillis();
+        syncFrame();
+        return true;
+    }
+
+    void afterNativeChildrenUpdate() {
+        // HyperOS can apply its child states in another pre-draw listener.
+        // If it ran after ours, refresh before the stack records its display list.
+        if (lastPreDrawFrameTimeMs == AnimationUtils.currentAnimationTimeMillis()) {
+            syncFrame();
+        }
+    }
+
+    private void syncFrame() {
         int previousAlpha = alpha;
         float previousFooterOffsetX = footerOffsetX;
         float previousFooterOffsetY = footerOffsetY;
@@ -826,17 +916,18 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
                 || geometryChanged;
 
         if (stack != null && changed) {
-            if ((previousAlpha == 0) != (nextAlpha == 0)) {
-                footer.setImportantForAccessibility(nextAlpha == 0
-                        ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                        : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            boolean footerVisible = nextAlpha > 0 && mergedVisible && footerDrawnVisible;
+            boolean footerWasVisible = previousAlpha > 0 && previousMergedVisible && previousFooterVisible;
+            if (footerVisible != footerWasVisible) {
+                footer.setImportantForAccessibility(footerVisible
+                        ? View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                        : View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
             }
             alpha = nextAlpha;
             stack.invalidate();
         } else {
             alpha = nextAlpha;
         }
-        return true;
     }
 
     private void clearFrameVisuals() {
@@ -850,6 +941,7 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         footerDrawAlpha = 0f;
         lastTailFooterReserveRow = null;
         lastTailFooterReservePx = 0f;
+        lockscreenStackingBottom = Float.NaN;
     }
 
     private int updateLayoutState() throws ReflectiveOperationException {
@@ -873,10 +965,9 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
             View row = rows.get(i);
             if (row == null || isPinnedRow(row)) continue;
             float rowAlpha = getDrawnAlpha(row);
-            if (rowAlpha < 0.06f) continue;
+            // Native rows are already drawable at the beginning of their fade-in.
+            if (rowAlpha <= 0f) continue;
             if (!getVisibleBounds(row, scratchRect, true)) continue;
-            if (scratchRect.width() < row.getWidth() * 0.65f) continue;
-            if (scratchRect.height() < 12f * density) continue;
 
             ensureRowMetaLookup(row);
             if (visibleCount == visibleSlots.size()) visibleSlots.add(acquireSlot());
@@ -887,13 +978,17 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
             boolean prevSwiping = slot.swiping;
             boolean prevStacked = slot.stackedBehind;
 
+            if (slot.row != row) clearStackedContentClip(slot);
             slot.row = row;
             slot.alpha = rowAlpha;
             slot.translationX = invokeFloatGetter(sGetViewSuperTranslationXMethod, row, row.getTranslationX());
             slot.scaleX = invokeFloatGetter(sGetViewSuperScaleXMethod, row, row.getScaleX());
             slot.scaleY = invokeFloatGetter(sGetViewSuperScaleYMethod, row, row.getScaleY());
             resolveCardRadii(row, slot);
-            slot.swiping = Math.abs(slot.translationX) > swipeThreshPx;
+            // The rendered X also includes HyperOS panel entry motion. Read the same
+            // swipe translation that NotificationSwipeHelper uses.
+            float swipeTranslation = invokeFloatGetter(getSwipeTranslationMethod, row, row.getTranslationX());
+            slot.swiping = Math.abs(swipeTranslation) > swipeThreshPx;
             slot.expandedGroup = isExpandedGroupRow(row);
 
             if (!slot.bounds.equals(scratchRect) || prevTopR != slot.topRadius
@@ -962,7 +1057,8 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
             restoreAllManagedBackgrounds();
             footerDrawnVisible = false;
             mergedVisible = false;
-            return Math.round(255f * maxRowAlpha);
+            updateStackedVisibility();
+            return Math.max(1, Math.round(255f * maxRowAlpha));
         }
 
         // Compute unified merged card bounding box: [firstDocked.top .. lastDocked.bottom + footerH]
@@ -984,23 +1080,22 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
             minDockedAlpha = Math.min(minDockedAlpha, s.alpha);
         }
 
-        // Position PriorityFooterView precisely at the bottom of the merged card (if visible)
-        float cardBottom;
-        if (footerHasBounds && footerNativeAlpha > 0.02f) {
-            float footerH = footerRect.height();
-            float targetFooterTop = dockedRowsBottom;
-            if (stackedSlots.isEmpty() && !detachedSlots.isEmpty()) {
-                // Keep merged card reaching footer's natural top when a lower row is swiping out
-                for (int i = 0; i < detachedSlots.size(); i++) {
-                    float db = detachedSlots.get(i).bounds.bottom;
-                    if (db > targetFooterTop) targetFooterTop = db;
-                }
+        float targetFooterTop = dockedRowsBottom;
+        if (stackedSlots.isEmpty()) {
+            // Keep the Footer below a lower row while that row is swiping out.
+            for (int i = 0; i < detachedSlots.size(); i++) {
+                targetFooterTop = Math.max(targetFooterTop, detachedSlots.get(i).bounds.bottom);
             }
+        }
+
+        float cardBottom;
+        if (footerHasBounds && footerNativeAlpha > 0.02f
+                && footerFitsBelow(lastDocked, cardLeft, cardRight, targetFooterTop)) {
             footerOffsetY = targetFooterTop - footerRect.top;
             footerOffsetX = (singlePriorityCard && firstDocked.swiping) ? firstDocked.translationX : 0f;
             footerDrawAlpha = Math.min(1f, minDockedAlpha / Math.max(0.01f, footerNativeAlpha));
             footerDrawnVisible = footerDrawAlpha > 0.02f;
-            cardBottom = targetFooterTop + footerH;
+            cardBottom = targetFooterTop + footerRect.height();
             mergedAlpha = Math.min(footerNativeAlpha, minDockedAlpha);
         } else {
             // Footer scrolled off-screen or momentarily clipped: keep docked priority rows unified
@@ -1035,13 +1130,79 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         }
         mergedVisible = mergedBounds.width() > 24f * density && mergedBounds.height() > 24f * density;
 
-        // Synchronize HyperOS native unified glass/blur NotificationBackgroundView
-        syncManagedNativeBackgrounds(firstDocked, cardBottom);
+        if (mergedVisible && (footerDrawnVisible || dockedSlots.size() > 1 || firstDocked.expandedGroup)) {
+            syncManagedNativeBackgrounds(firstDocked, cardBottom);
+            buildInternalDividers(cardLeft, cardRight);
+        } else {
+            restoreAllManagedBackgrounds();
+        }
+        updateStackedVisibility();
 
-        // Compute internal hairline dividers between docked rows (and expanded group children)
-        buildInternalDividers(cardLeft, cardRight);
+        return Math.max(1, Math.round(255f * Math.max(mergedAlpha, maxRowAlpha)));
+    }
 
-        return Math.round(255f * Math.max(mergedAlpha, maxRowAlpha));
+    private void updateStackedVisibility() {
+        for (RowSlot slot : visibleSlots) {
+            if (!slot.stackedBehind) clearStackedContentClip(slot);
+        }
+        if (stackedSlots.isEmpty()) return;
+        if (!stack.getLocalVisibleRect(stackViewportRect)) stackViewportRect.setEmpty();
+        if (!stackedGlowViewport.equals(stackViewportRect)) {
+            stackedGlowViewport.set(stackViewportRect);
+            geometryChanged = true;
+        }
+        stackViewportPath.rewind();
+        if (!stackViewportRect.isEmpty()) {
+            stackViewportPath.addRect(stackViewportRect.left, stackViewportRect.top,
+                    stackViewportRect.right, stackViewportRect.bottom, Path.Direction.CW);
+        }
+        for (int i = 0; i < stackedSlots.size(); i++) {
+            RowSlot slot = stackedSlots.get(i);
+            stackedCover.rewind();
+            if (mergedVisible && RectF.intersects(slot.bounds, mergedBounds)) {
+                stackedCover.set(mergedPath);
+            }
+            for (int j = 0; j < i; j++) {
+                RowSlot front = stackedSlots.get(j);
+                if (RectF.intersects(slot.bounds, front.bounds)) {
+                    stackedCover.op(front.path, Path.Op.UNION);
+                }
+            }
+            updateStackedContentClip(slot);
+
+            exposedStackedPath.rewind();
+            exposedStackedPath.op(slot.path, stackViewportPath, Path.Op.INTERSECT);
+            exposedStackedPath.op(stackedCover, Path.Op.DIFFERENCE);
+            boolean visible = !exposedStackedPath.isEmpty();
+            if (slot.glowVisible != visible) geometryChanged = true;
+            slot.glowVisible = visible;
+        }
+    }
+
+    private void updateStackedContentClip(RowSlot slot) {
+        View row = slot.row;
+        if (stackedCover.isEmpty() || !row.getMatrix().invert(stackToRow)) {
+            clearStackedContentClip(slot);
+            return;
+        }
+        // Map the front cards into the row's drawing coordinates. Clip only the
+        // content, so HyperOS can record and composite the glass backdrop normally.
+        stackToRow.preTranslate(row.getScrollX() - row.getLeft(), row.getScrollY() - row.getTop());
+        stackedCover.transform(stackToRow, localStackedCover);
+        changedStackedCover.rewind();
+        if (slot.contentOcclusion.isEmpty()
+                || !changedStackedCover.op(slot.contentOcclusion, localStackedCover, Path.Op.XOR)
+                || !changedStackedCover.isEmpty()) {
+            slot.contentOcclusion.set(localStackedCover);
+            row.invalidate();
+        }
+    }
+
+    private static void clearStackedContentClip(RowSlot slot) {
+        if (!slot.contentOcclusion.isEmpty()) {
+            slot.contentOcclusion.rewind();
+            if (slot.row != null) slot.row.invalidate();
+        }
     }
 
     private void rebuildMergedGeometry() {
@@ -1084,9 +1245,11 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         // Compute local unscaled height required for hostBg to reach mergedCardBottom seamlessly
         float scaleY = hostSlot.scaleY > 0.05f ? hostSlot.scaleY : 1f;
         int hostClipTop = 0;
+        int hostContentBottom = 0;
         try {
             hostClipTop = Math.max(0, Math.max((int) getClipTopAmount.invoke(hostRow),
                     (int) getTopOverlap.invoke(hostRow)));
+            hostContentBottom = hostClipTop + (int) getClipHeight.invoke(hostRow);
         } catch (Throwable ignored) {}
         int targetHeightPx = Math.max(1, Math.round((mergedCardBottom - hostSlot.bounds.top) / scaleY) + hostClipTop);
         int bgWidth = hostBg.getWidth();
@@ -1128,13 +1291,6 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
             releaseActiveHostBackdrop();
         }
 
-        // Ensure hostRow does not clip its extended child mBackgroundNormal
-        if (hostRow instanceof ViewGroup vg) {
-            clipDisabledRows.add(vg);
-            if (vg.getClipChildren()) vg.setClipChildren(false);
-            if (vg.getClipToPadding()) vg.setClipToPadding(false);
-        }
-
         // Make sure hostBg is visible, full alpha, unscaled, and pinned to top=0
         // (even when hostRow is an expanding/expanded MIUI group whose native animator
         // tries to hide or shift mBackgroundNormal down via PropertiesFrameLayout!)
@@ -1168,10 +1324,25 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
             activeHostRow = hostRow;
             activeHostBg = hostBg;
             activeHostBgOrigBottom = hostBg.getBottom();
+            if (hostRow instanceof ViewGroup vg) {
+                activeHostClipChildren = vg.getClipChildren();
+                activeHostClipToPadding = vg.getClipToPadding();
+            }
+        }
+        if (hostRow instanceof ViewGroup vg) {
+            if (vg.getClipChildren()) vg.setClipChildren(false);
+            if (vg.getClipToPadding()) vg.setClipToPadding(false);
         }
         sMergedBgHeightOverrides.put(hostBg, targetHeightPx);
         sMergedBgRadii.put(hostBg, Math.max(mergedTopRadius, mergedBotRadius));
-        sMergedRowHeightOverrides.put(hostRow, targetHeightPx);
+        // The backdrop alone uses the extended row clip. Keep content inside the native row.
+        int contentClip = targetHeightPx > hostContentBottom ? hostContentBottom : 0;
+        HostRowClip current = sHostRowClips.get(hostRow);
+        if (current == null || current.backdrop() != hostBg || current.backdropBottom() != targetHeightPx
+                || current.contentBottom() != contentClip) {
+            sHostRowClips.put(hostRow, new HostRowClip(hostBg, targetHeightPx, contentClip));
+            hostRow.invalidate();
+        }
 
         // Expand hostRow's clipBounds (set by ExpandableView.updateClipping) so the extended
         // native Liquid Glass / Blur background flows seamlessly across docked rows and Footer
@@ -1453,7 +1624,8 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         activeHostBgOrigBottom = -1;
 
         if (oldRow != null) {
-            sMergedRowHeightOverrides.remove(oldRow);
+            sHostRowClips.remove(oldRow);
+            oldRow.invalidate();
         }
         if (oldBg != null) {
             sMergedBgHeightOverrides.remove(oldBg);
@@ -1481,8 +1653,9 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
             }
             oldRow.invalidateOutline();
         }
-        if (oldRow instanceof ViewGroup vg && clipDisabledRows.remove(vg)) {
-            vg.setClipChildren(true);
+        if (oldRow instanceof ViewGroup vg) {
+            vg.setClipChildren(activeHostClipChildren);
+            vg.setClipToPadding(activeHostClipToPadding);
         }
     }
 
@@ -1497,12 +1670,6 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
             }
             ownedSuppressedBgs.clear();
             ownedSuppressedBgOwners.clear();
-        }
-        if (!clipDisabledRows.isEmpty()) {
-            for (ViewGroup vg : clipDisabledRows) {
-                vg.setClipChildren(true);
-            }
-            clipDisabledRows.clear();
         }
     }
 
@@ -1793,9 +1960,14 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
 
     private void ensureRowMetaLookup(View row) {
         if (rowMetaLookupDone || row == null) return;
-        rowMetaLookupDone = true;
         Class<?> cls = row.getClass();
+        // The stack also measures section headers. Only a notification row can initialize this cache.
+        Field rowBackground = ModuleMain.findField(cls, "mBackgroundNormal");
+        if (rowBackground == null) return;
+        rowMetaLookupDone = true;
+        backgroundNormalField = rowBackground;
         getRadiusTopMethod = ModuleMain.findMethod(cls, "getCurrentBackgroundRadiusTop");
+        getSwipeTranslationMethod = ModuleMain.findMethod(cls, "getTranslation");
         getRadiusBottomMethod = ModuleMain.findMethod(cls, "getCurrentBackgroundRadiusBottom");
         isPinnedMethod = ModuleMain.findMethod(cls, "isPinned");
         isGroupExpandedMethod = ModuleMain.findMethod(cls, "isGroupExpanded");
@@ -1827,7 +1999,6 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
                 }
             } catch (Throwable ignored) {}
         }
-        backgroundNormalField = ModuleMain.findField(cls, "mBackgroundNormal");
         sBackgroundNormalField = backgroundNormalField;
         sIsSummaryWithChildrenMethod = isSummaryWithChildrenMethod;
         sGetAttachedChildrenMethod = getAttachedChildrenMethod;
@@ -1978,7 +2149,7 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         return (float) getSuperAlpha.invoke(view) * (float) getSuperTransitionAlpha.invoke(view);
     }
 
-    private boolean getVisibleBounds(View child, RectF result, boolean useCardInset)
+    private boolean getVisibleBounds(View child, RectF result, boolean notificationRow)
             throws ReflectiveOperationException {
         if (child == null || child.getParent() != stack || child.getVisibility() != View.VISIBLE
                 || child.getAlpha() <= 0f || child.getWidth() <= 0) return false;
@@ -1988,7 +2159,7 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
                 (int) getTopOverlap.invoke(child)));
         float left = 0f;
         float right = child.getWidth();
-        if (useCardInset && backgroundNormalField != null) {
+        if (notificationRow && backgroundNormalField != null) {
             try {
                 Object bgObj = backgroundNormalField.get(child);
                 if (bgObj instanceof View bg && bg.getParent() == child
@@ -2069,12 +2240,19 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         return alpha > 0 && footerDrawnVisible && mergedVisible;
     }
 
-    float footerOffsetX() {
-        return footerOffsetX;
+    void positionFooter(Canvas canvas) {
+        canvas.clipRect(mergedBounds);
+        canvas.translate(footerOffsetX, footerOffsetY);
     }
 
-    float footerOffsetY() {
-        return footerOffsetY;
+    Path stackedContentOcclusion(View row, Object child) {
+        for (RowSlot slot : stackedSlots) {
+            if (slot.row != row || slot.contentOcclusion.isEmpty()) continue;
+            boolean background = (sNbvClass != null && sNbvClass.isInstance(child))
+                    || child == getRowBackground(row);
+            return background ? null : slot.contentOcclusion;
+        }
+        return null;
     }
 
     /**
@@ -2084,6 +2262,8 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
      */
     void drawBackground(Canvas canvas) {
         if (alpha <= 0) return;
+
+        drawStackedGlows(canvas, false);
 
         // 1. Unified merged card outer halo (behind front merged card)
         if (mergedVisible && mergedAlpha > 0.02f) {
@@ -2112,6 +2292,8 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     void drawOutline(Canvas canvas) {
         if (alpha <= 0) return;
 
+        drawStackedGlows(canvas, true);
+
         // 1. Crisp internal hairline dividers between docked priority rows
         if (mergedVisible && !internalDividers.isEmpty()) {
             int baseColor = darkAppearance ? 0x36FFFFFF : 0x1E000000;
@@ -2138,6 +2320,30 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
             if (slot.alpha <= 0.02f) continue;
             drawPerimeterRim(canvas, slot.bounds, slot.rimPath,
                     slot.topRadius, slot.botRadius, slot.alpha, (i + 1) * 20f);
+        }
+    }
+
+    private void drawStackedGlows(Canvas canvas, boolean rim) {
+        for (int i = stackedSlots.size() - 1; i >= 0; i--) {
+            RowSlot slot = stackedSlots.get(i);
+            if (!slot.glowVisible) continue;
+            int saved = canvas.save();
+            canvas.clipRect(stackedGlowViewport);
+            if (mergedVisible) canvas.clipOutPath(mergedPath);
+            for (int j = 0; j < i; j++) {
+                canvas.clipOutPath(stackedSlots.get(j).path);
+            }
+            if (rim) {
+                drawPerimeterRim(canvas, slot.bounds, slot.rimPath,
+                        slot.topRadius, slot.botRadius, slot.alpha, 0f);
+            } else {
+                haloDrawRect.set(slot.bounds);
+                float pad = (darkAppearance ? 12f : 8.5f) * density + 1f;
+                haloDrawRect.inset(-pad, -pad);
+                drawPerimeterHalo(canvas, slot.bounds, haloDrawRect, slot.path,
+                        slot.topRadius, slot.botRadius, slot.alpha, 0f);
+            }
+            canvas.restoreToCount(saved);
         }
     }
 
@@ -2264,6 +2470,7 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
     private void trimSlots(int count) {
         for (int i = visibleSlots.size() - 1; i >= count; i--) {
             RowSlot slot = visibleSlots.remove(i);
+            clearStackedContentClip(slot);
             slot.row = null;
             if (slotPool.size() < 8) {
                 slotPool.add(slot);
@@ -2279,6 +2486,7 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         final RectF rimBounds = new RectF();
         final Path path = new Path();
         final Path rimPath = new Path();
+        final Path contentOcclusion = new Path();
         float alpha;
         float topRadius;
         float botRadius;
@@ -2288,6 +2496,7 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         boolean swiping;
         boolean stackedBehind;
         boolean expandedGroup;
+        boolean glowVisible;
 
         void rebuildGeometry(float density) {
             HyperSettingsUi.buildSquirclePath(bounds, topRadius, botRadius, path);

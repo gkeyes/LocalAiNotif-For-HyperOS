@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep obsidian-graphite base gradient (clean separation even on pure #000000 OLED) -->
+    <path android:pathData="M0,0H108V108H0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="16"
+                android:startY="12"
+                android:endX="92"
+                android:endY="96">
+                <item android:offset="0" android:color="#FF1E212C" />
+                <item android:offset="0.48" android:color="#FF11131C" />
+                <item android:offset="1" android:color="#FF08090F" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Focused Super XiaoAi top-left lavender-violet aura behind card -->
+    <path android:pathData="M0,0H108V108H0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="34"
+                android:centerY="38"
+                android:gradientRadius="32">
+                <item android:offset="0" android:color="#2EB86BFF" />
+                <item android:offset="0.55" android:color="#0DB86BFF" />
+                <item android:offset="1" android:color="#00B86BFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Focused Super XiaoAi top-right rose-pink radiance behind AI orb -->
+    <path android:pathData="M0,0H108V108H0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="72"
+                android:centerY="39.5"
+                android:gradientRadius="30">
+                <item android:offset="0" android:color="#4DFF408A" />
+                <item android:offset="0.5" android:color="#1AFF9238" />
+                <item android:offset="1" android:color="#00FF408A" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Focused Super XiaoAi bottom-left electric cobalt-blue underglow -->
+    <path android:pathData="M0,0H108V108H0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="34"
+                android:centerY="68"
+                android:gradientRadius="32">
+                <item android:offset="0" android:color="#333694FF" />
+                <item android:offset="0.55" android:color="#0E3694FF" />
+                <item android:offset="1" android:color="#003694FF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Focused Super XiaoAi bottom-right warm tangerine glow hugging card corner -->
+    <path android:pathData="M0,0H108V108H0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="68"
+                android:centerY="66"
+                android:gradientRadius="26">
+                <item android:offset="0" android:color="#29FF9238" />
+                <item android:offset="0.55" android:color="#0AFF9238" />
+                <item android:offset="1" android:color="#00FF9238" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Crisp subtle cool-white upper-left obsidian glass highlight -->
+    <path android:pathData="M0,0H108V108H0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="32"
+                android:centerY="16"
+                android:gradientRadius="42">
+                <item android:offset="0" android:color="#14FFFFFF" />
+                <item android:offset="1" android:color="#00FFFFFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

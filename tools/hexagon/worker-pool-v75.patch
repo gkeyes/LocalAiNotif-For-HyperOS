@@ -1,0 +1,26 @@
+--- worker_pool.cc
++++ worker_pool_v75.cc
+@@ -124,19 +124,22 @@
+       count = threads.max_hthreads;
+     }
+   }
+-  g_max_num_workers = mnn_worker_clamp_count(count);
++  // Leave hardware threads available for the FastRPC caller and HMX queue.
++  constexpr unsigned int v75_worker_limit = 4;
++  g_max_num_workers = mnn_worker_clamp_count(count > v75_worker_limit ? v75_worker_limit : count);
+ 
+   if (worker_pool_init(&g_default_pool) != AEE_SUCCESS) {
+     // The stacks are one malloc for all workers. Retry at half size before degrading to one worker:
+     // a tight DSP heap should cost a little attention stack headroom, not every worker.
+     FARF(ERROR, "MNN worker pool init failed with %d KB stacks, retrying at half",
+          MNN_WORKER_DEFAULT_STACK_SIZE / 1024);
+     if (worker_pool_init_with_stack_size(&g_default_pool, MNN_WORKER_DEFAULT_STACK_SIZE / 2) != AEE_SUCCESS) {
+       FARF(ERROR, "MNN worker pool init failed");
+       g_default_pool    = NULL;
+       g_max_num_workers = 1;
+     }
+   }
++  FARF(ALWAYS, "LocalAiNotif v75 DSP workers: detected=%u active=%u", count, g_max_num_workers);
+ }
+ 
+ void worker_pool_global_deinit(void) {

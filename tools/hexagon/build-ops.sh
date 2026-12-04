@@ -31,7 +31,12 @@ for arch in "$@"; do
         exit 1
     }
     build_dir="$build_root/$arch"
+    cmake_args=()
+    if [[ "$arch" == v75 ]]; then
+        cmake_args+=("-DCMAKE_PROJECT_INCLUDE=$script_dir/WorkerPoolV75.cmake")
+    fi
     cmake -S "$ops" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release \
+        "${cmake_args[@]}" \
         -DCMAKE_TOOLCHAIN_FILE="$HEXAGON_SDK_ROOT/build/cmake/hexagon_toolchain.cmake" \
         -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" -DDSP_ARCH="$arch" -DDSP_VERSION="$arch" \
         -DOS_TYPE=DSP -DDSP_TYPE=cdsp "-DPREBUILT_LIB_DIR=hexagon_ReleaseG_toolv${tools_version%%.*}_$arch" \

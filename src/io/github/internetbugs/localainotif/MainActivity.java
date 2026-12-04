@@ -906,7 +906,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                 : "Hexagon NPU";
         String hexDesc;
         if (hexExperimental) {
-            hexDesc = "手动启用高通 NPU 加速（骁龙 8 Gen 2 / 8 Gen 3 实验性支持，超时自动回退）";
+            hexDesc = "手动启用高通 NPU 加速（实验性支持，异常或超时自动回退）";
         } else if (hexSupported) {
             hexDesc = "优先使用高通 NPU 加速，异常或超时自动回退";
         } else {

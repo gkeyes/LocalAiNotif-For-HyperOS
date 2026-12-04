@@ -28,7 +28,7 @@ import java.util.concurrent.TimeoutException;
  *
  * All JNI calls execute on a dedicated single thread with bounded timeouts so a hung FastRPC
  * cDSP call or GPU driver ioctl never blocks Binder threads forever. In "auto" mode on qualifying
- * Hexagon NPUs (>= v79 with bundled skel), transient load/generate failures retry NPU in-place
+ * Hexagon NPUs (v75 or >= v79 with bundled skel), transient load/generate failures retry NPU in-place
  * first, and repeated timeouts enter a bounded timed cooldown instead of a permanent ban so
  * InferenceProvider can automatically upgrade back to Hexagon NPU.
  */
@@ -37,8 +37,7 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
 
     /**
      * Minimum Hexagon architecture enabled automatically in "auto" mode.
-     * Upstream MNN gates its tested vrmpy decode path at >= v79 (0x79, Snapdragon 8 Elite+);
-     * older v73 / v75 hit an unverified HMX/DMA decode path that hangs FastRPC on SM8650.
+     * v75 is also eligible through its HVX compatibility build.
      */
     static final int MIN_AUTO_HEXAGON_ARCH = Config.MIN_AUTO_HEXAGON_ARCH;
 
@@ -57,6 +56,8 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
 
     private static final String PREF_TRIPPED_PREFIX = "tripped_backend_ver_";
     private static final String PREF_TRIPPED_REASON_PREFIX = "tripped_backend_reason_";
+    private static final String PREF_HEXAGON_INVALID_OUTPUT_APK = "hexagon_invalid_output_apk";
+    private static final String TRIPPED_REASON_INVALID_OUTPUT = "invalid_output";
     private static final String PREF_PROBE_CRASH_PREFIX = "probe_crash_";
     private static final String PREF_PROBE_OK_PREFIX = "probe_ok_";
     private static final String PREF_GEN_TIMEOUT_PREFIX = "gen_timeout_count_";
@@ -280,7 +281,7 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
         if (!hasHexagonSkel(context, arch) || !isHexagonAutoVerified(arch)) {
             return false;
         }
-        return !isHexagonExhaustedForAutoBoot(context);
+        return remainingAutoNpuCooldownMs(context) >= 0L;
     }
 
     boolean consumeDemotedFromHexagon() {
@@ -302,12 +303,19 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
             boolean hardwareAccel = isHexagon || Config.BACKEND_VULKAN.equals(backend);
             boolean npuBody = mNpuBody && isHexagon;
             String probeKey = npuBody ? mModelKey + "_body" : mModelKey;
+            int hexagonArch = isHexagon && mContext != null ? detectHexagonArch(mContext) : 0;
+            boolean verifyProbeOutput = hexagonArch == Config.HEXAGON_ARCH_V75
+                    || (npuBody && mContext != null && !isHexagonAutoVerified(hexagonArch));
+            if (verifyProbeOutput) {
+                // A same-version APK may contain a different DSP kernel.
+                probeKey += "_output_v3_" + Integer.toHexString(mContext.getApplicationInfo().sourceDir.hashCode());
+            }
             int maxAttempts = shouldRetryHexagonLoadInPlace(backend) ? MAX_HEXAGON_LOAD_ATTEMPTS : 1;
 
             for (int attempt = 0; attempt < maxAttempts && !sNativeWedged; attempt++) {
                 if (hardwareAccel && mContext != null) {
                     boolean blocked = isHexagon
-                            ? isHexagonBlocked(mContext, mForceHexagon, detectHexagonArch(mContext))
+                            ? isHexagonBlocked(mContext, mForceHexagon, hexagonArch)
                             : isBackendTripped(mContext, backend);
                     if (blocked) {
                         break;
@@ -344,11 +352,13 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
                     }
                     byte[] backendBytes = utf8(backend);
                     byte[] optionsBytes = utf8(options.toString());
+                    long createStarted = SystemClock.elapsedRealtime();
                     long ptr = runNativeTimed(
                             () -> nativeCreate(mConfigPath, backendBytes, optionsBytes, npuBody),
                             LOAD_TIMEOUT_MS,
                             backend,
                             "create");
+                    long createMs = SystemClock.elapsedRealtime() - createStarted;
                     if (ptr == 0L) {
                         if (needsSmokeProbe && mContext != null) {
                             clearProbeCrashCount(mContext, backend, probeKey);
@@ -361,17 +371,34 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
                         }
                         continue;
                     }
+                    String probeTime = "skipped";
                     if (needsSmokeProbe) {
+                        byte[] probePrompt = utf8(verifyProbeOutput
+                                ? "What is 2 plus 3? Reply with just the digit 5.\n/no_think"
+                                : "1\n/no_think");
+                        int probeTokens = npuBody ? 2 : 1;
+                        int maxTokens = verifyProbeOutput ? 12 : probeTokens;
+                        long probeStarted = SystemClock.elapsedRealtime();
                         byte[] probeOut = runNativeTimed(
-                                () -> nativeGenerate(ptr, utf8(""), utf8("1\n/no_think"), npuBody ? 2 : 1, 0),
+                                () -> nativeGenerate(ptr, utf8(""), probePrompt, maxTokens, 0),
                                 SMOKE_PROBE_TIMEOUT_MS,
                                 backend,
                                 "smoke_probe");
-                        if (probeOut == null || probeOut.length == 0) {
+                        probeTime = (SystemClock.elapsedRealtime() - probeStarted) + "ms";
+                        boolean emptyProbe = probeOut == null || probeOut.length == 0;
+                        boolean invalidOutput = verifyProbeOutput && !emptyProbe
+                                && !"5".equals(new String(probeOut, StandardCharsets.UTF_8).strip());
+                        if (emptyProbe || invalidOutput) {
                             if (mContext != null) {
                                 clearProbeCrashCount(mContext, backend, probeKey);
                             }
                             destroyPtrQuietly(ptr, backend);
+                            if (invalidOutput) {
+                                tripBackend(mContext, backend, TRIPPED_REASON_INVALID_OUTPUT);
+                                DiagnosticLog.w(TAG, "Hexagon NPU output check failed (" + probeTime
+                                        + "); falling back");
+                                break;
+                            }
                             if (attempt + 1 < maxAttempts) {
                                 DiagnosticLog.w(TAG, "Hexagon NPU smoke probe failed (attempt " + (attempt + 1) + "/"
                                         + maxAttempts + "), retrying NPU");
@@ -394,7 +421,8 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
                     }
                     String route = isHexagon ? (npuBody ? ", body=NPU" : ", body=hybrid") : "";
                     String retryNote = attempt > 0 ? " (recovered on attempt " + (attempt + 1) + ")" : "";
-                    DiagnosticLog.i(TAG, "MNN backend=" + mActiveBackend + route + ", model loaded" + retryNote);
+                    DiagnosticLog.i(TAG, "MNN backend=" + mActiveBackend + route + ", model loaded" + retryNote
+                            + " (create=" + createMs + "ms, smoke_probe=" + probeTime + ")");
                     return true;
                 } catch (NativeWedgedException wedged) {
                     return false;
@@ -527,23 +555,20 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
         return Config.BACKEND_AUTO.equals(Config.sanitizeMnnBackend(raw));
     }
 
-    private static boolean isHexagonExhaustedForAutoBoot(Context context) {
-        if (context == null) return false;
-        SharedPreferences prefs = context.getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE);
-        return prefs.getInt(PREF_TRIPPED_PREFIX + Config.BACKEND_HEXAGON, 0) == Config.MODULE_VERSION_CODE
-                && prefs.getInt(PREF_AUTO_NPU_EXHAUSTED_BOOT, Integer.MIN_VALUE) == currentBootId(context);
-    }
-
     /**
      * Refreshes timed Hexagon cooldown state for qualifying NPUs in auto mode.
      * Returns {@code 0L} when Hexagon is ready to retry immediately, {@code > 0L} for remaining
-     * cooldown milliseconds, or {@code -1L} if exhausted for the remainder of the current boot.
+     * cooldown milliseconds, or {@code -1L} after a failed output check or exhausted boot retries.
      */
     static long remainingAutoNpuCooldownMs(Context context) {
         if (context == null) return 0L;
         SharedPreferences prefs = context.getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE);
         if (prefs.getInt(PREF_TRIPPED_PREFIX + Config.BACKEND_HEXAGON, 0) != Config.MODULE_VERSION_CODE) {
             return 0L;
+        }
+        if (TRIPPED_REASON_INVALID_OUTPUT.equals(
+                prefs.getString(PREF_TRIPPED_REASON_PREFIX + Config.BACKEND_HEXAGON, ""))) {
+            return isBackendTripped(context, Config.BACKEND_HEXAGON) ? -1L : 0L;
         }
         int bootId = currentBootId(context);
         int savedBoot = prefs.getInt(PREF_AUTO_NPU_COOLDOWN_BOOT, Integer.MIN_VALUE);
@@ -579,7 +604,15 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
             return false;
         }
         SharedPreferences prefs = context.getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE);
-        return prefs.getInt(PREF_TRIPPED_PREFIX + backend, 0) == Config.MODULE_VERSION_CODE;
+        if (prefs.getInt(PREF_TRIPPED_PREFIX + backend, 0) != Config.MODULE_VERSION_CODE) {
+            return false;
+        }
+        if (Config.BACKEND_HEXAGON.equals(backend)
+                && TRIPPED_REASON_INVALID_OUTPUT.equals(prefs.getString(PREF_TRIPPED_REASON_PREFIX + backend, ""))) {
+            return context.getApplicationInfo().sourceDir.equals(
+                    prefs.getString(PREF_HEXAGON_INVALID_OUTPUT_APK, ""));
+        }
+        return true;
     }
 
     static boolean isBackendTrippedForPreference(Context context, String preferredBackend) {
@@ -604,10 +637,13 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
             return;
         }
         SharedPreferences prefs = context.getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE);
-        prefs.edit()
+        SharedPreferences.Editor editor = prefs.edit()
                 .putInt(PREF_TRIPPED_PREFIX + backend, Config.MODULE_VERSION_CODE)
-                .putString(PREF_TRIPPED_REASON_PREFIX + backend, reason != null ? reason : "timeout")
-                .commit();
+                .putString(PREF_TRIPPED_REASON_PREFIX + backend, reason != null ? reason : "timeout");
+        if (Config.BACKEND_HEXAGON.equals(backend) && TRIPPED_REASON_INVALID_OUTPUT.equals(reason)) {
+            editor.putString(PREF_HEXAGON_INVALID_OUTPUT_APK, context.getApplicationInfo().sourceDir);
+        }
+        editor.commit();
     }
 
     private static void tripAutoQualifyingHexagon(Context context, String reason) {
@@ -659,6 +695,7 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
         editor.putInt(PREF_HEXAGON_EVER_OK, Config.MODULE_VERSION_CODE);
         editor.remove(PREF_TRIPPED_PREFIX + Config.BACKEND_HEXAGON);
         editor.remove(PREF_TRIPPED_REASON_PREFIX + Config.BACKEND_HEXAGON);
+        editor.remove(PREF_HEXAGON_INVALID_OUTPUT_APK);
         editor.remove(PREF_AUTO_NPU_COOLDOWN_UNTIL);
         editor.remove(PREF_AUTO_NPU_COOLDOWN_BOOT);
         editor.remove(PREF_AUTO_NPU_RECOVERY_CYCLES);
@@ -773,6 +810,10 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
                     : "Hexagon NPU";
             if (Config.BACKEND_HEXAGON.equals(pref) && !hasSkel) {
                 return "当前设备不支持 Hexagon NPU";
+            }
+            if (isBackendTripped(context, Config.BACKEND_HEXAGON)
+                    && TRIPPED_REASON_INVALID_OUTPUT.equals(getTrippedReason(context, Config.BACKEND_HEXAGON))) {
+                return archTag + " 输出校验失败，已回退";
             }
             if (Config.BACKEND_AUTO.equals(pref) && autoVerified && autoTargetHexagon) {
                 long cooldownMs = remainingAutoNpuCooldownMs(context);
@@ -932,17 +973,19 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
                 SharedPreferences prefs = context.getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE);
                 boolean everOk = prefs.getInt(PREF_HEXAGON_EVER_OK, 0) == Config.MODULE_VERSION_CODE;
                 boolean hexTripped = isBackendTripped(context, Config.BACKEND_HEXAGON);
+                String hexTripReason = hexTripped ? getTrippedReason(context, Config.BACKEND_HEXAGON) : "";
                 boolean vkTripped = isBackendTripped(context, Config.BACKEND_VULKAN);
                 long cooldownMs = remainingAutoNpuCooldownMs(context);
                 int cycles = prefs.getInt(PREF_AUTO_NPU_RECOVERY_CYCLES, 0);
                 sb.append("hexagon_ever_ok=").append(everOk)
                         .append(", hexagon_tripped=").append(hexTripped);
                 if (hexTripped) {
-                    sb.append(" (reason=").append(getTrippedReason(context, Config.BACKEND_HEXAGON)).append(')');
+                    sb.append(" (reason=").append(hexTripReason).append(')');
                 }
                 sb.append(", auto_npu_cooldown=");
                 if (cooldownMs < 0L) {
-                    sb.append("exhausted_this_boot");
+                    sb.append(TRIPPED_REASON_INVALID_OUTPUT.equals(hexTripReason)
+                            ? "blocked_invalid_output" : "exhausted_this_boot");
                 } else if (cooldownMs > 0L) {
                     sb.append((cooldownMs + 999L) / 1000L).append('s');
                 } else {
