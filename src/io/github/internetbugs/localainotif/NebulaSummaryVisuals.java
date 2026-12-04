@@ -500,6 +500,23 @@ final class NebulaSummaryVisuals {
         void drawWashReveal(Canvas canvas, float w, float h, Layout layout, float density,
                 boolean rtl, float progress, boolean darkSurface, boolean xiaoAiStyle,
                 float alphaScale, Consumer<Canvas> drawContent) {
+            if (GlowStyle.inkShimmer) {
+                // Crossfade with the original rows/snapshot, then tint only the new text layer.
+                float opacity = Math.min(1f, progress / 0.44f) * alphaScale;
+                int layer = canvas.saveLayerAlpha(0f, 0f, w, h, clamp255(Math.round(255f * opacity)));
+                drawContent.accept(canvas);
+                float bandWidth = Math.max(24f * density, w * 0.48f);
+                ensureTextTrailShader(bandWidth, darkSurface, true);
+                float phase = rtl ? 1f - progress : progress;
+                shaderMatrix.setTranslate(-bandWidth + phase * (w + bandWidth), 0f);
+                textTrailShader.setLocalMatrix(shaderMatrix);
+                trailPaint.setShader(textTrailShader);
+                trailPaint.setAlpha(255);
+                canvas.drawRect(0f, 0f, w, h, trailPaint);
+                trailPaint.setShader(null);
+                canvas.restoreToCount(layer);
+                return;
+            }
             float contentSpan = w;
             if (layout != null && layout.getLineCount() > 0) {
                 float maxLineW = 0f;
