@@ -209,7 +209,8 @@ final class SystemUiNotificationRecap {
 
         String key = sbn.getKey();
         long postTime = sbn.getPostTime();
-        if (!Objects.equals(state.observedKey, key) || state.observedPostTime != postTime) {
+        boolean newKey = !Objects.equals(state.observedKey, key);
+        if (newKey || state.observedPostTime != postTime) {
             state.observedKey = key;
             state.observedPostTime = postTime;
             state.sawOriginalWhileVisible = false;
@@ -228,7 +229,17 @@ final class SystemUiNotificationRecap {
 
         Object layout = getPrivateLayout.invoke(row);
         if (layout == null) {
-            state.clearAll();
+            if (GlowStyle.inkShimmer) {
+                // RemoteViews may arrive after the notification update. Resolve fresh
+                // extras and slots at layout, never keep the old body's overlay alive.
+                state.contracted.restoreAll();
+                state.expanded.restoreAll();
+                state.pendingFirstRevealGlint = false;
+                state.mode = hasInFlight ? Mode.THINKING : Mode.RECAP;
+                state.ensureObserversAttached();
+            } else {
+                state.clearAll();
+            }
             return;
         }
 
@@ -241,14 +252,19 @@ final class SystemUiNotificationRecap {
                 state.clearAll();
                 return;
             }
+            if (GlowStyle.inkShimmer && state.mode == Mode.THINKING
+                    && (newKey || !inFlightFp.equals(state.activeInFlightFp))) {
+                state.contracted.stopThinkingOnly();
+                state.expanded.stopThinkingOnly();
+            }
             state.mode = Mode.THINKING;
             state.activeRecap = null;
             state.activeInFlightFp = inFlightFp;
             state.pendingFirstRevealGlint = false;
             if (visibleNow) state.sawOriginalWhileVisible = true;
             state.ensureObserversAttached();
-            updateThinkingSlot(state.contracted, contracted, layout, notification, visibleNow);
-            updateThinkingSlot(state.expanded, expanded, layout, notification, visibleNow);
+            updateThinkingSlot(state.contracted, contracted, layout, notification, rawBody, visibleNow);
+            updateThinkingSlot(state.expanded, expanded, layout, notification, rawBody, visibleNow);
             state.wasVisibleOnScreen = visibleNow;
             return;
         }
@@ -256,7 +272,7 @@ final class SystemUiNotificationRecap {
         // Mode.RECAP
         String revealToken = postTime + "#" + recap.hashCode();
         boolean isFreshReveal = !revealToken.equals(revealedRecaps.get(key));
-        boolean allowLiveWash = isFreshReveal
+        boolean allowLiveWash = !GlowStyle.inkShimmer && isFreshReveal
                 && visibleNow
                 && !collapsedReturn
                 && ValueAnimator.areAnimatorsEnabled()
@@ -264,11 +280,21 @@ final class SystemUiNotificationRecap {
 
         if (isFreshReveal) {
             revealedRecaps.put(key, revealToken);
-            if (!allowLiveWash) {
+            if (!allowLiveWash && !GlowStyle.inkShimmer) {
                 state.pendingFirstRevealGlint = true;
             }
         }
 
+        if (GlowStyle.inkShimmer) {
+            // Includes a live switch from legacy wash/glint on an already-bound result.
+            state.pendingFirstRevealGlint = false;
+            if (state.mode == Mode.THINKING) {
+                state.contracted.stopThinkingOnly();
+                state.expanded.stopThinkingOnly();
+            }
+            state.contracted.stopResultAnimations();
+            state.expanded.stopResultAnimations();
+        }
         state.mode = Mode.RECAP;
         state.activeRecap = recap;
         state.activeInFlightFp = null;
@@ -298,12 +324,12 @@ final class SystemUiNotificationRecap {
     }
 
     private void updateThinkingSlot(SlotState slot, SlotAccessor accessor, Object layout,
-            Notification notification, boolean rowVisible) throws ReflectiveOperationException {
+            Notification notification, String rawBody, boolean rowVisible) throws ReflectiveOperationException {
         TextView body = findBody(accessor, layout, notification, slot);
         if (slot.hasAppliedText()) {
             slot.restoreText();
         }
-        if (body == null) {
+        if (body == null || (GlowStyle.inkShimmer && !showsSource(body, rawBody, notification))) {
             slot.stopTransientVisuals();
             return;
         }
@@ -311,6 +337,15 @@ final class SystemUiNotificationRecap {
         boolean xiaoAi = GlowStyle.isXiaoAi();
         boolean slotVisible = rowVisible && body.isShown();
         slot.enterThinkingMode(body, darkSurface, xiaoAi, slotVisible);
+    }
+
+    private static boolean showsSource(TextView body, String rawBody, Notification notification) {
+        String shown = body.getText().toString().strip();
+        if (shown.isEmpty()) return false;
+        if (rawBody.equals(shown)) return true;
+        // The contracted template can show EXTRA_TEXT instead of the expanded body.
+        CharSequence brief = notification.extras.getCharSequence(Notification.EXTRA_TEXT);
+        return brief != null && shown.equals(brief.toString().strip());
     }
 
     private boolean updateRecapSlot(SlotState slot, SlotAccessor accessor, Object layout,
@@ -391,12 +426,29 @@ final class SystemUiNotificationRecap {
         if (row == null || state.mode == Mode.NONE) return;
         boolean visibleNow = isRowDisplayVisible(row);
 
+        // RemoteViews can bind or replace a slot after onNotificationUpdated. Retry
+        // on layout/reattach, not on each animation frame; never replay cached work.
+        if (GlowStyle.inkShimmer && visibleNow && state.slotsDirty) {
+            state.slotsDirty = false;
+            try {
+                update(row);
+            } catch (Exception ignored) {
+                state.clearAll();
+            }
+            if (state.mode == Mode.NONE) return;
+        }
+
         if (state.mode == Mode.THINKING) {
             state.contracted.syncThinkingVisibility(visibleNow);
             state.expanded.syncThinkingVisibility(visibleNow);
             if (visibleNow) state.sawOriginalWhileVisible = true;
             state.wasVisibleOnScreen = visibleNow;
             return;
+        }
+
+        if (GlowStyle.inkShimmer) {
+            state.wasVisibleOnScreen = visibleNow;
+            return; // Static result, including first visibility and later revisits.
         }
 
         if (!visibleNow) {
@@ -526,7 +578,8 @@ final class SystemUiNotificationRecap {
     // ---------------------------------------------------------------- per-row & per-slot state
 
     private static final class RowState
-            implements ViewTreeObserver.OnPreDrawListener, View.OnAttachStateChangeListener {
+            implements ViewTreeObserver.OnPreDrawListener, ViewTreeObserver.OnGlobalLayoutListener,
+            View.OnAttachStateChangeListener {
         private final SystemUiNotificationRecap owner;
         final WeakReference<View> rowRef;
         final SlotState contracted = new SlotState();
@@ -544,6 +597,7 @@ final class SystemUiNotificationRecap {
         long lastHiddenUptimeMs;
         long lastRevisitGlintMs;
         private boolean observersAttached;
+        private boolean slotsDirty;
 
         RowState(SystemUiNotificationRecap owner, View row) {
             this.owner = owner;
@@ -557,7 +611,7 @@ final class SystemUiNotificationRecap {
             observersAttached = true;
             row.addOnAttachStateChangeListener(this);
             if (row.isAttachedToWindow()) {
-                row.getViewTreeObserver().addOnPreDrawListener(this);
+                onViewAttachedToWindow(row);
             }
         }
 
@@ -568,11 +622,12 @@ final class SystemUiNotificationRecap {
             if (row != null) {
                 row.removeOnAttachStateChangeListener(this);
                 ViewTreeObserver vto = row.getViewTreeObserver();
-                if (vto.isAlive()) vto.removeOnPreDrawListener(this);
+                removeTreeObservers(vto);
             }
         }
 
         void startVisibleSlotBadgeGlint(long durationMs, float peakIntensity) {
+            if (GlowStyle.inkShimmer) return;
             if (!contracted.startBadgeGlintIfVisible(durationMs, peakIntensity)) {
                 expanded.startBadgeGlintIfVisible(durationMs, peakIntensity);
             }
@@ -595,6 +650,17 @@ final class SystemUiNotificationRecap {
         }
 
         @Override
+        public void onGlobalLayout() {
+            slotsDirty = true;
+        }
+
+        private void removeTreeObservers(ViewTreeObserver vto) {
+            if (!vto.isAlive()) return;
+            vto.removeOnPreDrawListener(this);
+            vto.removeOnGlobalLayoutListener(this);
+        }
+
+        @Override
         public boolean onPreDraw() {
             owner.onRowPreDraw(this);
             return true;
@@ -603,14 +669,17 @@ final class SystemUiNotificationRecap {
         @Override
         public void onViewAttachedToWindow(View v) {
             if (observersAttached) {
-                v.getViewTreeObserver().addOnPreDrawListener(this);
+                slotsDirty = true;
+                ViewTreeObserver vto = v.getViewTreeObserver();
+                vto.addOnPreDrawListener(this);
+                vto.addOnGlobalLayoutListener(this);
             }
         }
 
         @Override
         public void onViewDetachedFromWindow(View v) {
             ViewTreeObserver vto = v.getViewTreeObserver();
-            if (vto.isAlive()) vto.removeOnPreDrawListener(this);
+            removeTreeObservers(vto);
             wasVisibleOnScreen = false;
             lastHiddenUptimeMs = SystemClock.uptimeMillis();
             stopTransientVisuals();
@@ -631,6 +700,8 @@ final class SystemUiNotificationRecap {
         // Stage 1: Thinking Scanlight (drawn in body.getOverlay())
         private WeakReference<TextView> thinkingViewRef;
         private ScanOverlayDrawable scanOverlay;
+        private final android.graphics.Rect visibleInkBounds = new android.graphics.Rect();
+        private boolean scanAttached;
         private boolean thinkingMode;
         private boolean thinkingDesiredVisible;
         private boolean thinkingScheduled;
@@ -701,54 +772,48 @@ final class SystemUiNotificationRecap {
 
         void enterThinkingMode(TextView body, boolean dark, boolean xiaoAi, boolean visible) {
             TextView prev = thinkingViewRef == null ? null : thinkingViewRef.get();
-            if (prev != null && prev != body) {
+            if (prev != body) {
                 stopThinkingOnly();
+                thinkingViewRef = new WeakReference<>(body);
             }
-            cancelWaveWash();
-            cancelBadgeGlint();
+            stopResultAnimations();
 
-            thinkingViewRef = new WeakReference<>(body);
             darkSurface = dark;
             xiaoAiStyle = xiaoAi;
             thinkingMode = true;
-            thinkingDesiredVisible = visible;
-
-            if (scanOverlay != null) {
-                scanOverlay.updateStyle(darkSurface, xiaoAiStyle);
-            }
-
-            if (!ValueAnimator.areAnimatorsEnabled() || !visible) {
-                stopThinkingAnimators();
-                detachScanOverlay();
-                return;
-            }
-            if (!thinkingScheduled && thinkingScanAnimator == null) {
-                thinkingScheduled = true;
-                body.removeCallbacks(startThinkingRunnable);
-                body.postDelayed(startThinkingRunnable, THINKING_DEBOUNCE_MS);
-            }
+            if (scanOverlay != null) scanOverlay.updateStyle(darkSurface, xiaoAiStyle);
+            // A RemoteViews update can briefly clear Layout even on the same TextView.
+            // Let pre-draw check its final visibility instead of restarting the clock.
+            if (GlowStyle.inkShimmer && prev == body && visible
+                    && (thinkingScheduled || thinkingScanAnimator != null)) return;
+            syncThinkingVisibility(visible);
         }
 
         void syncThinkingVisibility(boolean rowVisible) {
             if (!thinkingMode) return;
             TextView body = thinkingViewRef == null ? null : thinkingViewRef.get();
-            boolean visible = rowVisible && body != null && body.isAttachedToWindow() && body.isShown();
+            boolean visible = rowVisible && canShowThinking(body) && ValueAnimator.areAnimatorsEnabled();
             thinkingDesiredVisible = visible;
             if (!visible) {
                 stopThinkingAnimators();
                 detachScanOverlay();
-            } else if (ValueAnimator.areAnimatorsEnabled() && !thinkingScheduled && thinkingScanAnimator == null) {
-                thinkingScheduled = true;
-                body.removeCallbacks(startThinkingRunnable);
-                body.postDelayed(startThinkingRunnable, THINKING_DEBOUNCE_MS);
+            } else if (!thinkingScheduled && thinkingScanAnimator == null) {
+                // Repeated row updates must not restart the debounce or reset the phase.
+                thinkingScheduled = body.postDelayed(startThinkingRunnable, THINKING_DEBOUNCE_MS);
             }
+        }
+
+        private boolean canShowThinking(TextView body) {
+            if (body == null || !body.isAttachedToWindow() || !body.isShown()) return false;
+            if (!GlowStyle.inkShimmer) return true;
+            return body.getWindowVisibility() == View.VISIBLE && body.getAlpha() > 0f
+                    && body.getGlobalVisibleRect(visibleInkBounds) && GlyphShimmer.hasInkLayout(body);
         }
 
         private void beginThinkingVisuals() {
             thinkingScheduled = false;
             TextView body = thinkingViewRef == null ? null : thinkingViewRef.get();
-            if (!thinkingMode || !thinkingDesiredVisible || body == null
-                    || !body.isAttachedToWindow() || !body.isShown()
+            if (!thinkingMode || !thinkingDesiredVisible || !canShowThinking(body)
                     || !ValueAnimator.areAnimatorsEnabled()) {
                 return;
             }
@@ -785,6 +850,7 @@ final class SystemUiNotificationRecap {
             scanOverlay.setBounds(0, 0, body.getWidth(), body.getHeight());
             body.getOverlay().remove(scanOverlay);
             body.getOverlay().add(scanOverlay);
+            scanAttached = true;
         }
 
         private void updateScanOverlayFrame() {
@@ -803,6 +869,8 @@ final class SystemUiNotificationRecap {
         }
 
         private void detachScanOverlay() {
+            if (!scanAttached) return;
+            scanAttached = false;
             TextView body = thinkingViewRef == null ? null : thinkingViewRef.get();
             if (body != null && scanOverlay != null) {
                 body.getOverlay().remove(scanOverlay);
@@ -997,6 +1065,11 @@ final class SystemUiNotificationRecap {
                 badgeSpan.syncAnimationState(darkSurface, xiaoAiStyle, 1f, 0f, -1f, 0f);
                 active.invalidate();
             }
+        }
+
+        void stopResultAnimations() {
+            if (washAnimating) cancelWaveWash();
+            if (glintAnimator != null) cancelBadgeGlint();
         }
 
         void stopTransientVisuals() {

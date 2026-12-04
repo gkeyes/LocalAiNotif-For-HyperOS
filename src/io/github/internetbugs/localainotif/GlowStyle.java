@@ -340,6 +340,8 @@ final class GlowStyle {
         Context app = context.getApplicationContext();
         if (app == null) app = context;
         final Context receiverCtx = app;
+        // Main-thread only. An older async seed must not overwrite newer setting broadcasts.
+        final boolean[] received = new boolean[2]; // ink, colour
         try {
             DiagnosticLog.installDumpReceiverOnce(receiverCtx, "com.android.systemui");
             IntentFilter filter = new IntentFilter(Config.ACTION_GLOW_STYLE_CHANGED);
@@ -347,14 +349,17 @@ final class GlowStyle {
                 @Override
                 public void onReceive(Context ctx, Intent intent) {
                     if (intent == null) return;
+                    boolean oldInk = inkShimmer, oldColour = sXiaoAi;
                     if (intent.hasExtra(Config.KEY_INK_SHIMMER)) {
+                        received[0] = true;
                         inkShimmer = intent.getBooleanExtra(Config.KEY_INK_SHIMMER, false);
                     }
                     String raw = intent.getStringExtra(Config.KEY_GLOW_STYLE);
                     if (raw != null) {
-                        DiagnosticLog.i(TAG, "Live glow style switched to: " + raw);
-                        setCurrent(raw);
+                        received[1] = true;
+                        sXiaoAi = Config.isXiaoAiGlow(raw);
                     }
+                    if (oldInk != inkShimmer || oldColour != sXiaoAi) notifyListenersOnMain();
                 }
             }, filter, null, sMainHandler, Context.RECEIVER_EXPORTED);
         } catch (Throwable t) {
@@ -365,10 +370,14 @@ final class GlowStyle {
             try {
                 Bundle cfg = ModuleMain.callProvider(receiverCtx, "get_config", null);
                 if (cfg != null && cfg.containsKey(Config.KEY_GLOW_STYLE)) {
-                    inkShimmer = cfg.getBoolean(Config.KEY_INK_SHIMMER);
-                    String raw = cfg.getString(Config.KEY_GLOW_STYLE, Config.DEFAULT_GLOW_STYLE);
-                    DiagnosticLog.i(TAG, "Loaded initial glow style: " + raw);
-                    setCurrent(raw);
+                    boolean ink = cfg.getBoolean(Config.KEY_INK_SHIMMER);
+                    boolean colour = Config.isXiaoAiGlow(cfg.getString(Config.KEY_GLOW_STYLE, Config.DEFAULT_GLOW_STYLE));
+                    sMainHandler.post(() -> {
+                        boolean oldInk = inkShimmer, oldColour = sXiaoAi;
+                        if (!received[0]) inkShimmer = ink;
+                        if (!received[1]) sXiaoAi = colour;
+                        if (oldInk != inkShimmer || oldColour != sXiaoAi) notifyListenersOnMain();
+                    });
                 }
             } catch (Throwable t) {
                 DiagnosticLog.w(TAG, "Failed to load initial glow style", t);
