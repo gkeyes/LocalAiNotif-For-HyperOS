@@ -350,7 +350,7 @@ final class GlowStyle {
                     try {
                         android.os.UserManager users = receiverCtx.getSystemService(android.os.UserManager.class);
                         if (users != null && users.isUserUnlocked()) {
-                            cfg = ModuleMain.callProvider(receiverCtx, "get_config", null);
+                            cfg = ModuleMain.callProvider(receiverCtx, VisualSettings.METHOD_GET, null);
                         }
                     } catch (RuntimeException ignored) { /* boot/unlock may still be in progress */ }
                     final Bundle reply = cfg;

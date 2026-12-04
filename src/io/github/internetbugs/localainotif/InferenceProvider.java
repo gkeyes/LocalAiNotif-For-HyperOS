@@ -175,7 +175,10 @@ public final class InferenceProvider extends ContentProvider {
     private int mNpuUpgradeAttempt;
     private long mLastNpuAttemptElapsedMs;
     private volatile boolean mAlwaysLoadModel = Config.DEFAULT_ALWAYS_LOAD_MODEL;
-    private MiMoBroker mMiMoBroker;
+    private volatile boolean mRuntimeStarted;
+    private volatile MiMoBroker mMiMoBroker;
+    private long mRetryBrokerAfterMs;  // guarded by this; no timer when initialization fails
+    private final Object mVisualLock = new Object();
     private final Object mMiMoWakeLock = new Object();
     private boolean mMiMoWakeBound;
     private final ServiceConnection mMiMoWakeConnection = new ServiceConnection() {
@@ -197,46 +200,66 @@ public final class InferenceProvider extends ContentProvider {
 
     @Override
     public boolean onCreate() {
+        // SystemUI may be starting this process solely to obtain two appearance fields.
         sInstance = this;
-        DiagnosticLog.initProcess("inference");
-        Context context = getContext();
-        if (context != null) {
-            try {
-                context.grantUriPermission(MiMoProtocol.AI_SERVICE_PACKAGE,
-                        Uri.parse(MiMoProtocol.URI + "/_mimo_visibility"),
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } catch (RuntimeException visibilityError) {
-                Log.w(TAG, "Could not grant AIService provider visibility", visibilityError);
+        return true;
+    }
+
+    private SharedPreferences configPrefs() {
+        return getContext().getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    /** First authorized runtime user (or explicit keepalive), never a visual read/write. */
+    private void startInferenceRuntime(boolean keepAliveRequest) {
+        if (mRuntimeStarted && !keepAliveRequest) return;
+        synchronized (this) {
+            if (!mRuntimeStarted) {
+                mAlwaysLoadModel = configPrefs().getBoolean(
+                        Config.KEY_ALWAYS_LOAD_MODEL, Config.DEFAULT_ALWAYS_LOAD_MODEL);
+                DiagnosticLog.initProcess("inference");
+                DiagnosticLog.enableFileSink(getContext(), "inference.log");
+            } else if (!keepAliveRequest) {
+                return;
             }
+            if (mAlwaysLoadModel && isMnnBackend()) schedulePreloadAsync();
+            mRuntimeStarted = true;
+        }
+    }
+
+    /** Publish only a configured broker. Retry a failed open on later demand, not on a timer. */
+    private MiMoBroker getOrCreateMiMoBroker() {
+        MiMoBroker broker = mMiMoBroker;
+        if (broker != null) return broker;
+        synchronized (this) {  // also serializes with backend changes in setConfig/resetEngine
+            if (mMiMoBroker != null) return mMiMoBroker;
+            if (SystemClock.elapsedRealtime() < mRetryBrokerAfterMs) return null;
+            Context context = getContext();
+            long identity = Binder.clearCallingIdentity();
             try {
-                mMiMoBroker = new MiMoBroker(context);
-            } catch (Throwable brokerError) {
-                mMiMoBroker = null;
+                try {
+                    context.grantUriPermission(MiMoProtocol.AI_SERVICE_PACKAGE,
+                            Uri.parse(MiMoProtocol.URI + "/_mimo_visibility"),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (RuntimeException visibilityError) {
+                    Log.w(TAG, "Could not grant AIService provider visibility", visibilityError);
+                }
+                broker = new MiMoBroker(context);
+                broker.configure(!isMnnBackend());
+                mMiMoBroker = broker;
+                return broker;
+            } catch (RuntimeException | LinkageError brokerError) {
+                mRetryBrokerAfterMs = SystemClock.elapsedRealtime() + 5_000L;
                 Log.e(TAG, "MiMo broker unavailable; explicit MNN mode remains usable", brokerError);
-            }
-            DiagnosticLog.enableFileSink(context, "inference.log");
-            SharedPreferences prefs = context.getSharedPreferences(
-                    Config.PREFS_NAME, Context.MODE_PRIVATE);
-            mAlwaysLoadModel = prefs.getBoolean(
-                    Config.KEY_ALWAYS_LOAD_MODEL, Config.DEFAULT_ALWAYS_LOAD_MODEL);
-            String backend = Config.sanitizeInferenceBackend(prefs.getString(
-                    Config.KEY_INFERENCE_BACKEND, Config.DEFAULT_INFERENCE_BACKEND));
-            if (mMiMoBroker != null) mMiMoBroker.configure(Config.INFERENCE_BACKEND_MIMO.equals(backend));
-            if (Config.INFERENCE_BACKEND_MIMO.equals(backend)) {
-                wakeMiMoWorker();
-            } else if (mAlwaysLoadModel) {
-                schedulePreloadAsync();
+                return null;
+            } finally {
+                Binder.restoreCallingIdentity(identity);
             }
         }
-        return true;
     }
 
     static void triggerPreloadIfEnabled() {
         InferenceProvider instance = sInstance;
-        if (instance != null && instance.isAlwaysLoadEnabled()
-                && Config.INFERENCE_BACKEND_MNN.equals(instance.readInferenceBackend())) {
-            instance.schedulePreloadAsync();
-        }
+        if (instance != null) instance.startInferenceRuntime(true);
     }
 
     static void markSystemServerActive() {
@@ -248,8 +271,27 @@ public final class InferenceProvider extends ContentProvider {
 
     @Override
     public Bundle call(String method, String arg, Bundle extras) {
-        MiMoBroker broker = mMiMoBroker;
-        if (broker != null && broker.handles(method)) {
+        int caller = Binder.getCallingUid();
+        if (VisualSettings.METHOD_GET.equals(method)) {
+            requireConfigReader(caller);
+            Bundle out = new Bundle();
+            readVisualInto(configPrefs(), out);
+            return out;
+        }
+        if (VisualSettings.METHOD_SET.equals(method)) {
+            requireModuleCaller("Only the module can change visual settings");
+            if (!VisualSettings.validDelta(extras)) return error("invalid visual settings");
+            SharedPreferences prefs = configPrefs();
+            return commitVisualSettings(prefs, prefs.edit(), extras);
+        }
+        if (MiMoProtocol.isWorkerMethod(method)) {
+            MiMoBroker broker = mMiMoBroker;
+            if (broker == null) {
+                // Don't let a forged worker method initialize SQLite. The broker checks each RPC too.
+                requireAiServiceUid(caller);
+                broker = getOrCreateMiMoBroker();
+                if (broker == null) return null;
+            }
             boolean wasReady = broker.isWorkerReady();
             boolean wasVerified = broker.isGenerationVerified();
             Bundle result = broker.handleWorkerCall(method, arg, extras);
@@ -257,15 +299,12 @@ public final class InferenceProvider extends ContentProvider {
             if (!wasReady && broker.isWorkerReady()) notifyMiMoWorkerReady();
             return result;
         }
-        int caller = Binder.getCallingUid();
         if (caller == Process.SYSTEM_UID) {
             mLastSystemServerContactMs = SystemClock.elapsedRealtime();
         }
         switch (method) {
             case METHOD_GET_CONFIG:
-                if (!canRunInference(caller) && !isSystemConfigReader(caller)) {
-                    throw new SecurityException("Caller cannot read notification configuration");
-                }
+                requireConfigReader(caller);
                 return getConfig();
             case Config.METHOD_SET_CONFIG:
                 return setConfig(extras);
@@ -285,17 +324,33 @@ public final class InferenceProvider extends ContentProvider {
                 return setModelPath(extras);
             case NotificationRecap.METHOD:
                 if (!canRunInference(caller)) throw new SecurityException("Caller cannot request inference");
+                startInferenceRuntime(false);
                 return summarizeRecap(extras);
             case METHOD_SUMMARIZE:
             case METHOD_SUMMARIZE_GROUP:
             case METHOD_CLASSIFY:
                 if (!canRunInference(caller)) throw new SecurityException("Caller cannot request inference");
+                startInferenceRuntime(false);
                 return METHOD_CLASSIFY.equals(method) ? classify(extras)
                         : summarize(extras, METHOD_SUMMARIZE_GROUP.equals(method));
             case METHOD_RESET_ENGINE:
                 return resetEngine(extras);
             default:
                 return null;
+        }
+    }
+
+    private void requireAiServiceUid(int caller) {
+        try {
+            if (getContext().getPackageManager().getPackageUid(MiMoProtocol.AI_SERVICE_PACKAGE, 0)
+                    == caller) return;
+        } catch (PackageManager.NameNotFoundException ignored) {}
+        throw new SecurityException("Caller is not Xiaomi AIService");
+    }
+
+    private void requireConfigReader(int caller) {
+        if (!canRunInference(caller) && !isSystemConfigReader(caller)) {
+            throw new SecurityException("Caller cannot read notification configuration");
         }
     }
 
@@ -316,10 +371,45 @@ public final class InferenceProvider extends ContentProvider {
         }
     }
 
+    private void readVisualInto(SharedPreferences prefs, Bundle out) {
+        synchronized (mVisualLock) {
+            VisualSettings.readInto(prefs, out);
+        }
+    }
+
+    /** The old mixed setter and the narrow setter share this transaction and broadcast order. */
+    private Bundle commitVisualSettings(SharedPreferences prefs, SharedPreferences.Editor editor,
+            Bundle input) {
+        synchronized (mVisualLock) {
+            VisualSettings.stage(prefs, editor, input);
+            if (!editor.commit()) return error("could not save settings");
+            Bundle out = new Bundle();
+            VisualSettings.readInto(prefs, out);
+            Context context = getContext();
+            try {
+                if (input.containsKey(Config.KEY_INK_SHIMMER)) {
+                    context.sendBroadcast(new Intent(Config.ACTION_GLOW_STYLE_CHANGED)
+                            .setPackage("com.android.systemui")
+                            .putExtra(Config.KEY_INK_SHIMMER, out.getBoolean(Config.KEY_INK_SHIMMER)));
+                }
+                if (input.containsKey(Config.KEY_GLOW_STYLE)) {
+                    context.sendBroadcast(new Intent(Config.ACTION_GLOW_STYLE_CHANGED)
+                            .setPackage("com.android.systemui")
+                            .putExtra(Config.KEY_GLOW_STYLE, out.getString(Config.KEY_GLOW_STYLE)));
+                }
+            } catch (RuntimeException sendFailed) {
+                // The commit succeeded. Don't make Settings roll back a durable choice.
+                Log.w(TAG, "Could not notify SystemUI of visual settings", sendFailed);
+            }
+            out.putString(OUT_STATUS, STATUS_OK);
+            return out;
+        }
+    }
+
     private Bundle getConfig() {
+        startInferenceRuntime(false);
         Context context = getContext();
-        SharedPreferences prefs = context.getSharedPreferences(
-                Config.PREFS_NAME, Context.MODE_PRIVATE);
+        SharedPreferences prefs = configPrefs();
         String backend = Config.sanitizeInferenceBackend(prefs.getString(
                 Config.KEY_INFERENCE_BACKEND, Config.DEFAULT_INFERENCE_BACKEND));
         boolean mimoBackend = Config.INFERENCE_BACKEND_MIMO.equals(backend);
@@ -328,7 +418,6 @@ public final class InferenceProvider extends ContentProvider {
         String modelPath = mimoBackend ? Config.INFERENCE_BACKEND_MIMO : readConfiguredModelPath();
         boolean alwaysLoad = prefs.getBoolean(
                 Config.KEY_ALWAYS_LOAD_MODEL, Config.DEFAULT_ALWAYS_LOAD_MODEL);
-        mAlwaysLoadModel = alwaysLoad;
         Bundle out = new Bundle();
         out.putBoolean(Config.KEY_SUMMARIZE_SCREEN_ON,
                 prefs.getBoolean(Config.KEY_SUMMARIZE_SCREEN_ON, Config.DEFAULT_SUMMARIZE_SCREEN_ON));
@@ -379,14 +468,12 @@ public final class InferenceProvider extends ContentProvider {
         out.putBoolean(Config.KEY_HEXAGON_SUPPORTED, !mimoBackend && LlmEngine.hasHexagonSkel(context, hexArch));
         out.putBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS, prefs.getBoolean(
                 Config.KEY_SHOW_IN_SYSTEM_SETTINGS, Config.DEFAULT_SHOW_IN_SYSTEM_SETTINGS));
-        out.putBoolean(Config.KEY_INK_SHIMMER, prefs.getBoolean(Config.KEY_INK_SHIMMER,
-                "ink_shimmer".equals(prefs.getString(Config.KEY_GLOW_STYLE, ""))));
-        out.putString(Config.KEY_GLOW_STYLE, Config.sanitizeGlowStyle(
-                prefs.getString(Config.KEY_GLOW_STYLE, Config.DEFAULT_GLOW_STYLE)));
-        boolean mimoReady = mimoBackend && mMiMoBroker != null && mMiMoBroker.isWorkerReady();
-        if (mimoBackend && mMiMoBroker != null && !mimoReady) wakeMiMoWorker();
+        readVisualInto(prefs, out);
+        MiMoBroker broker = mimoBackend ? getOrCreateMiMoBroker() : null;
+        boolean mimoReady = broker != null && broker.isWorkerReady();
+        if (broker != null && !mimoReady) wakeMiMoWorker();
         out.putBoolean(MiMoProtocol.KEY_CONNECTED, mimoReady);
-        boolean verified = mimoReady && mMiMoBroker.isGenerationVerified();
+        boolean verified = mimoReady && broker.isGenerationVerified();
         out.putBoolean(Config.KEY_MODEL_READY, mimoBackend
                 ? verified : ModelCatalog.isModelDirValid(new File(modelPath)));
         out.putBoolean(Config.KEY_SYSTEM_HOOK_ACTIVE, mLastSystemServerContactMs > 0L);
@@ -415,8 +502,10 @@ public final class InferenceProvider extends ContentProvider {
         if (input == null || input.isEmpty()) {
             return error("missing settings");
         }
+        // Legacy callers expect a complete configuration in the success reply.
+        startInferenceRuntime(false);
         Context context = getContext();
-        SharedPreferences prefs = context.getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE);
+        SharedPreferences prefs = configPrefs();
         SharedPreferences.Editor editor = prefs.edit();
         boolean changed = false;
         boolean notifySystem = false;
@@ -567,35 +656,15 @@ public final class InferenceProvider extends ContentProvider {
                     input.getBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS));
             changed = true;
         }
-        boolean inkChanged = input.containsKey(Config.KEY_INK_SHIMMER);
-        if (inkChanged) {
-            editor.putBoolean(Config.KEY_INK_SHIMMER, input.getBoolean(Config.KEY_INK_SHIMMER));
-            changed = true;
-        }
-        String newGlowStyle = null;
-        if (input.containsKey(Config.KEY_GLOW_STYLE)) {
-            newGlowStyle = Config.sanitizeGlowStyle(input.getString(Config.KEY_GLOW_STYLE));
-            editor.putString(Config.KEY_GLOW_STYLE, newGlowStyle);
-            changed = true;
-        }
-
-        if (!changed) {
+        if (VisualSettings.hasFields(input)) {
+            Bundle visual = commitVisualSettings(prefs, editor, input);
+            if (!STATUS_OK.equals(visual.getString(OUT_STATUS))) return visual;
+        } else if (!changed) {
             return error("no recognized settings");
-        }
-        if (!editor.commit()) {
+        } else if (!editor.commit()) {
             return error("could not save settings");
         }
         if (backendChanged) reconfigureMiMo(Config.INFERENCE_BACKEND_MIMO.equals(newBackend));
-        if (inkChanged) {
-            context.sendBroadcast(new Intent(Config.ACTION_GLOW_STYLE_CHANGED)
-                    .setPackage("com.android.systemui")
-                    .putExtra(Config.KEY_INK_SHIMMER, input.getBoolean(Config.KEY_INK_SHIMMER)));
-        }
-        if (newGlowStyle != null) {
-            context.sendBroadcast(new Intent(Config.ACTION_GLOW_STYLE_CHANGED)
-                    .setPackage("com.android.systemui")
-                    .putExtra(Config.KEY_GLOW_STYLE, newGlowStyle));
-        }
         if (hardwareBackend != null) {
             LlmEngine.onBackendPreferenceChanged(context, hardwareBackend);
         }
@@ -992,7 +1061,8 @@ public final class InferenceProvider extends ContentProvider {
             return error("invalid model path");
         }
 
-        SharedPreferences prefs = context.getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE);
+        startInferenceRuntime(false);
+        SharedPreferences prefs = configPrefs();
         String prevPath = readConfiguredModelPath();
         if (!prefs.edit().putString(Config.KEY_MODEL_PATH, validatedPath).commit()) {
             return error("could not save model path");
@@ -1101,8 +1171,9 @@ public final class InferenceProvider extends ContentProvider {
     }
 
     private void reconfigureMiMo(boolean enabled) {
-        if (mMiMoBroker == null) return;
-        String previous = mMiMoBroker.configure(enabled);
+        MiMoBroker broker = enabled ? getOrCreateMiMoBroker() : mMiMoBroker;
+        if (broker == null) return;
+        String previous = broker.configure(enabled);
         android.app.BroadcastOptions options = android.app.BroadcastOptions.makeBasic();
         options.setShareIdentityEnabled(true);
         getContext().sendBroadcast(new Intent(MiMoProtocol.ACTION_RECHECK)
@@ -1147,7 +1218,7 @@ public final class InferenceProvider extends ContentProvider {
     private TextGenerator generatorFor(String backend, String requestId, double temperature,
             GenerationBudget budget) {
         if (Config.INFERENCE_BACKEND_MIMO.equals(backend)) {
-            MiMoBroker broker = mMiMoBroker;
+            MiMoBroker broker = getOrCreateMiMoBroker();
             if (broker == null) {
                 budget.retryNeeded = true;
                 return null;
@@ -1914,6 +1985,7 @@ public final class InferenceProvider extends ContentProvider {
                 && caller != Process.ROOT_UID) {
             throw new SecurityException("Only the module or shell can reset engine");
         }
+        startInferenceRuntime(false);
         if (!isMnnBackend()) {
             reconfigureMiMo(true);
             wakeMiMoWorker();
