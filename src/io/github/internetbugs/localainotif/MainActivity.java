@@ -1010,10 +1010,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
             inkBusy = true;
             Bundle input = new Bundle();
             input.putBoolean(Config.KEY_INK_SHIMMER, index == 1);
-            HyperSettingsUi.saveConfigAsync(this, OPTION_IO, null, input, result -> {
-                inkBusy = false;
-                applyConfigBundle(result, true);
-            }, () -> inkBusy = false, "无法保存摘要文字动效");
+            saveVisualConfig(input, () -> inkBusy = false, null, "无法保存摘要文字动效");
         });
     }
 
@@ -1058,23 +1055,38 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         if (mGlowStyleRow != null) mGlowStyleRow.row.setClickable(false);
         Bundle input = new Bundle();
         input.putString(Config.KEY_GLOW_STYLE, target);
-        HyperSettingsUi.saveConfigAsync(this, OPTION_IO, null, input,
-                finalResult -> {
-                    mGlowStyleBusy = false;
-                    if (mGlowStyleRow != null) mGlowStyleRow.row.setClickable(true);
-                    mLastConfig = finalResult;
-                    String actual = Config.sanitizeGlowStyle(
-                            finalResult.getString(Config.KEY_GLOW_STYLE, target));
-                    if (!actual.equals(mGlowStyle)) {
-                        setGlowStyleVisual(actual, false);
-                    }
-                },
-                () -> {
-                    mGlowStyleBusy = false;
-                    if (mGlowStyleRow != null) mGlowStyleRow.row.setClickable(true);
-                    setGlowStyleVisual(previous, false);
-                },
-                "无法保存光效风格设置");
+        saveVisualConfig(input, () -> {
+            mGlowStyleBusy = false;
+            if (mGlowStyleRow != null) mGlowStyleRow.row.setClickable(true);
+        }, () -> setGlowStyleVisual(previous, false), "无法保存光效风格设置");
+    }
+
+    /** A visual save returns its committed pair; never use it as a full model/config snapshot. */
+    private void saveVisualConfig(Bundle delta, Runnable clearBusy, Runnable rollback, String errorToast) {
+        OPTION_IO.execute(() -> {
+            Bundle reply = null;
+            try {
+                reply = getContentResolver().call(HyperSettingsUi.PROVIDER, VisualSettings.METHOD_SET,
+                        null, delta);
+            } catch (RuntimeException ignored) {}
+            Bundle saved = reply;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                clearBusy.run();
+                if (saved == null || !"0".equals(saved.getString("status"))
+                        || !saved.containsKey(Config.KEY_INK_SHIMMER)
+                        || saved.getString(Config.KEY_GLOW_STYLE) == null) {
+                    if (rollback != null) rollback.run();
+                    Toast.makeText(this, errorToast, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (mLastConfig != null) {
+                    mLastConfig.putBoolean(Config.KEY_INK_SHIMMER, saved.getBoolean(Config.KEY_INK_SHIMMER));
+                    mLastConfig.putString(Config.KEY_GLOW_STYLE, saved.getString(Config.KEY_GLOW_STYLE));
+                }
+                applyVisualRows(saved);
+            });
+        });
     }
 
     private void applySummaryDependentAlpha(boolean summaryEnabled) {
@@ -1324,17 +1336,20 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         } else {
             renderMnnBackendSubtitle();
         }
+        applyVisualRows(config);
+        renderSummaryAdvancedSubtitle(config);
+        renderModelEntry();
+    }
+
+    private void applyVisualRows(Bundle config) {
         if (!inkBusy && inkRow != null) {
             inkActive = config.getBoolean(Config.KEY_INK_SHIMMER);
             inkRow.value.setText(inkActive ? "字面反光" : "默认扫光");
         }
         if (!mGlowStyleBusy) {
-            String glowStyle = Config.sanitizeGlowStyle(
-                    config.getString(Config.KEY_GLOW_STYLE, Config.DEFAULT_GLOW_STYLE));
-            setGlowStyleVisual(glowStyle, false);
+            String style = Config.sanitizeGlowStyle(config.getString(Config.KEY_GLOW_STYLE));
+            if (!style.equals(mGlowStyle)) setGlowStyleVisual(style, false);
         }
-        renderSummaryAdvancedSubtitle(config);
-        renderModelEntry();
     }
 
     private void renderAlwaysLoadSubtitle(boolean alwaysLoad) {

@@ -64,7 +64,7 @@ public final class AboutActivity extends Activity {
     private static final int REQUEST_CODE_SAVE_LOG_AS = 1042;
     private static final String STATE_PENDING_LOG_PATH = "state_pending_log_path";
     private static final String DEFAULT_EXPORT_LOG_SUMMARY =
-            "省电 A/B 测试 · 对照 A；导出后搜索 PerfBench 查看匿名计数。";
+            "省电 A/B 测试 · 候选 B；导出后搜索 PerfBench 查看匿名计数。";
 
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
     private HyperSettingsUi.Palette mPalette;

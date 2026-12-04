@@ -321,11 +321,15 @@ final class NotificationSummaries {
     }
 
     private static boolean canAttemptInference(Bundle settings) {
-        return settings.getBoolean(Config.KEY_MODEL_READY) || settings.getBoolean(MiMoProtocol.KEY_CONNECTED);
+        // A cold MiMo host is started *by* a committed first job. Connected/verified are
+        // observations, not prerequisites for enqueue. Older providers only have those two bits.
+        return settings.getBoolean(MiMoProtocol.KEY_CAN_ENQUEUE)
+                || settings.getBoolean(Config.KEY_MODEL_READY) || settings.getBoolean(MiMoProtocol.KEY_CONNECTED);
     }
 
     private static boolean shouldKeepModelAlive(Bundle settings) {
         return settings != null
+                && !Config.INFERENCE_BACKEND_MIMO.equals(settings.getString(Config.KEY_INFERENCE_BACKEND))
                 && settings.getBoolean(Config.KEY_ALWAYS_LOAD_MODEL, Config.DEFAULT_ALWAYS_LOAD_MODEL)
                 && settings.getBoolean(Config.KEY_MODEL_READY, false);
     }

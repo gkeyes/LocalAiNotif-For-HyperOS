@@ -6,7 +6,7 @@ import java.util.concurrent.atomic.AtomicLongArray;
 
 /** TEST BRANCH ONLY. In-memory counts; no worker, alarms, per-frame logging or notification identifiers. */
 final class PerfBench {
-    static final String VARIANT = "A-control";
+    static final String VARIANT = "B-events";
     static final int FULL = 0, VISUAL = 1, WRITE = 2, OPEN = 3, BIND = 4, LOAD = 5,
             ACCEPT = 6, EMPTY = 7, CLAIM = 8, LAYOUT = 9, HWPROBE = 10, SOURCE = 11;
     private static final String[] NAMES = {"fullRead","visualRead","visualWrite","queueDbOpen","aiBindAttempt","mnnCreate","newRow","emptyClaim","claimed","glyphLayoutDraw","hwProbe","systemuiStyleFetch"};

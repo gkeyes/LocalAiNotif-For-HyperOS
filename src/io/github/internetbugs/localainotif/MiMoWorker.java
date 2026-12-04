@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.Context;
 import android.net.Uri;
+import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -33,9 +34,9 @@ final class MiMoWorker {
     private static final String WORKER = MiMoProtocol.AI_SERVICE_PACKAGE + "/llmkit-v1";
     private static final int INIT_ALREADY_INITIALIZED = 10804;
     private static final long CONTEXT_RETRY_MS = 500L;
-    private static final long IDLE_POLL_INITIAL_MS = 500L;
-    private static final long IDLE_POLL_MAX_MS = 10_000L;
-    private static final long LEASE_MS = MiMoProtocol.MAX_LEASE_MS;
+    // Short renewable ownership also recovers an orphan after a provider restart (which
+    // loses the in-memory death recipient). Do not hold a dead worker's lease to the deadline.
+    private static final long LEASE_MS = 24_000L;
     private static final long DRAIN_GRACE_MS = 3_000L;
     private static final long ACTIVE_RENEW_MS = 8_000L;
     private static final long RENEW_RETRY_MS = 5_000L;
@@ -68,13 +69,16 @@ final class MiMoWorker {
     private final ClassLoader appLoader;
     private final Handler handler;
     private final Uri brokerUri;
-    private final Runnable pollTask = this::poll;
+    private final Binder lifetime = new Binder();
+    private final MiMoDoorbell doorbell = new MiMoDoorbell();
+    private final Runnable claimTask = this::claimNext;
+    private final Runnable recoverClaim = this::ring;
     private Context context;
     private RequestState current;
     private Object kit;
     private Object aiHost;
     private Object settings;
-    private long idlePollDelayMs = IDLE_POLL_INITIAL_MS;
+    private boolean paused;
     private long nextErrorLogElapsedMs;
 
     private MiMoWorker(ClassLoader classLoader) {
@@ -107,19 +111,47 @@ final class MiMoWorker {
         }
         Context app = found.getApplicationContext();
         context = app != null ? app : found;
+        IntentFilter events = new IntentFilter(MiMoProtocol.ACTION_WORK_AVAILABLE);
+        events.addAction(MiMoProtocol.ACTION_RECHECK);
         context.registerReceiver(new BroadcastReceiver() {
-            @Override public void onReceive(Context receiverContext, Intent intent) {
-                if (MiMoProtocol.AUTHORITY.equals(getSentFromPackage() + ".provider")) {
+            @Override public void onReceive(Context ignored, Intent intent) {
+                // Android supplies this identity only when the sender opts into sharing it.
+                // Never authenticate action, target package, or an identity written into extras.
+                if (!MiMoProtocol.AUTHORITY.equals(getSentFromPackage() + ".provider")
+                        || getSentFromUid() < 0) return;
+                if (MiMoProtocol.ACTION_WORK_AVAILABLE.equals(intent.getAction())) {
+                    doorbell.workKnown();
+                    ring(); // work never cancels the active generation
+                } else if (MiMoProtocol.ACTION_RECHECK.equals(intent.getAction())) {
                     if (current != null && MiMoProtocol.leaseMatchesRevision(current.token,
                             intent.getStringExtra(MiMoProtocol.KEY_PREVIOUS_REVISION))) {
                         enterDrain(current, "推理引擎已切换或重置");
                     }
-                    schedulePoll(0L);
+                    hello();
                 }
             }
-        }, new IntentFilter(MiMoProtocol.ACTION_RECHECK), null, handler, Context.RECEIVER_EXPORTED);
+        }, events, null, handler, Context.RECEIVER_EXPORTED);
         Log.i(TAG, "AIService MiMo worker started");
-        schedulePoll(0L);
+        // Register the receiver *before* announcing it. The first probe covers previous commits.
+        hello();
+    }
+
+    private void hello() {
+        Bundle extras = new Bundle();
+        extras.putBinder(MiMoProtocol.KEY_WORKER_BINDER, lifetime);
+        try {
+            Bundle out = brokerCall(MiMoProtocol.METHOD_HELLO, null, extras);
+            if (out != null && out.getBoolean(MiMoProtocol.KEY_PAUSED)) {
+                pause();
+                return;
+            }
+            // A pre-doorbell provider returns null for an unknown method. Do one compatible
+            // claim, but do not reinstall an unbounded timer in an idle system process.
+            if (out == null || out.getBoolean(MiMoProtocol.KEY_OK)) ring();
+        } catch (RuntimeException unavailable) {
+            logErrorRateLimited("MiMo hello unavailable", unavailable);
+            // The next authenticated work edge retries registration as part of its claim.
+        }
     }
 
     private Context currentApplication() {
@@ -135,38 +167,46 @@ final class MiMoWorker {
         }
     }
 
-    private void schedulePoll(long delayMs) {
-        handler.removeCallbacks(pollTask);
-        handler.postDelayed(pollTask, delayMs);
+    private void ring() {
+        paused = false;
+        handler.removeCallbacks(recoverClaim);
+        if (doorbell.ring() && current == null) handler.post(claimTask);
     }
 
-    private void scheduleIdlePoll() {
-        long delay = idlePollDelayMs;
-        idlePollDelayMs = Math.min(IDLE_POLL_MAX_MS, Math.max(delay + 1L, delay * 2L));
-        schedulePoll(delay);
+    private void pause() {
+        paused = true;
+        doorbell.pause();
+        handler.removeCallbacks(claimTask);
+        handler.removeCallbacks(recoverClaim);
     }
 
-    private void resetIdleBackoff() {
-        idlePollDelayMs = IDLE_POLL_INITIAL_MS;
+    private void retryIn(long delay) {
+        if (delay != MiMoDoorbell.QUIET) handler.postDelayed(recoverClaim, delay);
     }
 
-    private void poll() {
-        if (context == null || current != null) return;
+    private void claimNext() {
+        if (paused || context == null || current != null) return;
+        doorbell.beforeClaim();
         try {
             Bundle request = new Bundle();
             request.putString(MiMoProtocol.KEY_WORKER, WORKER);
+            // A provider restarted under a still-running host can relink on its first real job.
+            request.putBinder(MiMoProtocol.KEY_WORKER_BINDER, lifetime);
             request.putLong(MiMoProtocol.KEY_LEASE_MS, LEASE_MS);
             Bundle claim = brokerCall(MiMoProtocol.METHOD_CLAIM, null, request);
-            if (claim != null && claim.getBoolean(MiMoProtocol.KEY_PAUSED)) return;
+            if (claim != null && claim.getBoolean(MiMoProtocol.KEY_PAUSED)) {
+                pause();
+                return;
+            }
             if (claim == null || !claim.getBoolean(MiMoProtocol.KEY_OK, false)) {
-                scheduleIdlePoll();
+                retryIn(doorbell.failed());
                 return;
             }
             if (!claim.getBoolean(MiMoProtocol.KEY_FOUND, false)) {
-                scheduleIdlePoll();
+                retryIn(doorbell.empty(System.currentTimeMillis(), claim.getLong(MiMoProtocol.KEY_NEXT_LEASE_AT)));
                 return;
             }
-            resetIdleBackoff();
+            doorbell.workKnown();
             String id = claim.getString(MiMoProtocol.KEY_ID);
             String token = claim.getString(MiMoProtocol.KEY_TOKEN);
             String prompt = claim.getString(MiMoProtocol.KEY_TEXT);
@@ -193,7 +233,7 @@ final class MiMoWorker {
             if (state != null) {
                 enterDrain(state, "提交原厂 LLMKit 失败：" + errorType(t));
             } else {
-                scheduleIdlePoll();
+                retryIn(doorbell.failed());
             }
         }
     }
@@ -643,8 +683,9 @@ final class MiMoWorker {
         state.closed = true;
         state.answer.setLength(0);
         current = null;
-        resetIdleBackoff();
-        schedulePoll(250L);
+        // One more probe drains any buffered rows, including work that arrived before the
+        // receiver got CPU. A true empty reply ends this drain; it does not arrange another.
+        if (!paused) handler.post(claimTask);
     }
 
     private void release(String id, String token) {

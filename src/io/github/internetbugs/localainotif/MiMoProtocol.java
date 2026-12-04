@@ -10,7 +10,13 @@ public final class MiMoProtocol {
     public static final String AUTHORITY = Config.AUTHORITY;
     public static final String URI = "content://" + AUTHORITY;
 
+    static final String ACTION_WORK_AVAILABLE = AUTHORITY + ".MIMO_WORK_AVAILABLE";
     static final String ACTION_RECHECK = AUTHORITY + ".MIMO_RECHECK";
+    static final String METHOD_HELLO = "mimo_hello";
+    static final String KEY_WORKER_BINDER = "mimoWorkerBinder";
+    static final String KEY_CAN_ENQUEUE = "mimoCanEnqueue";
+    static final String KEY_NEXT_LEASE_AT = "mimoNextLeaseAt";
+    static final String KEY_LEASE_UNTIL = "mimoLeaseUntil";
     static final String KEY_PREVIOUS_REVISION = "mimoPreviousRevision";
 
     static boolean leaseMatchesRevision(String token, String revision) {
@@ -73,7 +79,7 @@ public final class MiMoProtocol {
     private MiMoProtocol() {}
 
     public static boolean isWorkerMethod(String method) {
-        return METHOD_CLAIM.equals(method) || METHOD_RENEW.equals(method)
+        return METHOD_HELLO.equals(method) || METHOD_CLAIM.equals(method) || METHOD_RENEW.equals(method)
                 || METHOD_COMPLETE.equals(method) || METHOD_FAIL.equals(method)
                 || METHOD_RELEASE.equals(method);
     }

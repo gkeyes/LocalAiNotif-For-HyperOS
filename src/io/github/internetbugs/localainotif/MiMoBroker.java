@@ -1,7 +1,9 @@
 package io.github.internetbugs.localainotif;
 
+import android.app.BroadcastOptions;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
@@ -9,6 +11,8 @@ import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 import android.os.Binder;
 import android.os.Bundle;
+import android.os.IBinder;
+import android.os.RemoteException;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -37,7 +41,7 @@ public final class MiMoBroker {
     private static final int MAX_SYNCHRONOUS_WAITERS = 4;
     private static final long TERMINAL_RETENTION_MS = 10L * 60L * 1000L;
     private static final long WAIT_RECHECK_MS = 1_000L;
-    private static final long WORKER_READY_WINDOW_MS = 15_000L;
+    private static final String RESET_ERROR = "推理引擎已切换或重置";
 
     private static final String TABLE = "requests";
     private static final String COL_ID = "id";
@@ -54,39 +58,65 @@ public final class MiMoBroker {
     private static final String COL_ATTEMPTS = "attempts";
     private static final String COL_CREATED = "created_at";
     private static final String COL_UPDATED = "updated_at";
+    private static final String LEASE_OWNER_SELECTION = "id=? AND state=? AND lease_token=?";
+    // Null (including terminal/deadline-limited/exhausted rows) means no more scheduled claims.
+    private static final String NEXT_RETRY_LEASE_SQL = "SELECT MIN(lease_until) FROM requests"
+            + " WHERE state=? AND lease_until>? AND lease_until<deadline_at AND attempts<?";
 
     private final Context context;
     private final Store store;
+    // This broker is the database's sole creator. Cache the one cold existence check;
+    // the first producer flips false to true under the same lock as claim.
+    private Boolean queueExists;
     private final ConcurrentHashMap<String, WaitSlot> waiters = new ConcurrentHashMap<>();
     private final Semaphore synchronousWaiters = new Semaphore(MAX_SYNCHRONOUS_WAITERS, true);
-    private volatile int aiServiceUid;
-    private volatile long lastWorkerContactElapsedMs;
-    private volatile boolean generationVerified;
+    private final Runnable wakeWorker;
+    private final Runnable workerDied;
+    private final MiMoDoorbell.Link<Registration> link = new MiMoDoorbell.Link<>();
+    private final MiMoDoorbell.Hints hints = new MiMoDoorbell.Hints();
+    private int aiServiceUid = -1;
     private String revision = UUID.randomUUID().toString();
+    private boolean configured;
     private boolean enabled;
 
     synchronized String configure(boolean useMiMo) {
         String previous = revision;
+        boolean reset = configured;
+        configured = true;
         revision = UUID.randomUUID().toString();
+        enabled = false; // fail closed if the reset cannot be committed
+        unlinkWorker();
+        hints.acknowledged();
+        if (reset && hasQueue()) {
+            // No old pending job or late terminal result may cross a backend switch/reset.
+            ContentValues failed = failedValues(RESET_ERROR, System.currentTimeMillis());
+            store.getWritableDatabase().update(TABLE, failed, COL_STATE + " IN (?,?)",
+                    new String[]{MiMoProtocol.STATE_RUNNING, MiMoProtocol.STATE_PENDING});
+            for (WaitSlot slot : waiters.values()) slot.signal();
+        }
         enabled = useMiMo;
-        lastWorkerContactElapsedMs = 0L;
-        generationVerified = false;
         return previous;
     }
 
-    boolean isGenerationVerified() {
-        return isWorkerReady() && generationVerified;
+    synchronized boolean isGenerationVerified() {
+        return isWorkerReady() && link.verified();
     }
 
-    public MiMoBroker(Context value) {
+    public MiMoBroker(Context value) { this(value, () -> {}, () -> {}); }
+
+    MiMoBroker(Context value, Runnable wakeWorker, Runnable workerDied) {
         if (value == null) throw new IllegalArgumentException("context == null");
         Context app = value.getApplicationContext();
         context = app != null ? app : value;
-        store = new Store(context);
-        // Open eagerly so InferenceProvider.onCreate fails early instead of on the first notification.
-        store.getWritableDatabase();
-        PerfBench.hit(PerfBench.OPEN);
-        aiServiceUid = resolveAiServiceUid();
+        this.wakeWorker = wakeWorker;
+        this.workerDied = workerDied;
+        store = new Store(context); // SQLiteOpenHelper stays unopened until queue work.
+    }
+
+    /** Called under the broker lock. An empty host probe need not create a database. */
+    private boolean hasQueue() {
+        if (queueExists == null) queueExists = context.getDatabasePath(DB_NAME).isFile();
+        return queueExists;
     }
 
     /** Returns whether {@code method} belongs to the private AIService worker protocol. */
@@ -94,12 +124,54 @@ public final class MiMoBroker {
         return MiMoProtocol.isWorkerMethod(method);
     }
 
-    /** True while the authenticated AIService worker has contacted the broker recently. */
-    boolean isWorkerReady() {
-        long last = lastWorkerContactElapsedMs;
-        if (last <= 0L) return false;
-        long now = SystemClock.elapsedRealtime();
-        return now >= last && now - last <= WORKER_READY_WINDOW_MS;
+    /** A live authenticated process, not a claim timestamp or a promise of model success. */
+    synchronized boolean isWorkerReady() {
+        Registration worker = link.current();
+        return enabled && worker != null && worker.binder.isBinderAlive();
+    }
+
+    private final class Registration implements IBinder.DeathRecipient {
+        final IBinder binder;
+        Bundle lease; // id + ownership token only, never the claim's text or JSON
+
+        Registration(IBinder binder) { this.binder = binder; }
+
+        @Override public void binderDied() {
+            synchronized (MiMoBroker.this) {
+                if (!link.forget(this)) return;
+                // A confirmed death can release this exact lease immediately. Also cover death
+                // after complete but before the final probe, even if a producer stopped waiting.
+                hints.acknowledged();
+                try {
+                    if (lease != null) releaseTrusted(lease);
+                    hintPendingAfterDeath();
+                } catch (RuntimeException unavailable) {
+                    Log.w(TAG, "Could not recover dead worker; normal lease/deadline still apply");
+                }
+            }
+            workerDied.run();
+        }
+    }
+
+    private boolean registerTrusted(IBinder binder) {
+        if (binder == null) return false;
+        Registration current = link.current();
+        if (current != null && current.binder == binder) return binder.isBinderAlive();
+        Registration next = new Registration(binder);
+        try {
+            binder.linkToDeath(next, 0);
+        } catch (RemoteException dead) {
+            return false;
+        }
+        // link before publication, under the same lock as binderDied. A late old death is inert.
+        unlinkWorker();
+        link.replace(next);
+        return true;
+    }
+
+    private void unlinkWorker() {
+        Registration worker = link.current();
+        if (link.forget(worker)) worker.binder.unlinkToDeath(worker, 0);
     }
 
     /**
@@ -108,33 +180,64 @@ public final class MiMoBroker {
      */
     public synchronized Bundle handleWorkerCall(String method, String arg, Bundle extras) {
         enforceAiServiceCaller();
-        boolean claim = MiMoProtocol.METHOD_CLAIM.equals(method);
-        if (!claim && !MiMoProtocol.leaseMatchesRevision(string(extras, MiMoProtocol.KEY_TOKEN), revision)) {
-            // Settle only the old SQLite lease. Never publish its result or refresh current readiness.
-            finishTrusted(false, "推理引擎已切换或重置", extras);
-            Bundle reply = ok();
-            reply.putBoolean(MiMoProtocol.KEY_FOUND, false);
+        boolean hello = MiMoProtocol.METHOD_HELLO.equals(method);
+        if (hello || MiMoProtocol.METHOD_CLAIM.equals(method)) {
+            if (!enabled) {
+                Bundle reply = ok();
+                reply.putBoolean(MiMoProtocol.KEY_PAUSED, true);
+                return reply;
+            }
+            IBinder binder = extras == null ? null : extras.getBinder(MiMoProtocol.KEY_WORKER_BINDER);
+            if ((hello || binder != null) && !registerTrusted(binder)) return error("no live worker binder");
+            if (hello) return ok(); // the receiver is already installed; worker claims immediately
+            Bundle claim = claimTrusted(arg, extras);
+            if (claim.getBoolean(MiMoProtocol.KEY_OK) && !claim.getBoolean(MiMoProtocol.KEY_FOUND)) PerfBench.hit(PerfBench.EMPTY);
+            if (binder != null && claim.getBoolean(MiMoProtocol.KEY_OK)) {
+                hints.acknowledged();
+                Registration owner = link.current();
+                if (claim.getBoolean(MiMoProtocol.KEY_FOUND)) {
+                    Bundle lease = new Bundle(3);
+                    lease.putString(MiMoProtocol.KEY_ID, claim.getString(MiMoProtocol.KEY_ID));
+                    lease.putString(MiMoProtocol.KEY_TOKEN, claim.getString(MiMoProtocol.KEY_TOKEN));
+                    lease.putLong(MiMoProtocol.KEY_LEASE_UNTIL, claim.getLong(MiMoProtocol.KEY_LEASE_UNTIL));
+                    owner.lease = lease;
+                } else {
+                    owner.lease = null;
+                }
+            }
+            return claim; // an older authenticated worker can still claim without a binder
+        }
+        if (!hasQueue()) return notFound();
+        String token = string(extras, MiMoProtocol.KEY_TOKEN);
+        if (!MiMoProtocol.leaseMatchesRevision(token, revision)) {
+            // A restarted provider has a fresh revision but the persisted stable ID still belongs
+            // to its waiter. Requeue only the exact unexpired old lease, never accept its output.
+            // Explicit resets have already terminalized old rows, so release cannot revive them.
+            if (enabled) hintRequeued(releaseTrusted(extras));
+            else finishTrusted(false, RESET_ERROR, extras);
+            return notFound();
+        }
+        Registration owner = link.current();
+        boolean owns = owner != null && token.equals(string(owner.lease, MiMoProtocol.KEY_TOKEN));
+        if (MiMoProtocol.METHOD_RENEW.equals(method)) {
+            Bundle reply = renewTrusted(extras);
+            if (owns && reply.getBoolean(MiMoProtocol.KEY_OK)) {
+                if (reply.getBoolean(MiMoProtocol.KEY_FOUND)) owner.lease.putLong(
+                        MiMoProtocol.KEY_LEASE_UNTIL, reply.getLong(MiMoProtocol.KEY_LEASE_UNTIL));
+                else owner.lease = null;
+            }
             return reply;
         }
-        if (!enabled && claim) {
-            lastWorkerContactElapsedMs = 0L;
-            generationVerified = false;
-            Bundle reply = new Bundle();
-            reply.putBoolean(MiMoProtocol.KEY_PAUSED, true);
-            return reply;
-        }
-        if (!isWorkerReady()) generationVerified = false;
-        lastWorkerContactElapsedMs = SystemClock.elapsedRealtime();
-        if (MiMoProtocol.METHOD_CLAIM.equals(method)) return claimTrusted(arg, extras);
-        if (MiMoProtocol.METHOD_RENEW.equals(method)) return renewTrusted(extras);
         boolean complete = MiMoProtocol.METHOD_COMPLETE.equals(method);
-        if (complete || MiMoProtocol.METHOD_FAIL.equals(method)) {
-            Bundle reply = finishTrusted(complete, arg, extras);
-            if (reply.getBoolean(MiMoProtocol.KEY_FOUND)) generationVerified = complete;
-            return reply;
+        boolean release = MiMoProtocol.METHOD_RELEASE.equals(method);
+        if (!release && !complete && !MiMoProtocol.METHOD_FAIL.equals(method)) return error("unknown MiMo worker method");
+        Bundle reply = release ? releaseTrusted(extras) : finishTrusted(complete, arg, extras);
+        if (owns && reply.getBoolean(MiMoProtocol.KEY_OK)) {
+            owner.lease = null;
+            if (!release && reply.getBoolean(MiMoProtocol.KEY_FOUND)) link.result(owner, complete);
         }
-        if (MiMoProtocol.METHOD_RELEASE.equals(method)) return releaseTrusted(extras);
-        return error("unknown MiMo worker method");
+        if (release) hintRequeued(reply);
+        return reply;
     }
 
     /**
@@ -182,34 +285,8 @@ public final class MiMoBroker {
 
         WaitSlot slot = acquireWaitSlot(id);
         try {
-            SQLiteDatabase db = store.getWritableDatabase();
-            ContentValues values = new ContentValues();
-            values.put(COL_ID, id);
-            values.put(COL_HASH, requestHash);
-            values.put(COL_PROMPT, userPrompt);
-            values.put(COL_JSON, requestJson);
-            values.put(COL_STATE, MiMoProtocol.STATE_PENDING);
-            values.put(COL_LEASE_UNTIL, 0L);
-            values.put(COL_DEADLINE, deadline);
-            values.put(COL_ATTEMPTS, 0);
-            values.put(COL_CREATED, now);
-            values.put(COL_UPDATED, now);
-            long inserted = db.insertWithOnConflict(TABLE, null, values,
-                    SQLiteDatabase.CONFLICT_IGNORE);
-            if (inserted < 0) {
-                Job existing = readJob(db, id);
-                if (existing == null) return error("request id collision");
-                if (!requestHash.equals(existing.requestHash)) {
-                    return error("stable request id reused with different request");
-                }
-                // Do not silently resurrect a terminal request: Binder retries must join its result.
-                if (MiMoProtocol.isTerminalState(existing.state)) return resultBundle(existing);
-            } else {
-                slot.benchQueuedAtNs = SystemClock.elapsedRealtimeNanos();
-                PerfBench.hit(PerfBench.ACCEPT);
-                prune(db, now);
-            }
-            return await(id, slot, waitMs);
+            Bundle existing = insertOrJoin(id, requestHash, requestJson, userPrompt, now, deadline);
+            return existing != null ? existing : await(id, slot, waitMs);
         } catch (RuntimeException exception) {
             Log.e(TAG, "MiMo enqueue/wait failed", exception);
             return retryableError("broker unavailable");
@@ -221,11 +298,81 @@ public final class MiMoBroker {
         }
     }
 
+    /** Serialize commit + hint with claim/reset, but never hold the broker lock while waiting. */
+    private synchronized Bundle insertOrJoin(String id, String hash, String json, String prompt,
+            long now, long deadline) {
+        if (!enabled) return error(RESET_ERROR);
+        SQLiteDatabase db = store.getWritableDatabase();
+        queueExists = true;
+        ContentValues values = new ContentValues();
+        values.put(COL_ID, id);
+        values.put(COL_HASH, hash);
+        values.put(COL_PROMPT, prompt);
+        values.put(COL_JSON, json);
+        values.put(COL_STATE, MiMoProtocol.STATE_PENDING);
+        values.put(COL_LEASE_UNTIL, 0L);
+        values.put(COL_DEADLINE, deadline);
+        values.put(COL_ATTEMPTS, 0);
+        values.put(COL_CREATED, now);
+        values.put(COL_UPDATED, now);
+        if (db.insertWithOnConflict(TABLE, null, values, SQLiteDatabase.CONFLICT_IGNORE) < 0) {
+            Job existing = readJob(db, id);
+            if (existing == null) return error("request id collision");
+            if (!hash.equals(existing.requestHash)) return error("stable request id reused with different request");
+            // Join (never resurrect) the existing row. Its waiter also covers a missed hint.
+            return MiMoProtocol.isTerminalState(existing.state) ? resultBundle(existing) : null;
+        }
+        WaitSlot bench = waiters.get(id);
+        if (bench != null) bench.benchQueuedAtNs = SystemClock.elapsedRealtimeNanos();
+        PerfBench.hit(PerfBench.ACCEPT);
+        // insertWithOnConflict above is an autocommit, not an uncommitted SQLite transaction.
+        hintCommittedWork(deadline);
+        prune(db, now);
+        return null;
+    }
+
+    /** Only invoked for a committed pending row. A hint is lossy and carries no request data. */
+    private synchronized void hintCommittedWork(long deadline) {
+        Registration live = isWorkerReady() ? link.current() : null;
+        long leaseUntil = live == null || live.lease == null ? 0L : live.lease.getLong(MiMoProtocol.KEY_LEASE_UNTIL);
+        if (!enabled || !hints.due(SystemClock.elapsedRealtime(), System.currentTimeMillis(), deadline, leaseUntil)) return;
+        long identity = Binder.clearCallingIdentity();
+        try {
+            try {
+                BroadcastOptions options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true);
+                context.sendBroadcast(new Intent(MiMoProtocol.ACTION_WORK_AVAILABLE)
+                        .setPackage(MiMoProtocol.AI_SERVICE_PACKAGE).addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY),
+                        null, options.toBundle());
+            } catch (RuntimeException unavailable) {
+                Log.w(TAG, "Could not deliver MiMo work hint");
+            }
+            if (live == null) wakeWorker.run(); // bounded cold start; hello probes after registration
+        } catch (RuntimeException unavailable) {
+            Log.w(TAG, "Could not wake MiMo host for queued work");
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
+    }
+
+    private synchronized Job observeActive(String id, long elapsedDeadline) {
+        SQLiteDatabase db = store.getReadableDatabase();
+        Job job = readJob(db, id);
+        long now = System.currentTimeMillis();
+        if (enabled && job != null && MiMoProtocol.STATE_RUNNING.equals(job.state)
+                && job.leaseUntil <= now && job.deadlineAt > now) {
+            maintain(db, now); // e.g. claim reply lost, or provider restarted before binderDied
+            job = readJob(db, id);
+        }
+        if (enabled && job != null && MiMoProtocol.STATE_PENDING.equals(job.state)
+                && SystemClock.elapsedRealtime() < elapsedDeadline) hintCommittedWork(job.deadlineAt);
+        return job;
+    }
+
     private Bundle await(String id, WaitSlot slot, long waitMs) {
         long elapsedDeadline = safeAdd(SystemClock.elapsedRealtime(), waitMs);
         long observed = slot.version();
         while (true) {
-            Job job = readJob(store.getReadableDatabase(), id);
+            Job job = observeActive(id, elapsedDeadline);
             if (job == null) return retryableError("request disappeared");
             if (MiMoProtocol.isTerminalState(job.state)) return resultBundle(job);
 
@@ -268,6 +415,7 @@ public final class MiMoBroker {
         long requestedLease = extras == null ? MiMoProtocol.DEFAULT_LEASE_MS
                 : extras.getLong(MiMoProtocol.KEY_LEASE_MS, MiMoProtocol.DEFAULT_LEASE_MS);
         long leaseMs = MiMoProtocol.clampLeaseMs(requestedLease);
+        if (!hasQueue()) return notFound();
         long now = System.currentTimeMillis();
         SQLiteDatabase db = store.getWritableDatabase();
         Cursor cursor = null;
@@ -288,10 +436,17 @@ public final class MiMoBroker {
                             COL_DEADLINE},
                     selection, selectionArgs, null, null, COL_CREATED + " ASC", "1");
             if (!cursor.moveToFirst()) {
-                PerfBench.hit(PerfBench.EMPTY);
-                db.setTransactionSuccessful();
                 Bundle out = ok();
                 out.putBoolean(MiMoProtocol.KEY_FOUND, false);
+                // A replacement host can arrive before an orphan's lease expires. Give it one
+                // precise wake-up only if there is an actual live row that could be retried.
+                if (requestedId == null || requestedId.isEmpty()) {
+                    try (Cursor next = db.rawQuery(NEXT_RETRY_LEASE_SQL, new String[]{
+                            MiMoProtocol.STATE_RUNNING, Long.toString(now), Integer.toString(MAX_ATTEMPTS)})) {
+                        if (next.moveToFirst() && !next.isNull(0)) out.putLong(MiMoProtocol.KEY_NEXT_LEASE_AT, next.getLong(0));
+                    }
+                }
+                db.setTransactionSuccessful();
                 return out;
             }
             String id = cursor.getString(0);
@@ -305,7 +460,8 @@ public final class MiMoBroker {
             running.put(COL_STATE, MiMoProtocol.STATE_RUNNING);
             running.put(COL_WORKER, worker);
             running.put(COL_TOKEN, token);
-            running.put(COL_LEASE_UNTIL, Math.min(safeAdd(now, leaseMs), hardDeadline));
+            long leaseUntil = Math.min(safeAdd(now, leaseMs), hardDeadline);
+            running.put(COL_LEASE_UNTIL, leaseUntil);
             running.put(COL_ATTEMPTS, attempts);
             running.put(COL_UPDATED, now);
             int changed = db.update(TABLE, running, COL_ID + "=? AND " + COL_STATE + "=?",
@@ -328,6 +484,7 @@ public final class MiMoBroker {
             out.putLong(MiMoProtocol.KEY_CREATED_AT, created);
             out.putLong(MiMoProtocol.KEY_UPDATED_AT, now);
             out.putLong(MiMoProtocol.KEY_DEADLINE_AT, hardDeadline);
+            out.putLong(MiMoProtocol.KEY_LEASE_UNTIL, leaseUntil);
             return out;
         } catch (RuntimeException exception) {
             Log.e(TAG, "MiMo claim failed", exception);
@@ -359,7 +516,8 @@ public final class MiMoBroker {
             return out;
         }
         ContentValues values = new ContentValues();
-        values.put(COL_LEASE_UNTIL, Math.min(safeAdd(now, leaseMs), deadline));
+        long leaseUntil = Math.min(safeAdd(now, leaseMs), deadline);
+        values.put(COL_LEASE_UNTIL, leaseUntil);
         values.put(COL_UPDATED, now);
         int changed = db.update(TABLE, values,
                 COL_ID + "=? AND " + COL_STATE + "=? AND " + COL_TOKEN + "=? AND "
@@ -368,6 +526,7 @@ public final class MiMoBroker {
                         Long.toString(now), Long.toString(now)});
         Bundle out = ok();
         out.putBoolean(MiMoProtocol.KEY_FOUND, changed == 1);
+        if (changed == 1) out.putLong(MiMoProtocol.KEY_LEASE_UNTIL, leaseUntil);
         return out;
     }
 
@@ -425,7 +584,7 @@ public final class MiMoBroker {
         try {
             maintainLocked(db, now);
             cursor = db.query(TABLE, new String[]{COL_ATTEMPTS, COL_DEADLINE},
-                    COL_ID + "=? AND " + COL_STATE + "=? AND " + COL_TOKEN + "=?",
+                    LEASE_OWNER_SELECTION,
                     new String[]{id, MiMoProtocol.STATE_RUNNING, token},
                     null, null, null, "1");
             if (!cursor.moveToFirst()) {
@@ -452,16 +611,33 @@ public final class MiMoBroker {
             values.put(COL_LEASE_UNTIL, 0L);
             values.put(COL_UPDATED, now);
             int changed = db.update(TABLE, values,
-                    COL_ID + "=? AND " + COL_STATE + "=? AND " + COL_TOKEN + "=?",
+                    LEASE_OWNER_SELECTION,
                     new String[]{id, MiMoProtocol.STATE_RUNNING, token});
             db.setTransactionSuccessful();
             Bundle out = ok();
             out.putBoolean(MiMoProtocol.KEY_FOUND, changed == 1);
+            if (changed == 1 && !terminal) out.putLong(MiMoProtocol.KEY_DEADLINE_AT, deadline);
             return out;
         } finally {
             if (cursor != null) cursor.close();
-            db.endTransaction();
+            db.endTransaction(); // release is visible before the caller can send a hint
             if (terminal) signal(id);
+        }
+    }
+
+    private void hintRequeued(Bundle release) {
+        long deadline = release.getLong(MiMoProtocol.KEY_DEADLINE_AT);
+        if (deadline > 0) hintCommittedWork(deadline);
+    }
+
+    private void hintPendingAfterDeath() {
+        if (!enabled || !hasQueue()) return;
+        long now = System.currentTimeMillis();
+        try (Cursor row = store.getReadableDatabase().query(TABLE, new String[]{COL_DEADLINE},
+                COL_STATE + "=? AND " + COL_DEADLINE + ">? AND " + COL_ATTEMPTS + "<?",
+                new String[]{MiMoProtocol.STATE_PENDING, Long.toString(now), Integer.toString(MAX_ATTEMPTS)},
+                null, null, null, "1")) {
+            if (row.moveToFirst()) hintCommittedWork(row.getLong(0));
         }
     }
 
@@ -511,27 +687,13 @@ public final class MiMoBroker {
 
     /** Must run inside the caller's write transaction. */
     private void maintainLocked(SQLiteDatabase db, long now) {
-        ContentValues deadlineFailed = new ContentValues();
-        deadlineFailed.put(COL_STATE, MiMoProtocol.STATE_FAILED);
-        scrubTerminalInput(deadlineFailed);
-        deadlineFailed.put(COL_ERROR, MiMoProtocol.DEADLINE_ERROR);
-        deadlineFailed.putNull(COL_RESULT);
-        deadlineFailed.putNull(COL_TOKEN);
-        deadlineFailed.put(COL_LEASE_UNTIL, 0L);
-        deadlineFailed.put(COL_UPDATED, now);
+        ContentValues deadlineFailed = failedValues(MiMoProtocol.DEADLINE_ERROR, now);
         db.update(TABLE, deadlineFailed,
                 COL_STATE + " IN (?,?) AND " + COL_DEADLINE + "<=?",
                 new String[]{MiMoProtocol.STATE_PENDING, MiMoProtocol.STATE_RUNNING,
                         Long.toString(now)});
 
-        ContentValues exhausted = new ContentValues();
-        exhausted.put(COL_STATE, MiMoProtocol.STATE_FAILED);
-        scrubTerminalInput(exhausted);
-        exhausted.put(COL_ERROR, "worker retry limit exceeded");
-        exhausted.putNull(COL_RESULT);
-        exhausted.putNull(COL_TOKEN);
-        exhausted.put(COL_LEASE_UNTIL, 0L);
-        exhausted.put(COL_UPDATED, now);
+        ContentValues exhausted = failedValues("worker retry limit exceeded", now);
         db.update(TABLE, exhausted,
                 COL_STATE + "=? AND " + COL_LEASE_UNTIL + ">0 AND "
                         + COL_LEASE_UNTIL + "<=? AND " + COL_ATTEMPTS + ">=?",
@@ -553,7 +715,7 @@ public final class MiMoBroker {
         prune(db, now);
     }
 
-    private void expireOne(String id, long now, String reason) {
+    private static ContentValues failedValues(String reason, long now) {
         ContentValues values = new ContentValues();
         values.put(COL_STATE, MiMoProtocol.STATE_FAILED);
         scrubTerminalInput(values);
@@ -562,7 +724,11 @@ public final class MiMoBroker {
         values.putNull(COL_TOKEN);
         values.put(COL_LEASE_UNTIL, 0L);
         values.put(COL_UPDATED, now);
-        int changed = store.getWritableDatabase().update(TABLE, values,
+        return values;
+    }
+
+    private void expireOne(String id, long now, String reason) {
+        int changed = store.getWritableDatabase().update(TABLE, failedValues(reason, now),
                 COL_ID + "=? AND " + COL_STATE + " IN (?,?) AND " + COL_DEADLINE + "<=?",
                 new String[]{id, MiMoProtocol.STATE_PENDING, MiMoProtocol.STATE_RUNNING,
                         Long.toString(now)});
@@ -582,7 +748,7 @@ public final class MiMoBroker {
 
     private static long readDeadline(SQLiteDatabase db, String id, String token) {
         Cursor cursor = db.query(TABLE, new String[]{COL_DEADLINE},
-                COL_ID + "=? AND " + COL_STATE + "=? AND " + COL_TOKEN + "=?",
+                LEASE_OWNER_SELECTION,
                 new String[]{id, MiMoProtocol.STATE_RUNNING, token},
                 null, null, null, "1");
         try {
@@ -595,7 +761,7 @@ public final class MiMoBroker {
     private static Job readJob(SQLiteDatabase db, String id) {
         Cursor cursor = db.query(TABLE,
                 new String[]{COL_HASH, COL_STATE, COL_RESULT, COL_ERROR, COL_WORKER,
-                        COL_ATTEMPTS, COL_CREATED, COL_UPDATED, COL_DEADLINE},
+                        COL_ATTEMPTS, COL_CREATED, COL_UPDATED, COL_DEADLINE, COL_LEASE_UNTIL},
                 COL_ID + "=?", new String[]{id}, null, null, null, "1");
         try {
             if (!cursor.moveToFirst()) return null;
@@ -603,7 +769,7 @@ public final class MiMoBroker {
                     cursor.isNull(2) ? null : cursor.getString(2),
                     cursor.isNull(3) ? null : cursor.getString(3),
                     cursor.isNull(4) ? null : cursor.getString(4),
-                    cursor.getInt(5), cursor.getLong(6), cursor.getLong(7), cursor.getLong(8));
+                    cursor.getInt(5), cursor.getLong(6), cursor.getLong(7), cursor.getLong(8), cursor.getLong(9));
         } finally {
             cursor.close();
         }
@@ -712,6 +878,12 @@ public final class MiMoBroker {
         return out;
     }
 
+    private static Bundle notFound() {
+        Bundle reply = ok();
+        reply.putBoolean(MiMoProtocol.KEY_FOUND, false);
+        return reply;
+    }
+
     private static Bundle retryableError(String message) {
         Bundle reply = error(message);
         reply.putBoolean(MiMoProtocol.STATUS_RETRY, true);
@@ -736,9 +908,10 @@ public final class MiMoBroker {
         final long createdAt;
         final long updatedAt;
         final long deadlineAt;
+        final long leaseUntil;
 
         Job(String id, String requestHash, String state, String result, String error,
-                String worker, int attempts, long createdAt, long updatedAt, long deadlineAt) {
+                String worker, int attempts, long createdAt, long updatedAt, long deadlineAt, long leaseUntil) {
             this.id = id;
             this.requestHash = requestHash;
             this.state = state;
@@ -749,12 +922,13 @@ public final class MiMoBroker {
             this.createdAt = createdAt;
             this.updatedAt = updatedAt;
             this.deadlineAt = deadlineAt;
+            this.leaseUntil = leaseUntil;
         }
     }
 
     private static final class WaitSlot {
         int references;
-        volatile long benchQueuedAtNs; // in-process; lost/stale stamps are not counted as latency samples
+        volatile long benchQueuedAtNs; // test branch only, never persisted
         private long generation;
 
         synchronized long version() {
@@ -776,6 +950,11 @@ public final class MiMoBroker {
         Store(Context context) {
             super(context, DB_NAME, null, DB_VERSION);
             setWriteAheadLoggingEnabled(true);
+        }
+
+        @Override public void onOpen(SQLiteDatabase db) {
+            super.onOpen(db);
+            PerfBench.hit(PerfBench.OPEN);
         }
 
         @Override public void onCreate(SQLiteDatabase db) {
