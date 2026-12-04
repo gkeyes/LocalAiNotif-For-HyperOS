@@ -11,6 +11,12 @@ public final class MiMoProtocol {
     public static final String URI = "content://" + AUTHORITY;
 
     static final String ACTION_RECHECK = AUTHORITY + ".MIMO_RECHECK";
+    static final String KEY_PREVIOUS_REVISION = "mimoPreviousRevision";
+
+    static boolean leaseMatchesRevision(String token, String revision) {
+        return token != null && revision != null && token.startsWith(revision + ":");
+    }
+
     static final String KEY_PAUSED = "mimoPaused";
     static final String KEY_CONNECTED = "mimoConnected";
     static final String STATUS_RETRY = "mimo_retry";

@@ -36,6 +36,7 @@ final class MiMoWorker {
     private static final long IDLE_POLL_INITIAL_MS = 500L;
     private static final long IDLE_POLL_MAX_MS = 10_000L;
     private static final long LEASE_MS = MiMoProtocol.MAX_LEASE_MS;
+    private static final long DRAIN_GRACE_MS = 3_000L;
     private static final long ACTIVE_RENEW_MS = 8_000L;
     private static final long RENEW_RETRY_MS = 5_000L;
     private static final long FINISH_RETRY_MS = 1_000L;
@@ -109,6 +110,10 @@ final class MiMoWorker {
         context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context receiverContext, Intent intent) {
                 if (MiMoProtocol.AUTHORITY.equals(getSentFromPackage() + ".provider")) {
+                    if (current != null && MiMoProtocol.leaseMatchesRevision(current.token,
+                            intent.getStringExtra(MiMoProtocol.KEY_PREVIOUS_REVISION))) {
+                        enterDrain(current, "推理引擎已切换或重置");
+                    }
                     schedulePoll(0L);
                 }
             }
@@ -336,7 +341,7 @@ final class MiMoWorker {
         state.chatStarted = true;
         if (warm) Log.i(TAG, "Reusing initialized offline model for " + state.id);
         handler.post(() -> {
-            if (!owns(state)) return;
+            if (!owns(state) || state.draining) return;
             if (deadlineExpired(state, System.currentTimeMillis())) {
                 enterDrain(state, MiMoProtocol.DEADLINE_ERROR);
                 return;
@@ -486,7 +491,7 @@ final class MiMoWorker {
                 if (found) {
                     Log.i(TAG, "Committed terminal broker state for " + state.id);
                 } else {
-                    discardOutput(state);
+                    startDrain(state);
                     Log.w(TAG, "Terminal callback lost broker lease for " + state.id);
                 }
             } else {
@@ -573,7 +578,7 @@ final class MiMoWorker {
 
     private void enterDrain(RequestState state, String reason) {
         if (!owns(state)) return;
-        discardOutput(state);
+        startDrain(state);
         if (!state.finishRequested) {
             requestFinish(state, false, reason);
         } else if (!state.brokerTerminalSettled) {
@@ -586,14 +591,21 @@ final class MiMoWorker {
 
     private void markLeaseLost(RequestState state) {
         if (!owns(state)) return;
-        discardOutput(state);
+        startDrain(state);
         state.brokerTerminalSettled = true;
         Log.w(TAG, "Broker lease was lost for " + state.id + "; waiting for vendor terminal");
         maybeRetire(state);
     }
 
-    static void discardOutput(RequestState state) {
-        if (state == null) return;
+    private void startDrain(RequestState state) {
+        if (state.draining) return;
+        discardOutput(state, SystemClock.uptimeMillis());
+        handler.postDelayed(() -> maybeRetire(state), DRAIN_GRACE_MS);
+    }
+
+    static void discardOutput(RequestState state, long uptimeMs) {
+        if (state.draining) return;
+        state.abandonAtUptimeMs = uptimeMs + DRAIN_GRACE_MS;
         state.draining = true;
         state.answer.setLength(0);
     }
@@ -612,20 +624,22 @@ final class MiMoWorker {
         state.vendorInFlight = false;
     }
 
-    static boolean canRetire(RequestState state) {
-        return state != null && state.brokerTerminalSettled && !state.vendorInFlight;
-    }
-
-    private void maybeRetire(RequestState state) {
-        if (owns(state) && canRetire(state)) clearState(state);
+    static boolean canRetire(RequestState state, long uptimeMs) {
+        return (state.brokerTerminalSettled && !state.vendorInFlight)
+                || (state.draining && uptimeMs >= state.abandonAtUptimeMs);
     }
 
     private boolean owns(RequestState state) {
         return state != null && current == state && !state.closed;
     }
 
-    private void clearState(RequestState state) {
-        if (current != state || !canRetire(state)) return;
+    private void maybeRetire(RequestState state) {
+        if (!owns(state) || !canRetire(state, SystemClock.uptimeMillis())) return;
+        if (state.vendorInFlight) {
+            kit = null;
+            settings = null;
+            aiHost = null;
+        }
         state.closed = true;
         state.answer.setLength(0);
         current = null;
@@ -1119,6 +1133,7 @@ final class MiMoWorker {
         boolean finishInFlight;
         boolean finishRetryScheduled;
         boolean brokerTerminalSettled;
+        long abandonAtUptimeMs;
         boolean draining;
         boolean closed;
 

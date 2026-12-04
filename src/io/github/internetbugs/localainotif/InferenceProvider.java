@@ -221,6 +221,7 @@ public final class InferenceProvider extends ContentProvider {
                     Config.KEY_ALWAYS_LOAD_MODEL, Config.DEFAULT_ALWAYS_LOAD_MODEL);
             String backend = Config.sanitizeInferenceBackend(prefs.getString(
                     Config.KEY_INFERENCE_BACKEND, Config.DEFAULT_INFERENCE_BACKEND));
+            if (mMiMoBroker != null) mMiMoBroker.configure(Config.INFERENCE_BACKEND_MIMO.equals(backend));
             if (Config.INFERENCE_BACKEND_MIMO.equals(backend)) {
                 wakeMiMoWorker();
             } else if (mAlwaysLoadModel) {
@@ -251,7 +252,7 @@ public final class InferenceProvider extends ContentProvider {
         if (broker != null && broker.handles(method)) {
             boolean wasReady = broker.isWorkerReady();
             boolean wasVerified = broker.isGenerationVerified();
-            Bundle result = broker.handleWorkerCall(method, arg, extras, !isMnnBackend());
+            Bundle result = broker.handleWorkerCall(method, arg, extras);
             if (wasVerified != broker.isGenerationVerified()) notifyEngineStateChanged();
             if (!wasReady && broker.isWorkerReady()) notifyMiMoWorkerReady();
             return result;
@@ -407,7 +408,7 @@ public final class InferenceProvider extends ContentProvider {
         return out;
     }
 
-    private Bundle setConfig(Bundle input) {
+    private synchronized Bundle setConfig(Bundle input) {
         requireModuleCaller("Only the module can change settings");
         if (input == null || input.isEmpty()) {
             return error("missing settings");
@@ -577,6 +578,7 @@ public final class InferenceProvider extends ContentProvider {
         if (!editor.commit()) {
             return error("could not save settings");
         }
+        if (backendChanged) reconfigureMiMo(Config.INFERENCE_BACKEND_MIMO.equals(newBackend));
         if (inkChanged) {
             context.sendBroadcast(new Intent(Config.ACTION_GLOW_STYLE_CHANGED)
                     .setPackage("com.android.systemui")
@@ -589,12 +591,6 @@ public final class InferenceProvider extends ContentProvider {
         }
         if (hardwareBackend != null) {
             LlmEngine.onBackendPreferenceChanged(context, hardwareBackend);
-        }
-        if (backendChanged) {
-            android.app.BroadcastOptions options = android.app.BroadcastOptions.makeBasic();
-            options.setShareIdentityEnabled(true);
-            context.sendBroadcast(new Intent(MiMoProtocol.ACTION_RECHECK)
-                    .setPackage(MiMoProtocol.AI_SERVICE_PACKAGE), null, options.toBundle());
         }
         if (backendReloadNeeded && Config.INFERENCE_BACKEND_MNN.equals(newBackend)) {
             resetEngineSync();
@@ -1095,6 +1091,16 @@ public final class InferenceProvider extends ContentProvider {
         String supplied = input == null ? null : input.getString(MiMoProtocol.KEY_CLIENT_REQUEST_ID);
         if (MiMoProtocol.validClientId(supplied)) return supplied;
         return UUID.randomUUID().toString();
+    }
+
+    private void reconfigureMiMo(boolean enabled) {
+        if (mMiMoBroker == null) return;
+        String previous = mMiMoBroker.configure(enabled);
+        android.app.BroadcastOptions options = android.app.BroadcastOptions.makeBasic();
+        options.setShareIdentityEnabled(true);
+        getContext().sendBroadcast(new Intent(MiMoProtocol.ACTION_RECHECK)
+                .setPackage(MiMoProtocol.AI_SERVICE_PACKAGE)
+                .putExtra(MiMoProtocol.KEY_PREVIOUS_REVISION, previous), null, options.toBundle());
     }
 
     private void wakeMiMoWorker() {
@@ -1894,7 +1900,7 @@ public final class InferenceProvider extends ContentProvider {
         }
     }
 
-    private Bundle resetEngine(Bundle extras) {
+    private synchronized Bundle resetEngine(Bundle extras) {
         int caller = Binder.getCallingUid();
         if (caller != Process.myUid()
                 && caller != Process.SHELL_UID
@@ -1902,6 +1908,7 @@ public final class InferenceProvider extends ContentProvider {
             throw new SecurityException("Only the module or shell can reset engine");
         }
         if (!isMnnBackend()) {
+            reconfigureMiMo(true);
             wakeMiMoWorker();
             Bundle out = new Bundle();
             out.putString(OUT_STATUS, STATUS_OK);

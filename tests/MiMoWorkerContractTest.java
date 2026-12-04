@@ -120,18 +120,28 @@ public final class MiMoWorkerContractTest {
         active.answer.append("must not escape");
         active.vendorInFlight = true;
         active.brokerTerminalSettled = true;
-        MiMoWorker.discardOutput(active);
+        MiMoWorker.discardOutput(active, 100L);
+        MiMoWorker.discardOutput(active, 2_500L);
+        require("drain grace is bounded and repeated cancellation cannot extend it",
+                !MiMoWorker.canRetire(active, 3_099L) && MiMoWorker.canRetire(active, 3_100L));
+        require("normal inference may run longer than the drain grace",
+                !MiMoWorker.canRetire(stale, 100_000L));
+        require("old and legacy lease tokens cannot report status for a new revision",
+                MiMoProtocol.leaseMatchesRevision("old:token", "old")
+                && !MiMoProtocol.leaseMatchesRevision("old:token", "new")
+                && !MiMoProtocol.leaseMatchesRevision("old:token", "ol")
+                && !MiMoProtocol.leaseMatchesRevision("legacy-token", "new"));
         require("lost lease discards output and pauses while vendor is active",
-                active.draining && active.answer.length() == 0 && !MiMoWorker.canRetire(active)
+                active.draining && active.answer.length() == 0 && !MiMoWorker.canRetire(active, 101L)
                         && !MiMoWorker.shouldApplyOutput(active, active, 999L));
         MiMoWorker.detachExpiredVendor(active);
         require("missing vendor terminal cannot strand the queue past the deadline",
-                MiMoWorker.canRetire(active));
+                MiMoWorker.canRetire(active, 101L));
         require("late vendor data cannot enter the next notification",
                 !MiMoWorker.shouldApplyOutput(stale, active, 900L)
                         && MiMoWorker.shouldApplyOutput(stale, stale, 900L));
         require("state retires only after broker and vendor are terminal",
-                MiMoWorker.canRetire(active));
+                MiMoWorker.canRetire(active, 101L));
 
         require("current and legacy deadline failures retain bounded retry",
                 MiMoProtocol.isDeadlineFailure("request timed out")

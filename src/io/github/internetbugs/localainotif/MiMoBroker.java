@@ -62,6 +62,17 @@ public final class MiMoBroker {
     private volatile int aiServiceUid;
     private volatile long lastWorkerContactElapsedMs;
     private volatile boolean generationVerified;
+    private String revision = UUID.randomUUID().toString();
+    private boolean enabled;
+
+    synchronized String configure(boolean useMiMo) {
+        String previous = revision;
+        revision = UUID.randomUUID().toString();
+        enabled = useMiMo;
+        lastWorkerContactElapsedMs = 0L;
+        generationVerified = false;
+        return previous;
+    }
 
     boolean isGenerationVerified() {
         return isWorkerReady() && generationVerified;
@@ -94,9 +105,17 @@ public final class MiMoBroker {
      * Dispatches one private worker call. InferenceProvider.call should route matching methods here
      * before its public inference switch. ACL enforcement remains inside this class.
      */
-    public Bundle handleWorkerCall(String method, String arg, Bundle extras, boolean enabled) {
+    public synchronized Bundle handleWorkerCall(String method, String arg, Bundle extras) {
         enforceAiServiceCaller();
-        if (!enabled && MiMoProtocol.METHOD_CLAIM.equals(method)) {
+        boolean claim = MiMoProtocol.METHOD_CLAIM.equals(method);
+        if (!claim && !MiMoProtocol.leaseMatchesRevision(string(extras, MiMoProtocol.KEY_TOKEN), revision)) {
+            // Settle only the old SQLite lease. Never publish its result or refresh current readiness.
+            finishTrusted(false, "推理引擎已切换或重置", extras);
+            Bundle reply = ok();
+            reply.putBoolean(MiMoProtocol.KEY_FOUND, false);
+            return reply;
+        }
+        if (!enabled && claim) {
             lastWorkerContactElapsedMs = 0L;
             generationVerified = false;
             Bundle reply = new Bundle();
@@ -277,7 +296,7 @@ public final class MiMoBroker {
             int attempts = cursor.getInt(3) + 1;
             long created = cursor.getLong(4);
             long hardDeadline = cursor.getLong(5);
-            String token = UUID.randomUUID().toString();
+            String token = revision + ":" + UUID.randomUUID();
             ContentValues running = new ContentValues();
             running.put(COL_STATE, MiMoProtocol.STATE_RUNNING);
             running.put(COL_WORKER, worker);
