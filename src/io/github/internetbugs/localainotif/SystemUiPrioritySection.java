@@ -1753,8 +1753,10 @@ final class SystemUiPrioritySection {
             float x = placement.left;
             float y = placement.top;
             float originalY = y;
-            float labelAlpha = header.getAlpha() * stack.getAlpha() * rowTAlpha();
+            float labelAlpha = header.getAlpha() * stack.getAlpha();
             boolean belowMedia = false;
+            float mediaTop = 0f;
+            float mediaBottom = 0f;
             // Copy-the-official [4]: with no row on the device the official group is GONE and
             // its seat is under the media card, so the pill takes that same seat. It must not
             // depend on the optional HyperMusicCover module being installed - gating it there
@@ -1773,12 +1775,14 @@ final class SystemUiPrioritySection {
                     && mediaHeader.getHeight() > 0 && stack.getAlpha() > 0f) {
                 // Map the card's bottom edge into host space; the offset self-calibrates from
                 // the official row/card gap (:1857 sample), dp(8) only seeds before that.
-                mapToHost(mediaHeader, host, 0f, mediaHeader.getHeight(), mediaHeader.getWidth(),
+                mapToHost(mediaHeader, host, 0f, 0f, mediaHeader.getWidth(),
                         mediaHeader.getHeight());
+                mediaTop = placement.top;
+                mediaBottom = placement.bottom;
                 x = placement.centerX() - getWidth() / 2f;
-                y = placement.bottom + (cachedOfficialGap >= 0f
+                y = mediaBottom + (cachedOfficialGap >= 0f
                         ? cachedOfficialGap : dp(getContext(), 8));
-                labelAlpha = mediaHeader.getAlpha() * stack.getAlpha() * rowTAlpha();
+                labelAlpha = mediaHeader.getAlpha() * stack.getAlpha();
                 belowMedia = true;
             }
 
@@ -1790,6 +1794,11 @@ final class SystemUiPrioritySection {
                 mapToHost(stack, host, 0f, cardTop, stack.getWidth(), cardTop);
                 float maxY = placement.top - dp(getContext(), 4) - getHeight() + padBottom;
                 y = Math.min(y, maxY);
+            }
+            if (belowMedia && y < mediaBottom) {
+                y = mediaTop - dp(getContext(), 4) - getHeight() + padBottom;
+                // Jump directly across an occupied card instead of sliding through its controls.
+                if (hasShownPos && shownY + getHeight() - padBottom > mediaTop) hasShownPos = false;
             }
             if (belowMedia || y < originalY - 0.5f) {
                 // The notification stack clips content outside the injected header's bounds.
@@ -1826,7 +1835,7 @@ final class SystemUiPrioritySection {
             View captured = SystemUiReduceInterruptions.keyguardZenRowInstance();
             // Same-window guard: a captured row from a previous keyguard window must not anchor
             // the trio path - mapToHost would map across unrelated view roots.
-            boolean zenRowCaptured = captured != null && captured.isAttachedToWindow()
+            boolean zenRowCaptured = captured != null && captured.isShown()
                     && captured.getWidth() > 0 && captured.getHeight() > 0
                     && captured.getWindowToken() != null
                     && captured.getWindowToken().equals(host.getWindowToken());
@@ -1849,6 +1858,27 @@ final class SystemUiPrioritySection {
                 if (row == null) return false;
             }
             mapToHost(row, host, 0f, 0f, row.getWidth(), row.getHeight());
+            float labelCenterY = placement.centerY();
+            View player = findMediaCard(stack);
+            if (player != null && player.isShown() && player.getAlpha() > 0f && player.getHeight() > 0) {
+                mapToHost(player, host, 0f, 0f, player.getWidth(), player.getHeight());
+                float labelTop = labelCenterY - getHeight() / 2f;
+                if (labelTop + getHeight() - padBottom > placement.top
+                        && labelTop + padTop < placement.bottom) return false;
+                mapToHost(row, host, 0f, 0f, row.getWidth(), row.getHeight());
+            }
+            // A native count row may legitimately sit BELOW the notification cards. Fall
+            // back to the existing collision avoidance only when the label would cover one.
+            SystemUiPrioritySection section = sInstance;
+            PrioritySectionFrame frame = section == null ? null : section.activeFrames.get(stack);
+            if (frame != null) {
+                float centre = placement.centerY();
+                float halfHeight = getHeight() / 2f + dp(getContext(), 4);
+                mapToHost(host, stack, placement.left, centre - halfHeight,
+                        placement.right, centre + halfHeight);
+                if (frame.overlapsVisiblePriorityRow(placement.top, placement.bottom)) return false;
+                mapToHost(row, host, 0f, 0f, row.getWidth(), row.getHeight());
+            }
             // Copy-the-official rules (num_state_view.xml, group gravity=center_horizontal):
             // [1] with the collapse hook proven on this exact captured row, the pill takes the
             //     suppressed zen item's own seat. The divider is restored VISIBLE by
@@ -1959,7 +1989,7 @@ final class SystemUiPrioritySection {
                     break;
                 }
             }
-            showFloatingLabel(host, x, y, header.getAlpha() * stack.getAlpha() * rowTAlpha());
+            showFloatingLabel(host, x, y, header.getAlpha() * stack.getAlpha() * row.getTransitionAlpha());
             if (zenSeat) {
                 // showFloatingLabel may have dropped the old copy through removeFloatingLabel,
                 // which resets the approved slide; x was computed on the shifted placement, so
@@ -1971,17 +2001,6 @@ final class SystemUiPrioritySection {
             // reports like "减少干扰 › 通知 without digits" are decidable from logcat alone.
             if (diagDue()) diagDump(seat, row, findMediaCard(stack), host, x, y, usedGap);
             return true;
-        }
-
-        /** Official lockscreen fade: the binder writes it into the row's transitionAlpha, which
-         *  the stack's own alpha ignores. A missing row, or a row from another window, adds
-         *  nothing (1f). */
-        private float rowTAlpha() {
-            View row = SystemUiReduceInterruptions.keyguardZenRowInstance();
-            if (row == null) row = dndSlotRow;
-            if (row == null || row.getWindowToken() == null
-                    || !row.getWindowToken().equals(getWindowToken())) return 1f;
-            return row.getTransitionAlpha();
         }
 
         /** 2s throttle shared by both placement diagnostic sites. */

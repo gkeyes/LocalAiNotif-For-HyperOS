@@ -587,6 +587,19 @@ final class PrioritySectionFrame implements ViewTreeObserver.OnPreDrawListener {
         return top;
     }
 
+    boolean overlapsVisiblePriorityRow(float top, float bottom) {
+        for (View row : rows) {
+            if (row == null || isPinnedRow(row)) continue;
+            try {
+                if (getDrawnAlpha(row) > 0f && getVisibleBounds(row, scratchRect, true)
+                        && top < scratchRect.bottom && bottom > scratchRect.top) return true;
+            } catch (ReflectiveOperationException ignored) {
+                continue;
+            }
+        }
+        return false;
+    }
+
     boolean shouldUnifyGroupStacking(Object candidate) {
         if (!(candidate instanceof View v) || stack == null || v.getParent() != stack
                 || !rowMembership.contains(v) || isPinnedRow(v)) {
