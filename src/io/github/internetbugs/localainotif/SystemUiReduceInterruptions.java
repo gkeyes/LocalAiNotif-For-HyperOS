@@ -270,6 +270,12 @@ final class SystemUiReduceInterruptions {
         }
     }
 
+    /** Live keyguard DND row instance for label anchoring; null when the hook never fired. */
+    static View keyguardZenRowInstance() {
+        SystemUiReduceInterruptions host = sInstance;
+        return host == null || host.keyguardZenRow == null ? null : host.keyguardZenRow.getRow();
+    }
+
     private static final class ZenSlot {
         final List<String> ignoredSlots;
         final boolean keyguard;
