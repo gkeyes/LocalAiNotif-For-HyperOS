@@ -3,7 +3,6 @@ package io.github.internetbugs.localainotif;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Matrix;
 import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -1667,8 +1666,8 @@ final class SystemUiPrioritySection {
      */
     static final class ReduceLockPillView extends View implements android.view.ViewTreeObserver.OnPreDrawListener {
         private final View header;
-        private final Matrix placementMatrix = new Matrix();
-        private final RectF placement = new RectF();
+        private final LockIslandPlacement islands = new LockIslandPlacement();
+        private final RectF placement = islands.bounds;
         private View mediaHeader;
         private View dndSlotRow;
         private long dndMissAt;
@@ -1749,7 +1748,7 @@ final class SystemUiPrioritySection {
                 removeFloatingLabel();
                 return true;
             }
-            mapToHost(this, host, 0f, 0f, getWidth(), getHeight());
+            islands.map(this, host, 0f, 0f, getWidth(), getHeight());
             float x = placement.left;
             float y = placement.top;
             float originalY = y;
@@ -1775,7 +1774,7 @@ final class SystemUiPrioritySection {
                     && mediaHeader.getHeight() > 0 && stack.getAlpha() > 0f) {
                 // Map the card's bottom edge into host space; the offset self-calibrates from
                 // the official row/card gap (:1857 sample), dp(8) only seeds before that.
-                mapToHost(mediaHeader, host, 0f, 0f, mediaHeader.getWidth(),
+                islands.map(mediaHeader, host, 0f, 0f, mediaHeader.getWidth(),
                         mediaHeader.getHeight());
                 mediaTop = placement.top;
                 mediaBottom = placement.bottom;
@@ -1791,7 +1790,7 @@ final class SystemUiPrioritySection {
             float cardTop = frame == null ? Float.POSITIVE_INFINITY : frame.firstVisiblePriorityTop();
             if (Float.isFinite(cardTop) && header.isShown()) {
                 // Full-screen AOD scales the stack and offsets it for burn-in protection.
-                mapToHost(stack, host, 0f, cardTop, stack.getWidth(), cardTop);
+                islands.map(stack, host, 0f, cardTop, stack.getWidth(), cardTop);
                 float maxY = placement.top - dp(getContext(), 4) - getHeight() + padBottom;
                 y = Math.min(y, maxY);
             }
@@ -1800,6 +1799,9 @@ final class SystemUiPrioritySection {
                 // Jump directly across an occupied card instead of sliding through its controls.
                 if (hasShownPos && shownY + getHeight() - padBottom > mediaTop) hasShownPos = false;
             }
+            float safeY = islands.safeTop(host, x, x + getWidth(), y, getHeight());
+            if (safeY < y) hasShownPos = false;
+            y = safeY;
             if (belowMedia || y < originalY - 0.5f) {
                 // The notification stack clips content outside the injected header's bounds.
                 showFloatingLabel(host, x, y, labelAlpha);
@@ -1835,8 +1837,11 @@ final class SystemUiPrioritySection {
             View captured = SystemUiReduceInterruptions.keyguardZenRowInstance();
             // Same-window guard: a captured row from a previous keyguard window must not anchor
             // the trio path - mapToHost would map across unrelated view roots.
+            // With an island and no count, HyperOS lays out a zero-width row at its real
+            // centre. Its Y is still the shortcut row, even when the clock takes the full screen.
+            boolean allowEmptyRow = LockIslandPlacement.hasIsland(host);
             boolean zenRowCaptured = captured != null && captured.isShown()
-                    && captured.getWidth() > 0 && captured.getHeight() > 0
+                    && (captured.getWidth() > 0 || allowEmptyRow) && captured.getHeight() > 0
                     && captured.getWindowToken() != null
                     && captured.getWindowToken().equals(host.getWindowToken());
             View row = zenRowCaptured ? captured : null;
@@ -1847,25 +1852,26 @@ final class SystemUiPrioritySection {
                 // (detached, hidden or zeroed by a GONE relayout, or moved to another window root).
                 // Misses are throttled so ROMs without the row skip the DFS for 500ms after a miss.
                 row = dndSlotRow;
-                if (row == null || !row.isAttachedToWindow() || !row.isShown() || row.getWidth() <= 0
+                if (row == null || !row.isAttachedToWindow() || !row.isShown()
+                        || (row.getWidth() <= 0 && !allowEmptyRow)
                         || row.getHeight() <= 0 || !isDescendantOf(row, windowRoot)) {
                     long now = SystemClock.uptimeMillis();
                     if (dndMissAt != 0L && now - dndMissAt < 500L) return false;
-                    row = findDndSlot(windowRoot);
+                    row = findDndSlot(windowRoot, allowEmptyRow);
                     dndSlotRow = row;
                     dndMissAt = row == null ? now : 0L;
                 }
                 if (row == null) return false;
             }
-            mapToHost(row, host, 0f, 0f, row.getWidth(), row.getHeight());
+            islands.mapNativeRow(row, host);
             float labelCenterY = placement.centerY();
             View player = findMediaCard(stack);
             if (player != null && player.isShown() && player.getAlpha() > 0f && player.getHeight() > 0) {
-                mapToHost(player, host, 0f, 0f, player.getWidth(), player.getHeight());
+                islands.map(player, host, 0f, 0f, player.getWidth(), player.getHeight());
                 float labelTop = labelCenterY - getHeight() / 2f;
                 if (labelTop + getHeight() - padBottom > placement.top
                         && labelTop + padTop < placement.bottom) return false;
-                mapToHost(row, host, 0f, 0f, row.getWidth(), row.getHeight());
+                islands.mapNativeRow(row, host);
             }
             // A native count row may legitimately sit BELOW the notification cards. Fall
             // back to the existing collision avoidance only when the label would cover one.
@@ -1874,10 +1880,10 @@ final class SystemUiPrioritySection {
             if (frame != null) {
                 float centre = placement.centerY();
                 float halfHeight = getHeight() / 2f + dp(getContext(), 4);
-                mapToHost(host, stack, placement.left, centre - halfHeight,
+                islands.map(host, stack, placement.left, centre - halfHeight,
                         placement.right, centre + halfHeight);
                 if (frame.overlapsVisiblePriorityRow(placement.top, placement.bottom)) return false;
-                mapToHost(row, host, 0f, 0f, row.getWidth(), row.getHeight());
+                islands.mapNativeRow(row, host);
             }
             // Copy-the-official rules (num_state_view.xml, group gravity=center_horizontal):
             // [1] with the collapse hook proven on this exact captured row, the pill takes the
@@ -1909,7 +1915,9 @@ final class SystemUiPrioritySection {
             String seat = "slotCentre";
             boolean zenSeat = false;
             if (zenRowCaptured && KeyguardZenRow.isCollapseHookInstalled()
-                    && count != null && count.isShown() && count.getWidth() > 0) {
+                    && count != null && count.isShown() && count.getWidth() > 0
+                    && count.getAlpha() > 0f && count.getTransitionAlpha() > 0f
+                    && (!(count instanceof TextView text) || text.length() > 0)) {
                 // The official OnLayoutChangeListener re-injects count.tx = -count.left/2
                 // (-34.5px) AFTER measure, so KeyguardZenRow's measure-time zero is overwritten.
                 // preDraw runs after layout and that listener every frame, so this zero is the
@@ -1932,7 +1940,7 @@ final class SystemUiPrioritySection {
                     shiftedRow = row;
                     // Re-map after the shift: placement (and divider's absolute seat) must
                     // reflect it.
-                    mapToHost(row, host, 0f, 0f, row.getWidth(), row.getHeight());
+                    islands.mapNativeRow(row, host);
                     x = placement.left + divider.getLeft() - getWidth() - gap;
                     usedGap = gap;
                 } else {
@@ -1950,7 +1958,7 @@ final class SystemUiPrioritySection {
                     shiftedRow = row;
                     // Re-map after the shift: placement (and count's absolute seat) must
                     // reflect it.
-                    mapToHost(row, host, 0f, 0f, row.getWidth(), row.getHeight());
+                    islands.mapNativeRow(row, host);
                     x = placement.left + count.getLeft() - getWidth() - gap;
                     usedGap = gap;
                 }
@@ -1958,12 +1966,14 @@ final class SystemUiPrioritySection {
                 zenSeat = true;
             } else if (count != null) {
                 clearRowShift(); // no pill without the row: an old slide must not linger
+                islands.mapNativeRow(row, host);
                 // Count hidden in place (expanded shade) or no proven collapse: the pill is the
                 // group's only member, so it centres with it. A hidden child's stale getLeft
                 // would otherwise jitter the label between frames.
                 x = placement.centerX() - getWidth() / 2f;
             } else {
                 clearRowShift(); // same rule: no pill-with-this-row means no lingering slide
+                islands.mapNativeRow(row, host);
                 float contentLeft = row instanceof ViewGroup group ? firstVisibleContentLeft(group) : -1f;
                 x = contentLeft >= 0f
                         ? placement.left + contentLeft - getWidth() - dp(getContext(), 8)
@@ -1972,6 +1982,7 @@ final class SystemUiPrioritySection {
             }
             x = Math.max(x, dp(getContext(), 12));
             float y = placement.centerY() - getHeight() / 2f;
+            float groupRight = zenSeat ? Math.max(x + getWidth(), placement.right) : x + getWidth();
             if (cachedOfficialGap < 0f && zenRowCaptured && row.isShown()) {
                 // Copy-the-official calibration: while both the official row and the media card
                 // are on screen, remember their real vertical gap for the future no-row fallback
@@ -1982,14 +1993,17 @@ final class SystemUiPrioritySection {
                             || !child.isShown() || child.getHeight() <= 0
                             || child.getAlpha() <= 0f) continue;
                     float rowTop = placement.top;
-                    mapToHost(child, host, 0f, child.getHeight(), child.getWidth(),
+                    islands.map(child, host, 0f, child.getHeight(), child.getWidth(),
                             child.getHeight());
                     float sample = rowTop - placement.bottom;
                     if (sample >= 0f) cachedOfficialGap = sample;
                     break;
                 }
             }
-            showFloatingLabel(host, x, y, header.getAlpha() * stack.getAlpha() * row.getTransitionAlpha());
+            float safeY = islands.safeTop(host, x, groupRight, y, getHeight());
+            if (safeY < y) hasShownPos = false;
+            showFloatingLabel(host, x, safeY, header.getAlpha() * stack.getAlpha() * row.getTransitionAlpha());
+            islands.lift(row, host, zenSeat ? safeY - y : 0f);
             if (zenSeat) {
                 // showFloatingLabel may have dropped the old copy through removeFloatingLabel,
                 // which resets the approved slide; x was computed on the shifted placement, so
@@ -1999,7 +2013,7 @@ final class SystemUiPrioritySection {
             }
             // Kept on purpose: one throttled line per 2s describing the live row state, so
             // reports like "减少干扰 › 通知 without digits" are decidable from logcat alone.
-            if (diagDue()) diagDump(seat, row, findMediaCard(stack), host, x, y, usedGap);
+            if (diagDue()) diagDump(seat, row, findMediaCard(stack), host, x, safeY, usedGap);
             return true;
         }
 
@@ -2038,7 +2052,7 @@ final class SystemUiPrioritySection {
                 sb.append(" row=").append(row.getClass().getName())
                         .append('|').append(row.getWidth()).append('x').append(row.getHeight())
                         .append("|shown=").append(row.isShown());
-                mapToHost(row, host, 0f, 0f, row.getWidth(), row.getHeight());
+                islands.map(row, host, 0f, 0f, row.getWidth(), row.getHeight());
                 sb.append(" rowTop=").append(Math.round(placement.top))
                         .append(" rowBottom=").append(Math.round(placement.bottom))
                         .append(" rowAbsLR=").append(Math.round(placement.left)).append('/')
@@ -2081,7 +2095,7 @@ final class SystemUiPrioritySection {
                     }
                 }
                 if (trio[2] != null) {
-                    mapToHost(trio[2], host, 0f, 0f, trio[2].getWidth(), trio[2].getHeight());
+                    islands.map(trio[2], host, 0f, 0f, trio[2].getWidth(), trio[2].getHeight());
                     sb.append(" countAbsLR=").append(Math.round(placement.left)).append('/')
                             .append(Math.round(placement.right));
                 }
@@ -2093,7 +2107,7 @@ final class SystemUiPrioritySection {
                     .append(" gap=").append(Math.round(gap))
                     .append(" shownXY=").append(String.format(Locale.ROOT, "%.1f,%.1f", shownX, shownY));
             if (media != null) {
-                mapToHost(media, host, 0f, 0f, media.getWidth(), media.getHeight());
+                islands.map(media, host, 0f, 0f, media.getWidth(), media.getHeight());
                 sb.append(" mediaTop=").append(Math.round(placement.top))
                         .append(" mediaBottom=").append(Math.round(placement.bottom))
                         .append(" mediaShown=").append(media.isShown());
@@ -2114,16 +2128,17 @@ final class SystemUiPrioritySection {
             return false;
         }
 
-        private static View findDndSlot(View view) {
+        private static View findDndSlot(View view, boolean allowEmptyRow) {
             if (view == null) return null;
             // The DND row may be a leaf View rather than a ViewGroup on some builds. A GONE or
             // un-laid-out row is no anchor: report it missing so the media-card fallback still runs.
             if (isDndRow(view)) {
-                return view.isShown() && view.getWidth() > 0 && view.getHeight() > 0 ? view : null;
+                return view.isShown() && (view.getWidth() > 0 || allowEmptyRow)
+                        && view.getHeight() > 0 ? view : null;
             }
             if (view instanceof ViewGroup group) {
                 for (int i = 0; i < group.getChildCount(); i++) {
-                    View found = findDndSlot(group.getChildAt(i));
+                    View found = findDndSlot(group.getChildAt(i), allowEmptyRow);
                     if (found != null) return found;
                 }
             }
@@ -2150,15 +2165,6 @@ final class SystemUiPrioritySection {
                 }
             }
             return Float.isInfinite(best) ? -1f : best;
-        }
-
-        private void mapToHost(View source, ViewGroup host, float left, float top, float right, float bottom) {
-            placementMatrix.reset();
-            source.transformMatrixToGlobal(placementMatrix);
-            host.transformMatrixToLocal(placementMatrix);
-            placement.set(left, top, right, bottom);
-            placementMatrix.mapRect(placement);
-            placement.offset(host.getScrollX(), host.getScrollY());
         }
 
         private void showFloatingLabel(ViewGroup host, float x, float y, float alpha) {
@@ -2225,6 +2231,7 @@ final class SystemUiPrioritySection {
          * the trio children.
          */
         private void clearRowShift() {
+            islands.clearLift();
             if (shiftedRow != null && shiftedRow.getTranslationX() != 0f) {
                 shiftedRow.setTranslationX(0f);
             }

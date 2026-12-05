@@ -5,6 +5,7 @@ import android.text.Layout;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
@@ -46,6 +47,20 @@ final class KeyguardZenRow {
                 }
             };
     private volatile WeakReference<View> rowRef;
+    private View stockRow;
+    private final LockIslandPlacement stockPlacement = new LockIslandPlacement();
+    private final ViewTreeObserver.OnPreDrawListener stockPreDraw = this::placeStockRow;
+    private final View.OnAttachStateChangeListener stockAttach = new View.OnAttachStateChangeListener() {
+        @Override public void onViewAttachedToWindow(View view) {
+            view.getViewTreeObserver().addOnPreDrawListener(stockPreDraw);
+        }
+        @Override public void onViewDetachedFromWindow(View view) {
+            view.getViewTreeObserver().removeOnPreDrawListener(stockPreDraw);
+            stockPlacement.clearLift();
+            view.removeOnAttachStateChangeListener(this);
+            stockRow = null;
+        }
+    };
     private Method shrinkMethod;
     private boolean shrinkProbed;
     private static volatile boolean collapseInstalled;
@@ -106,6 +121,7 @@ final class KeyguardZenRow {
             module.hook(onMeasure).intercept(chain -> {
                 Object result = chain.proceed();
                 if (chain.getThisObject() instanceof View measured) {
+                    watchStockRow(measured);
                     if (reduceActive) {
                         closeSuppressedSlots(measured);
                     } else if (TRACE_LAYOUT) {
@@ -133,6 +149,7 @@ final class KeyguardZenRow {
     void setReduceActive(boolean active) {
         if (active == reduceActive) return;
         reduceActive = active;
+        if (active) stockPlacement.clearLift();
         // Reduce off returns the official separator to its own seat.
         if (!active) resetDividerShift(capturedRow());
         for (Object row : nativeZenRows) {
@@ -143,6 +160,42 @@ final class KeyguardZenRow {
                 DiagnosticLog.w("LocalAiNotif", "Could not refresh keyguard DND row", error);
             }
         }
+    }
+
+    private void watchStockRow(View row) {
+        if (stockRow == row || !HyperMusicCoverDate.isModuleLoaded()) return;
+        if (stockRow != null) {
+            stockRow.getViewTreeObserver().removeOnPreDrawListener(stockPreDraw);
+            stockRow.removeOnAttachStateChangeListener(stockAttach);
+            stockPlacement.clearLift();
+        }
+        stockRow = row;
+        row.addOnAttachStateChangeListener(stockAttach);
+        if (row.isAttachedToWindow()) stockAttach.onViewAttachedToWindow(row);
+    }
+
+    private boolean placeStockRow() {
+        View row = stockRow;
+        if (reduceActive || !(row instanceof ViewGroup group) || !group.isShown()
+                || group.getAlpha() <= 0f || group.getTransitionAlpha() <= 0f
+                || !(group.getParent() instanceof ViewGroup host)) {
+            stockPlacement.clearLift();
+            return true;
+        }
+        // HyperMusicCover can intentionally hide each child with transitionAlpha. Preserve that.
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child.getVisibility() != View.VISIBLE || child.getWidth() == 0
+                    || child.getAlpha() <= 0f || child.getTransitionAlpha() <= 0f) continue;
+            stockPlacement.mapNativeRow(row, host);
+            float y = stockPlacement.bounds.top;
+            float safeY = stockPlacement.safeTop(host, stockPlacement.bounds.left,
+                    stockPlacement.bounds.right, y, stockPlacement.bounds.height());
+            stockPlacement.lift(row, host, safeY - y);
+            return true;
+        }
+        stockPlacement.clearLift();
+        return true;
     }
 
     /** The live row instance captured from the collector, null when detached or never seen. */
