@@ -2150,9 +2150,22 @@ public final class InferenceProvider extends ContentProvider {
      * Removes whole-line button labels, trailing call-to-action chrome and leading subscription tags
      * before the text is clipped or sent to the model. Facts inside a sentence are never rewritten.
      */
+    private static final java.util.Set<String> BUTTON_LINES = java.util.Set.of(
+            "查看详情", "查看詳情", "打开应用", "打開應用", "点击查看详情", "點擊查看詳情", "查看全文",
+            "立即领取", "立即查看", "前往查看", "详情", "view details", "tap to view",
+            "click to view", "open app", "open in app");
+
     static String stripChrome(String text) {
         if (text == null) return "";
-        String s = text.replace('\u00A0', ' ').replaceAll("\\s+", " ").trim();
+        StringBuilder kept = new StringBuilder();
+        for (String line : text.split("\\R", -1)) {
+            String part = line.trim();
+            if (part.isEmpty()) continue;
+            if (BUTTON_LINES.contains(part.toLowerCase(java.util.Locale.ROOT))) continue;
+            if (kept.length() > 0) kept.append('\n');
+            kept.append(part);
+        }
+        String s = kept.toString().replace('\u00A0', ' ').replaceAll("\\s+", " ").trim();
         String previous;
         do {
             previous = s;

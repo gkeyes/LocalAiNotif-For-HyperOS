@@ -73,6 +73,11 @@ public final class TaskPromptLiveContractTest {
                 "leading subscription tag is removed");
         require(InferenceProvider.stripChrome("正文里提到 查看详情 是内容").contains("查看详情"),
                 "in-sentence words are not treated as chrome");
+        require(InferenceProvider.stripChrome("第一行\n查看详情\n第二行").equals("第一行 第二行"),
+                "standalone button lines are removed");
+        String body24 = "一二三四五六七八九十一二三四五六七八九十一二三四";
+        require(InferenceProvider.shortPassthrough(body24) != null, "24 characters pass through");
+        require(InferenceProvider.shortPassthrough(body24 + "五") == null, "25 characters need inference");
 
         System.out.println("PASS six standalone templates, assertions=" + assertions);
     }
