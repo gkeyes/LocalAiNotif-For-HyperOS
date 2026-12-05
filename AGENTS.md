@@ -12,6 +12,7 @@
   - `build.sh` 兼容 Windows Git Bash 与 Linux（Ubuntu CI），仅清理 `build/`、保留 `dist/` 既有 APK，支持通过 `DIST_DIR` 指定临时输出目录；修改 `build.sh` 时必须保持 Linux 兼容性。
   - **本地签名**：`build.sh` 默认读取本机外部目录 `D:/onedrive/安卓签名密钥/LocalAiNotif/signing-backup.json`（可通过 `SIGNING_DIR` / `SIGNING_CONFIG` 环境变量覆盖），使用正式密钥 `localai-notif-release.p12`（`CN=LocalAiNotif, O=InternetBugs`，证书 SHA-256 `89:03:4F:48:BD:F1:31:45:5E:DE:17:C3:60:87:29:36:72:95:D3:53:3A:73:FA:23:18:15:85:14:30:81:CE:CC`）+ APK v3 轮换链 `localai-notif-v3.lineage`（链接旧 debug 密钥 `29:BB:0E:...`，保障旧版无缝覆盖升级）。缺失配置时直接报错退出，**严禁**回退到 `~/.android/debug.keystore` 或静默新建密钥，**严禁**将任何密钥、口令或 `signing-backup.json` 提交入库或打印到日志/文档。
   - **手动发版（GitHub Actions）**：由 `.github/workflows/release.yml`（仅 `workflow_dispatch` 手动触发，禁止改为自动发版）负责云端构建与发布；签名 Secrets（`RELEASE_KEYSTORE_BASE64`、`RELEASE_STORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD` 及 v3 轮换项 `SIGNING_LINEAGE_BASE64`、`LEGACY_KEYSTORE_BASE64`、`LEGACY_KEY_ALIAS`、`LEGACY_KEY_PASSWORD`）已配置在仓库 GitHub Actions Secrets 中。
+- **安装后调试**：安装新版本后进行调试时，直接通过 `adb` 重启 SystemUI（`com.android.systemui`）即可，无需重启整机。
 
 ---
 
