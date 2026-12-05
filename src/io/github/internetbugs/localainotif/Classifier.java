@@ -15,16 +15,14 @@ final class Classifier {
     static final String CLASS_NORMAL = "normal";
     static final String CLASS_NOISE = "noise";
 
-    // Default-only alias for pre-existing reflection/offline fixtures.
-    private static final String SYSTEM_PROMPT = TaskPromptDefaults.BUILTIN_CLASS_SYSTEM;
-
     /** 每条正文截断长度,防 prompt 爆炸。 */
     private static final int TEXT_CLIP = 256;
-    /** 固定外层包裹与可选空思考块开销。 */
-    private static final int BASE_OUTPUT_TOKENS = 20;
+    /** 固定 JSON 外层开销。 */
+    private static final int BASE_OUTPUT_TOKENS = 24;
     /** 每条预留的输出 token 数(含 JSON 括号开销)。 */
     private static final int TOKENS_PER_ITEM = 24;
-    private static final int MAX_OUTPUT_TOKENS = 320;
+    /** 小模型在无思考模式下的安全上限；每批最多 5 条。 */
+    private static final int MAX_OUTPUT_TOKENS = 160;
 
     private static final java.util.regex.Pattern ITEMS_ENVELOPE =
             java.util.regex.Pattern.compile("\\{\\s*\"items\"\\s*:\\s*\\[");
@@ -47,9 +45,7 @@ final class Classifier {
         String raw;
         try {
             int maxTokens = Math.min(BASE_OUTPUT_TOKENS + TOKENS_PER_ITEM * n, MAX_OUTPUT_TOKENS);
-            raw = engine.generateJsonItems(
-                    prompts.text(TaskPromptDefaults.CLASS_RULES) + prompts.text(TaskPromptDefaults.CLASS_EXAMPLES)
-                            + prompts.text(TaskPromptDefaults.CLASS_VIP) + prompts.text(TaskPromptDefaults.CLASS_FORMAT),
+            raw = engine.generateJsonItems("",
                     buildUserPrompt(titles, messages, packages, channels, prompts, mimo),
                     maxTokens,
                     n);
@@ -73,16 +69,15 @@ final class Classifier {
         String count = Integer.toString(n);
         StringBuilder items = new StringBuilder();
         for (int i = 0; i < n; i++) {
-            items.append(prompts.render(TaskPromptDefaults.CLASS_ITEM,
-                    "id", Integer.toString(i + 1), "package", safe(packages.get(i)),
-                    "channel", safe(channelAt(channels, i)), "title", safe(titles.get(i)),
-                    "body", LlmEngine.clip(safe(messages.get(i)), TEXT_CLIP))).append('\n');
+            items.append("id:").append(i + 1)
+                    .append(" | 包名:").append(safe(packages.get(i)))
+                    .append(" | 通道:").append(safe(channelAt(channels, i))).append('\n')
+                    .append("标题:").append(safe(titles.get(i))).append('\n')
+                    .append("内容:").append(LlmEngine.clip(safe(messages.get(i)), TEXT_CLIP)).append('\n');
         }
-        String outputRule = n == 1 ? prompts.text(TaskPromptDefaults.CLASS_ONE)
-                : prompts.render(TaskPromptDefaults.CLASS_MANY, "count", count);
-        String task = prompts.render(TaskPromptDefaults.CLASS_BATCH,
-                "count", count, "items", items.toString(), "output_rule", outputRule);
-        return TaskPromptDefaults.finishUser(task, mimo);
+        String task = prompts.render(TaskPromptDefaults.CLASSIFY_BATCH,
+                "count", count, "items", items.toString());
+        return mimo ? task : task + NO_THINK;
     }
 
     static void parseJson(String raw, String[][] result) {

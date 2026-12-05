@@ -759,6 +759,7 @@ final class NotificationSummaries {
                 Bundle input = new Bundle();
                 input.putString(NotificationRecap.TITLE, LlmEngine.clip(target.title, 120));
                 input.putString(NotificationRecap.BODY, LlmEngine.clip(targetBody, NotificationRecap.MAX_INPUT_LENGTH));
+                input.putString("appLabel", appLabel(target.sbn.getPackageName()));
                 input.putInt(NotificationRecap.MIN_LENGTH, targetMinLength);
                 reply = ModuleMain.callProvider(context, NotificationRecap.METHOD, input,
                         () -> promptVersion == started && allowsPendingRecap(scope, target.sbn));

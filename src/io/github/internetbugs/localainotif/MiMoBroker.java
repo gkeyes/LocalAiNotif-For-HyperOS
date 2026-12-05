@@ -240,11 +240,11 @@ public final class MiMoBroker {
     }
 
     /**
-     * Render all module-owned instructions inside :inference using this request's immutable snapshot.
-     * Even an already-injected main-branch worker forwards empty-system messages without rewrapping.
+     * Send one already-rendered template as the sole user message, named by the prompt revision.
+     * There is no module-side framing: both backends receive the same complete text.
      */
     Bundle enqueueAndAwait(String systemPrompt, String userPrompt, double temperature, int maxTokens,
-            boolean enableThinking, long timeoutMs, String stableRequestId, String taskKind,
+            boolean enableThinking, long timeoutMs, String stableRequestId,
             LivePrompts.Snapshot snapshot) {
         if (snapshot == null) return error("missing prompt snapshot");
         String invalid = validateGeneration(systemPrompt, userPrompt, temperature, maxTokens);
@@ -252,15 +252,8 @@ public final class MiMoBroker {
         if (stableRequestId != null && !stableRequestId.isEmpty() && !MiMoProtocol.validId(stableRequestId)) {
             return error("invalid stable request id");
         }
-        String finalUser;
-        try {
-            finalUser = MiMoWire.render(taskKind, systemPrompt, userPrompt);
-        } catch (IllegalArgumentException invalidTemplate) {
-            return error("invalid MiMo prompt"); // never log template text, notification data or exception details
-        }
-        // Preserve both the original input limits above and the final wire limit below. Error, never clip.
         String id = liveRowId(stableRequestId, snapshot.revision);
-        return enqueueAndAwait(MiMoProtocol.LIVE_WIRE_SYSTEM, finalUser, temperature, maxTokens,
+        return enqueueAndAwait(MiMoProtocol.LIVE_WIRE_SYSTEM, userPrompt, temperature, maxTokens,
                 enableThinking, timeoutMs, id);
     }
 

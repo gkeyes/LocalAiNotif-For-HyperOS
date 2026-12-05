@@ -68,18 +68,23 @@ public final class InferenceProvider extends ContentProvider {
     private static final String STATUS_OK = "0";
     private static final String STATUS_ERROR = "1";
 
-    // Default-only aliases for callers that inspect the historical prompts via reflection.
-    // Live generation always uses the request snapshot, never these aliases.
-    private static final String SYSTEM_PROMPT = TaskPromptDefaults.BUILTIN_SUMMARY_SYSTEM;
-    private static final String SUMMARY_RULES = TaskPromptDefaults.BUILTIN_SINGLE_FIDELITY;
-    private static final String RECAP_SYSTEM_PROMPT = TaskPromptDefaults.BUILTIN_RECAP_SYSTEM;
-    private static final int RECAP_MAX_BODY_UNITS = 62;
+    /** First recap is accepted up to this display width (about 42 Chinese characters). */
+    private static final int RECAP_FIRST_MAX_UNITS = 86;
+    /** Retry is accepted up to this display width, then truncated once at a natural boundary. */
+    private static final int RECAP_RETRY_MAX_UNITS = 90;
+    /** Group prose limits: 2–3 notifications, and four or more. */
+    private static final int GROUP_SHORT_MAX_UNITS = 128;
+    private static final int GROUP_LONG_MAX_UNITS = 148;
+    /** Compatibility single summary is truncated to this many characters (no ellipsis loop). */
+    private static final int SINGLE_MAX_CHARS = 28;
+    /** A cleaned body at or below this many non-space characters is returned without inference. */
+    private static final int SHORT_PASSTHROUGH_UNITS = 24;
     /** Newest items fed to the group prompt; bounds prefill latency on device. */
     static final int GROUP_PROMPT_ITEMS = 8;
+    /** Classification batch size; keeps a thinking-off small model inside its attention span. */
+    static final int CLASSIFY_BATCH_ITEMS = 5;
     /** Per-item text clip fed to the group prompt; wide enough to retain MessagingStyle / InboxStyle context. */
     static final int GROUP_ITEM_TEXT_CLIP = 120;
-    /** Maximum display width (CJK = 2, ASCII = 1) for the core summary prose before optional overflow suffix. */
-    static final int GROUP_MAX_BODY_UNITS = 112;
     private static final String IN_APP_LABEL = "appLabel";
     /** Real group size; messages may be capped to the newest MAX_ITEMS by the caller. */
     private static final String IN_TOTAL_COUNT = "totalCount";
@@ -126,9 +131,11 @@ public final class InferenceProvider extends ContentProvider {
             java.util.regex.Pattern.compile("(.)\\1{5,}|(.{2,8})\\2{3,}");
     private static final String NO_THINK = "\n" + TaskPromptDefaults.BUILTIN_MNN_SUFFIX;
     private static final long MIMO_GENERATION_TIMEOUT_MS = 90_000L;
-    private static final double MIMO_CLASSIFY_TEMPERATURE = 0.1d;
-    private static final double MIMO_RECAP_TEMPERATURE = 0.2d;
-    private static final double MIMO_SUMMARY_TEMPERATURE = 0.3d;
+    private static final double MIMO_CLASSIFY_TEMPERATURE = 0.10d;
+    private static final double MIMO_RECAP_TEMPERATURE = 0.18d;
+    private static final double MIMO_RECAP_RETRY_TEMPERATURE = 0.10d;
+    private static final double MIMO_SUMMARY_TEMPERATURE = 0.22d;
+    private static final double MIMO_SINGLE_TEMPERATURE = 0.15d;
     static final long IDLE_UNLOAD_DELAY_MS = 180_000L;
     private static final long[] NPU_BG_RETRY_DELAYS_MS = {5_000L, 15_000L, 45_000L, 120_000L};
     private static final long NPU_ON_DEMAND_RETRY_INTERVAL_MS = 15_000L;
@@ -1270,7 +1277,7 @@ public final class InferenceProvider extends ContentProvider {
     }
 
     private TextGenerator generatorFor(String backend, String requestId, double temperature,
-            GenerationBudget budget, String taskKind, LivePrompts.Snapshot prompts) {
+            GenerationBudget budget, LivePrompts.Snapshot prompts) {
         if (Config.INFERENCE_BACKEND_MIMO.equals(backend)) {
             MiMoBroker broker = getOrCreateMiMoBroker();
             if (broker == null) {
@@ -1287,7 +1294,7 @@ public final class InferenceProvider extends ContentProvider {
                 Bundle result;
                 try {
                     result = broker.enqueueAndAwait(systemPrompt, userPrompt,
-                            temperature, maxTokens, false, remainingMs, requestId, taskKind, prompts);
+                            temperature, maxTokens, false, remainingMs, requestId, prompts);
                 } catch (RuntimeException failure) {
                     budget.retryNeeded = true;
                     Log.w(TAG, "MiMo queue unavailable for request " + requestId, failure);
@@ -1308,20 +1315,24 @@ public final class InferenceProvider extends ContentProvider {
 
     private Bundle summarizeRecap(Bundle input) {
         if (input == null) return error("no input");
-        String body = input.getString(NotificationRecap.BODY, "");
+        String rawBody = input.getString(NotificationRecap.BODY, "");
         SharedPreferences prefs = getContext().getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE);
         int configuredMinLength = Config.sanitizeRecapMinLength(
                 prefs.getInt(Config.KEY_RECAP_MIN_LENGTH, Config.DEFAULT_RECAP_MIN_LENGTH));
         int minLength = input.containsKey(NotificationRecap.MIN_LENGTH)
                 ? Config.sanitizeRecapMinLength(input.getInt(NotificationRecap.MIN_LENGTH, configuredMinLength))
                 : configuredMinLength;
-        if (body.length() > NotificationRecap.MAX_INPUT_LENGTH || !NotificationRecap.isLong(body, minLength)) {
+        if (rawBody.length() > NotificationRecap.MAX_INPUT_LENGTH || !NotificationRecap.isLong(rawBody, minLength)) {
             return error("invalid recap body");
         }
-        LivePrompts.Snapshot prompts = LivePrompts.current();
-        String title = LlmEngine.clip(safe(input.getString(NotificationRecap.TITLE)), 120);
-        String source = buildRecapData(prompts, title, body);
+        String body = stripChrome(rawBody);
+        if (body.isEmpty()) return error("invalid recap body");
+        String shortBody = shortPassthrough(body);
+        if (shortBody != null) return recapOk(shortBody);
 
+        LivePrompts.Snapshot prompts = LivePrompts.current();
+        String app = appLabel(input);
+        String title = LlmEngine.clip(safe(input.getString(NotificationRecap.TITLE)), 120);
         String backend = readInferenceBackend();
         boolean mimo = Config.INFERENCE_BACKEND_MIMO.equals(backend);
         String base = requestBase(input);
@@ -1331,56 +1342,58 @@ public final class InferenceProvider extends ContentProvider {
             Bundle restarting = restartingIfWedged("recap_entry");
             if (restarting != null) return restarting;
             TextGenerator firstGenerator = generatorFor(
-                    backend, base + "-recap-1", MIMO_RECAP_TEMPERATURE, budget, "recap", prompts);
+                    backend, base + "-recap-1", MIMO_RECAP_TEMPERATURE, budget, prompts);
             restarting = restartingIfWedged("recap_load");
             if (restarting != null) return restarting;
             if (firstGenerator == null) return budget.retryNeeded ? retryReply() : error("model unavailable");
-            String recap = finalizeRecap(generateRecap(firstGenerator, source, false, prompts, mimo), title, body);
+            String recap = finalizeRecap(generateRecap(firstGenerator, false, prompts, mimo, app, title, body),
+                    title, body, false);
             if (budget.retryNeeded) return retryReply();
             restarting = restartingIfWedged("recap_gen");
             if (restarting != null) return restarting;
-            if (recap.isEmpty() || displayUnits(recap) > RECAP_MAX_BODY_UNITS) {
+            boolean needsRetry = recap.isEmpty() || displayUnits(recap) > RECAP_FIRST_MAX_UNITS
+                    || displayUnits(recap) >= displayUnits(body);
+            if (needsRetry) {
                 TextGenerator retryGenerator = generatorFor(
-                        backend, base + "-recap-2", MIMO_RECAP_TEMPERATURE, budget, "recap", prompts);
+                        backend, base + "-recap-2", MIMO_RECAP_RETRY_TEMPERATURE, budget, prompts);
                 restarting = restartingIfWedged("recap_retry_load");
                 if (restarting != null) return restarting;
                 String shorter = retryGenerator == null ? "" : finalizeRecap(
-                        generateRecap(retryGenerator, source, true, prompts, mimo), title, body);
+                        generateRecap(retryGenerator, true, prompts, mimo, app, title, body), title, body, true);
                 if (budget.retryNeeded) return retryReply();
                 restarting = restartingIfWedged("recap_retry");
                 if (restarting != null) return restarting;
-                if (!shorter.isEmpty() && displayUnits(shorter) <= RECAP_MAX_BODY_UNITS) {
+                if (!shorter.isEmpty() && displayUnits(shorter) <= RECAP_RETRY_MAX_UNITS) {
                     recap = shorter;
                 } else {
-                    recap = fitRecap(recap, title, body);
-                    if (recap.isEmpty()) recap = fitRecap(shorter, title, body);
+                    recap = fitRecap(!shorter.isEmpty() ? shorter : recap, title, body);
                 }
             }
             if (recap.isEmpty()) return error("invalid recap");
-            Bundle out = new Bundle();
-            out.putString(OUT_STATUS, STATUS_OK);
-            out.putString(NotificationRecap.EXTRA, recap);
-            return out;
+            return recapOk(recap);
         } finally {
             endInference();
         }
     }
 
-    static String buildRecapData(LivePrompts.Snapshot prompts, String title, String body) {
-        return prompts.render(TaskPromptDefaults.RECAP_DATA, "title", untag(title), "body", untag(body));
+    private static Bundle recapOk(String recap) {
+        Bundle out = new Bundle();
+        out.putString(OUT_STATUS, STATUS_OK);
+        out.putString(NotificationRecap.EXTRA, recap);
+        return out;
     }
 
-    static String generateRecap(TextGenerator generator, String source, boolean retry,
-            LivePrompts.Snapshot prompts, boolean mimo) {
-        String tail = prompts.text(retry ? TaskPromptDefaults.RECAP_RETRY : TaskPromptDefaults.RECAP_FIRST);
-        String task = source + "\n" + tail;
-        return generator.generate(prompts.text(TaskPromptDefaults.RECAP_SYSTEM),
-                TaskPromptDefaults.finishUser(task, mimo), retry ? 80 : 128);
+    static String generateRecap(TextGenerator generator, boolean retry, LivePrompts.Snapshot prompts,
+            boolean mimo, String app, String title, String body) {
+        String template = retry ? TaskPromptDefaults.RECAP_RETRY : TaskPromptDefaults.RECAP_FIRST;
+        String text = prompts.render(template, "app", untag(safe(app)), "title", untag(safe(title)),
+                "body", untag(safe(body)));
+        return generator.generate("", wireUser(text, mimo), retry ? 64 : 72);
     }
 
-    static String finalizeRecap(String raw, String title, String body) {
+    static String finalizeRecap(String raw, String title, String body, boolean retry) {
         String recap = clean(raw, Integer.MAX_VALUE);
-        if (displayUnits(recap) < 4 || containsControlOrReplacement(recap)
+        if (recap.isEmpty() || displayUnits(recap) < 4 || containsControlOrReplacement(recap)
                 || PROMPT_LEAK_PATTERN.matcher(recap).find()
                 || REPEAT_LOOP_PATTERN.matcher(recap).find()) return "";
         BreakIterator sentences = BreakIterator.getSentenceInstance(Locale.ROOT);
@@ -1390,6 +1403,8 @@ public final class InferenceProvider extends ContentProvider {
         if (displayUnits(recap) < 4 || recap.endsWith("…") || recap.endsWith("...")) return "";
         if (normalizeForComparison(recap).equals(normalizeForComparison(title))
                 || dropsRequiredExplicitCode(recap, 1, false, List.of(body), List.of(title))) return "";
+        if (!retry && (displayUnits(recap) > RECAP_FIRST_MAX_UNITS
+                || displayUnits(recap) >= displayUnits(body))) return "";
         return recap;
     }
 
@@ -1397,10 +1412,12 @@ public final class InferenceProvider extends ContentProvider {
         if (recap.isEmpty()) return "";
         BreakIterator sentences = BreakIterator.getSentenceInstance(Locale.ROOT);
         sentences.setText(recap);
-        String first = recap.substring(0, sentences.next()).stripTrailing();
-        String candidate = displayUnits(first) <= RECAP_MAX_BODY_UNITS ? first
-                : clipNatural(first, RECAP_MAX_BODY_UNITS);
-        return finalizeRecap(candidate, title, body);
+        int first = sentences.next();
+        String candidate = first == BreakIterator.DONE ? recap : recap.substring(0, first).stripTrailing();
+        if (displayUnits(candidate) > RECAP_RETRY_MAX_UNITS) {
+            candidate = clipNatural(candidate, RECAP_RETRY_MAX_UNITS);
+        }
+        return finalizeRecap(candidate, title, body, true);
     }
 
     private Bundle summarize(Bundle input, boolean withGroup) {
@@ -1427,13 +1444,19 @@ public final class InferenceProvider extends ContentProvider {
                 ArrayList<String> outputs = new ArrayList<>(messages.size());
                 ArrayList<String> errors = new ArrayList<>(messages.size());
                 for (int i = 0; i < messages.size(); i++) {
+                    String cleaned = stripChrome(messages.get(i));
+                    String passthrough = shortPassthrough(cleaned);
+                    if (passthrough != null) {
+                        outputs.add("✨" + passthrough);
+                        errors.add(STATUS_OK);
+                        continue;
+                    }
                     String generated = null;
                     TextGenerator generator = generatorFor(backend,
-                            base + "-summary-" + i, MIMO_SUMMARY_TEMPERATURE, budget, "summary", prompts);
+                            base + "-summary-" + i, MIMO_SINGLE_TEMPERATURE, budget, prompts);
                     if (generator != null) {
                         try {
-                            generated = generateSingle(
-                                    generator, app, titles.get(i), messages.get(i), prompts, mimo);
+                            generated = generateSingle(generator, app, titles.get(i), cleaned, prompts, mimo);
                         } catch (Throwable t) {
                             DiagnosticLog.e(TAG, "Single summary generation failed");
                         }
@@ -1452,7 +1475,7 @@ public final class InferenceProvider extends ContentProvider {
                 int distinctTitles = input.getInt(IN_DISTINCT_TITLES, -1);
                 String generatedGroup = null;
                 TextGenerator generator = generatorFor(
-                        backend, base + "-group", MIMO_SUMMARY_TEMPERATURE, budget, "summary", prompts);
+                        backend, base + "-group", MIMO_SUMMARY_TEMPERATURE, budget, prompts);
                 if (generator != null) {
                     try {
                         generatedGroup = generateGroup(
@@ -1490,18 +1513,27 @@ public final class InferenceProvider extends ContentProvider {
         boolean mimo = Config.INFERENCE_BACKEND_MIMO.equals(backend);
         String base = requestBase(input);
         GenerationBudget budget = new GenerationBudget();
-        String[][] predictions;
+        String[][] predictions = new String[n][2];
         beginInference();
         try {
             Bundle restarting = restartingIfWedged("classify_entry");
             if (restarting != null) return restarting;
-            TextGenerator generator = generatorFor(
-                    backend, base + "-classify", MIMO_CLASSIFY_TEMPERATURE, budget, "classification", prompts);
-            predictions = generator == null ? null
-                    : Classifier.llm(generator, titles, messages, packages, channels, prompts, mimo);
-            if (budget.retryNeeded) return retryReply();
-            restarting = restartingIfWedged("classify_gen");
-            if (restarting != null) return restarting;
+            // Small thinking-off models drift near the end of a long batch; five items keeps every
+            // row inside the reliable attention span while preserving the caller's order.
+            for (int start = 0; start < n; start += CLASSIFY_BATCH_ITEMS) {
+                int end = Math.min(start + CLASSIFY_BATCH_ITEMS, n);
+                TextGenerator generator = generatorFor(backend,
+                        base + "-classify-" + start, MIMO_CLASSIFY_TEMPERATURE, budget, prompts);
+                if (generator != null) {
+                    String[][] chunk = Classifier.llm(generator, titles.subList(start, end),
+                            messages.subList(start, end), packages.subList(start, end),
+                            channels == null ? null : channels.subList(start, end), prompts, mimo);
+                    for (int i = 0; i < chunk.length && start + i < n; i++) predictions[start + i] = chunk[i];
+                }
+                if (budget.retryNeeded) return retryReply();
+                restarting = restartingIfWedged("classify_gen");
+                if (restarting != null) return restarting;
+            }
         } finally {
             endInference();
         }
@@ -2104,17 +2136,43 @@ public final class InferenceProvider extends ContentProvider {
 
     static String generateSingle(TextGenerator generator, String app, String title, String text,
             LivePrompts.Snapshot prompts, boolean mimo) {
-        String data = prompts.render(TaskPromptDefaults.SINGLE_DATA,
+        String prompt = prompts.render(TaskPromptDefaults.SINGLE_SHORT,
                 "app", String.valueOf(app), "title", untag(safe(title)), "body", untag(safe(text)));
-        String user = summaryUser(prompts, data, TaskPromptDefaults.SINGLE_TAIL, mimo);
-        String out = clean(generator.generate(prompts.text(TaskPromptDefaults.SUMMARY_SYSTEM), user, 64), 25);
+        String out = clean(generator.generate("", wireUser(prompt, mimo), 48), SINGLE_MAX_CHARS);
         return out.isEmpty() ? null : "✨" + out;
     }
 
-    private static String summaryUser(LivePrompts.Snapshot prompts, String data, String tail, boolean mimo) {
-        // Both backends receive the same data block and task instruction. Only transport differs:
-        // MNN appends its fixed thinking-off marker; MiMo folds the two strings into one message.
-        return TaskPromptDefaults.finishUser(data + "\n" + prompts.text(tail), mimo);
+    private static String wireUser(String text, boolean mimo) {
+        return mimo ? text : text + NO_THINK;
+    }
+
+    /**
+     * Removes whole-line button labels, trailing call-to-action chrome and leading subscription tags
+     * before the text is clipped or sent to the model. Facts inside a sentence are never rewritten.
+     */
+    static String stripChrome(String text) {
+        if (text == null) return "";
+        String s = text.replace('\u00A0', ' ').replaceAll("\\s+", " ").trim();
+        String previous;
+        do {
+            previous = s;
+            s = s.replaceAll("(?i)\\s*(?:查看详情|点击查看详情|点此查看详情|点击查看|点此查看|查看全文|立即领取|立即查看|"
+                    + "打开应用|前往查看|view details|tap to view|click to view)\\s*[>›»]?\\s*$", "").trim();
+            s = s.replaceAll("^\\s*(?:\\[[^\\]]{1,8}\\]|【[^】]{1,8}】)\\s*", "").trim();
+        } while (!s.equals(previous));
+        return s;
+    }
+
+    /** Returns the cleaned body when it is already short enough to show without inference. */
+    static String shortPassthrough(String body) {
+        String text = stripChrome(body);
+        int units = 0;
+        for (int i = 0; i < text.length(); ) {
+            int cp = text.codePointAt(i);
+            if (!Character.isWhitespace(cp) && !Character.isSpaceChar(cp)) units++;
+            i += Character.charCount(cp);
+        }
+        return units > 0 && units <= SHORT_PASSTHROUGH_UNITS ? text : null;
     }
 
     private String generateGroup(TextGenerator generator, String app, int total, int distinctTitles,
@@ -2128,14 +2186,10 @@ public final class InferenceProvider extends ContentProvider {
         boolean merge = getContext().getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE)
                 .getBoolean(Config.KEY_MERGE_DUPLICATE_NOTIFICATIONS, false);
         int[] repeats = merge ? GroupRepeats.count(messages, titles, GROUP_PROMPT_ITEMS) : null;
-        String userPrompt = buildGroupUserPrompt(app, total, messages, titles, repeats, prompts, mimo);
-        String raw = generator.generate(groupSystemPrompt(prompts, repeats), userPrompt, 128);
+        String prompt = buildGroupUserPrompt(app, total, messages, titles, repeats, prompts, mimo);
+        int tokens = total <= 3 ? 100 : 120;
+        String raw = generator.generate("", wireUser(prompt, mimo), tokens);
         return finalizeGroupSummary(raw, app, total, distinctTitles, messages, titles);
-    }
-
-    static String groupSystemPrompt(LivePrompts.Snapshot prompts, int[] repeats) {
-        String base = prompts.text(TaskPromptDefaults.SUMMARY_SYSTEM);
-        return repeats == null ? base : base + prompts.text(TaskPromptDefaults.GROUP_REPEAT_SYSTEM);
     }
 
     static String buildGroupUserPrompt(String app, int total, List<String> messages, List<String> titles,
@@ -2143,34 +2197,28 @@ public final class InferenceProvider extends ContentProvider {
         return buildGroupUserPrompt(app, total, messages, titles, repeats, LivePrompts.current(), false);
     }
 
+    /** Builds the single editable group template: one data block, no concatenated system message. */
     static String buildGroupUserPrompt(String app, int total, List<String> messages, List<String> titles,
             int[] repeats, LivePrompts.Snapshot prompts, boolean mimo) {
         int count = messages.size();
         int shown = Math.min(count, GROUP_PROMPT_ITEMS);
         int start = count - shown;
-        boolean hasExplicitCode = false;
-        String window = shown < total ? prompts.render(TaskPromptDefaults.GROUP_WINDOW,
-                "total", Integer.toString(total), "shown", Integer.toString(shown)) : "";
+        String window = shown < total ? "（共" + total + "条，以下为最新" + shown + "条）" : "";
         StringBuilder items = new StringBuilder();
         int line = 0;
         for (int k = 0; k < shown; k++) {
             if (repeats != null && repeats[k] == 0) continue;
             int i = start + k;
             String t = untag(safe(titles.get(i)));
-            String c = LlmEngine.clip(untag(safe(messages.get(i))), GROUP_ITEM_TEXT_CLIP);
-            // Same input chooses the same shared tail for both backends; this is not a backend branch.
-            if (shown >= 4 && !hasExplicitCode && !extractExplicitCodes(t + " " + c).isEmpty()) {
-                hasExplicitCode = true;
-            }
-            String repeat = repeats != null && repeats[k] > 1 ? prompts.render(TaskPromptDefaults.GROUP_REPEAT,
-                    "count", Integer.toString(repeats[k])) : "";
-            items.append(prompts.render(TaskPromptDefaults.GROUP_ITEM, "index", Integer.toString(++line),
-                    "title", t.isEmpty() ? String.valueOf(app) : t, "repeat", repeat, "body", c)).append('\n');
+            String c = LlmEngine.clip(stripChrome(untag(safe(messages.get(i)))), GROUP_ITEM_TEXT_CLIP);
+            String repeat = repeats != null && repeats[k] > 1 ? "（重复" + repeats[k] + "次）" : "";
+            items.append(++line).append(". ").append(t.isEmpty() ? String.valueOf(app) : t)
+                    .append(repeat).append(": ").append(c).append('\n');
         }
-        String data = prompts.render(TaskPromptDefaults.GROUP_DATA, "window", window, "items", items.toString());
-        String mnnTail = shown < 4 ? TaskPromptDefaults.GROUP_SHORT
-                : hasExplicitCode ? TaskPromptDefaults.GROUP_LONG_CODE : TaskPromptDefaults.GROUP_LONG;
-        return summaryUser(prompts, data, mnnTail, mimo);
+        if (total <= 3) {
+            return prompts.render(TaskPromptDefaults.GROUP_SHORT, "items", items.toString());
+        }
+        return prompts.render(TaskPromptDefaults.GROUP_LONG, "window", window, "items", items.toString());
     }
 
     /**
@@ -2211,14 +2259,34 @@ public final class InferenceProvider extends ContentProvider {
             return null;
         }
 
-        String bounded = clipNatural(cleaned, GROUP_MAX_BODY_UNITS);
+        int limit = effectiveTotal <= 3 ? GROUP_SHORT_MAX_UNITS : GROUP_LONG_MAX_UNITS;
+        String bounded = clipNatural(cleaned, limit);
         if (bounded.isEmpty() || displayUnits(bounded) < 4) return null;
         if (!bounded.equals(cleaned)
                 && dropsRequiredExplicitCode(bounded, effectiveTotal, appendSuffix, fedMessages, fedTitles)) {
-            DiagnosticLog.i(TAG, "Rejected group summary: explicit code lost or truncated by length cap");
-            return null;
+            // Prefer the clause that keeps the code over dropping the whole card back to native text.
+            String widened = keepCodeClause(cleaned, limit, effectiveTotal, appendSuffix, fedMessages, fedTitles);
+            if (widened.isEmpty()) {
+                DiagnosticLog.i(TAG, "Rejected group summary: explicit code lost or truncated by length cap");
+                return null;
+            }
+            bounded = widened;
         }
         return appendSuffix ? appendOverflowSuffix(bounded, effectiveTotal) : bounded;
+    }
+
+    /** Earliest sentence prefix that keeps every required code, allowing a small bounded overflow. */
+    private static String keepCodeClause(String text, int limit, int total, boolean appendSuffix,
+            List<String> fedMessages, List<String> fedTitles) {
+        BreakIterator sentences = BreakIterator.getSentenceInstance(Locale.ROOT);
+        sentences.setText(text);
+        for (int end = sentences.next(); end != BreakIterator.DONE; end = sentences.next()) {
+            String candidate = text.substring(0, end).stripTrailing();
+            if (dropsRequiredExplicitCode(candidate, total, appendSuffix, fedMessages, fedTitles)) continue;
+            if (displayUnits(candidate) <= limit + 40) return candidate;
+            return "";
+        }
+        return "";
     }
 
     /**
@@ -2337,8 +2405,9 @@ public final class InferenceProvider extends ContentProvider {
             return false;
         }
 
-        // Reject near-verbatim copy-paste with no meaningful summarization.
-        if (isVerbatimCopy(cleanedProse, normBodies, normFulls, sourceNormLen)) {
+        // A short 2–3 item group can legitimately stay close to its sources; only reject true clones.
+        if (!(total <= 3 && sourceNormLen <= 60)
+                && isVerbatimCopy(cleanedProse, normBodies, normFulls, sourceNormLen)) {
             return false;
         }
 
