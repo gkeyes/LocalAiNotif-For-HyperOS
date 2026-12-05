@@ -20,6 +20,7 @@ import io.github.libxposed.api.XposedInterface.Invoker;
 /** Controls only the DND part of HyperOS's keyguard notification-count row. */
 final class KeyguardZenRow {
     private static final String TRACE_TAG = "LocalAiNotif";
+    static final boolean TRACE_LAYOUT = Log.isLoggable("LocalAiNotifZen", Log.DEBUG);
     private static final int TRACE_M = 0;
     private static final int TRACE_L = 1;
     private static final int TRACE_A = 2;
@@ -39,6 +40,7 @@ final class KeyguardZenRow {
 
                 @Override
                 public void onViewDetachedFromWindow(View view) {
+                    view.removeOnAttachStateChangeListener(this);
                     shiftRows.remove(view);
                     resetDividerShift(view);
                 }
@@ -83,7 +85,7 @@ final class KeyguardZenRow {
                 }
             }
             // [ZenTrace] read-only record of every collector emission (DND and mute branches).
-            if (!reduceActive) traceEmit(branch.getInt(row), chain.getArg(0));
+            if (TRACE_LAYOUT && !reduceActive) traceEmit(branch.getInt(row), chain.getArg(0));
             if (branch.getInt(row) == 0 && chain.getArg(0) instanceof Boolean enabled) {
                 if (enabled) {
                     nativeZenRows.add(row);
@@ -106,7 +108,7 @@ final class KeyguardZenRow {
                 if (chain.getThisObject() instanceof View measured) {
                     if (reduceActive) {
                         closeSuppressedSlots(measured);
-                    } else {
+                    } else if (TRACE_LAYOUT) {
                         // [ZenTrace] read-only trajectory sample taken after the official measure.
                         traceMeasure(measured, chain.getArg(0), chain.getArg(1));
                     }
@@ -282,7 +284,7 @@ final class KeyguardZenRow {
             if (onLayout == null) {
                 DiagnosticLog.w(TRACE_TAG, "[ZenTrace] NotificationNumStateView.onLayout "
                         + "missing; layout trace skipped");
-            } else {
+            } else if (TRACE_LAYOUT) {
                 module.hook(onLayout).intercept(chain -> {
                     Object result = chain.proceed();
                     if (!reduceActive && chain.getThisObject() instanceof View row) {
@@ -310,14 +312,16 @@ final class KeyguardZenRow {
                         // The official completion callback hides every !show view (INVISIBLE,
                         // alpha 0, scale 0.85) AFTER our measure restore, which is what erased
                         // the separator. Forcing show=true keeps the official divider drawn.
-                        Log.i(TRACE_TAG, "[ZenTrace] BLOCKED show=false on divider"
-                                + " (forced shown) rowKey=" + traceRowKey());
+                        if (TRACE_LAYOUT) {
+                            Log.i(TRACE_TAG, "[ZenTrace] BLOCKED show=false on divider"
+                                    + " (forced shown) rowKey=" + traceRowKey());
+                        }
                         return chain.proceed(new Object[]{target, chain.getArg(1),
                                 chain.getArg(2), chain.getArg(3), chain.getArg(4),
                                 Boolean.TRUE, chain.getArg(6)});
                     }
                     Object result = chain.proceed();
-                    if (!reduceActive) {
+                    if (TRACE_LAYOUT && !reduceActive) {
                         traceAnimate(target, chain.getArg(1), chain.getArg(2),
                                 chain.getArg(3), chain.getArg(4), show,
                                 chain.getArg(6));

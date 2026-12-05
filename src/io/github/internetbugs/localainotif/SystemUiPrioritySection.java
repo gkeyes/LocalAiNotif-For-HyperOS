@@ -1986,6 +1986,7 @@ final class SystemUiPrioritySection {
 
         /** 2s throttle shared by both placement diagnostic sites. */
         private boolean diagDue() {
+            if (!KeyguardZenRow.TRACE_LAYOUT) return false;
             long now = SystemClock.uptimeMillis();
             if (now - lastDiagAt < 2000L) return false;
             lastDiagAt = now;
