@@ -34,8 +34,9 @@ final class LivePrompts {
         static final Snapshot DEFAULT = new Snapshot(0L, Map.of());
         static Map<String, Entry> build() {
             ArrayList<Entry> entries = new ArrayList<>();
+            // One catalog for both backends. Transport framing (MNN's marker, MiMo's single-message
+            // envelope) lives in code and is deliberately not editable per backend.
             TaskPromptDefaults.addTo(entries);
-            MiMoPromptDefaults.addTo(entries);
             LinkedHashMap<String, Entry> byId = new LinkedHashMap<>();
             for (Entry e : entries) {
                 if (byId.put(e.id, e) != null) throw new IllegalStateException("重复的提示词 ID: " + e.id);

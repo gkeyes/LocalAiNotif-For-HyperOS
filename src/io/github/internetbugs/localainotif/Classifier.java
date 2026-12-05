@@ -82,7 +82,7 @@ final class Classifier {
                 : prompts.render(TaskPromptDefaults.CLASS_MANY, "count", count);
         String task = prompts.render(TaskPromptDefaults.CLASS_BATCH,
                 "count", count, "items", items.toString(), "output_rule", outputRule);
-        return TaskPromptDefaults.finishUser(prompts, task, mimo);
+        return TaskPromptDefaults.finishUser(task, mimo);
     }
 
     static void parseJson(String raw, String[][] result) {

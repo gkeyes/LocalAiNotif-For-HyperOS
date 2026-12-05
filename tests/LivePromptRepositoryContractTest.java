@@ -26,7 +26,7 @@ public final class LivePromptRepositoryContractTest {
         PromptRepository repo = new PromptRepository(temp);
         LivePrompts.Snapshot original = repo.snapshot(); int count=0;
         for (LivePrompts.Entry e: LivePrompts.entries()) { LivePrompts.validate(e.id,e.builtin); ++count; }
-        check(count >= 30 && original.revision==0 && original.overrides.isEmpty());
+        check(count == 23 && original.revision==0 && original.overrides.isEmpty());
         String recap=TaskPromptDefaults.RECAP_SYSTEM, data=TaskPromptDefaults.RECAP_DATA;
         String baseline=original.text(recap), save="prompt_live_save", reset="prompt_live_reset";
         String edit="核对每笔状态\n保留金额 🔎";

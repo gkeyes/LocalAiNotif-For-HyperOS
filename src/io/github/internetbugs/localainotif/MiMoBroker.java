@@ -254,7 +254,7 @@ public final class MiMoBroker {
         }
         String finalUser;
         try {
-            finalUser = MiMoPromptDefaults.render(snapshot, taskKind, systemPrompt, userPrompt);
+            finalUser = MiMoWire.render(taskKind, systemPrompt, userPrompt);
         } catch (IllegalArgumentException invalidTemplate) {
             return error("invalid MiMo prompt"); // never log template text, notification data or exception details
         }

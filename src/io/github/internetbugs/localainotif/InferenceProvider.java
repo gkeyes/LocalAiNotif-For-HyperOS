@@ -1375,7 +1375,7 @@ public final class InferenceProvider extends ContentProvider {
         String tail = prompts.text(retry ? TaskPromptDefaults.RECAP_RETRY : TaskPromptDefaults.RECAP_FIRST);
         String task = source + "\n" + tail;
         return generator.generate(prompts.text(TaskPromptDefaults.RECAP_SYSTEM),
-                TaskPromptDefaults.finishUser(prompts, task, mimo), retry ? 80 : 128);
+                TaskPromptDefaults.finishUser(task, mimo), retry ? 80 : 128);
     }
 
     static String finalizeRecap(String raw, String title, String body) {
@@ -2111,10 +2111,10 @@ public final class InferenceProvider extends ContentProvider {
         return out.isEmpty() ? null : "✨" + out;
     }
 
-    private static String summaryUser(LivePrompts.Snapshot prompts, String data, String mnnTail, boolean mimo) {
-        // MiMo appends its own compact tail to this entire data block; there is no tag search
-        // in a notification or edited template and no MNN instruction is thrown away downstream.
-        return mimo ? data : TaskPromptDefaults.finishUser(prompts, data + "\n" + prompts.text(mnnTail), false);
+    private static String summaryUser(LivePrompts.Snapshot prompts, String data, String tail, boolean mimo) {
+        // Both backends receive the same data block and task instruction. Only transport differs:
+        // MNN appends its fixed thinking-off marker; MiMo folds the two strings into one message.
+        return TaskPromptDefaults.finishUser(data + "\n" + prompts.text(tail), mimo);
     }
 
     private String generateGroup(TextGenerator generator, String app, int total, int distinctTitles,
@@ -2158,7 +2158,8 @@ public final class InferenceProvider extends ContentProvider {
             int i = start + k;
             String t = untag(safe(titles.get(i)));
             String c = LlmEngine.clip(untag(safe(messages.get(i))), GROUP_ITEM_TEXT_CLIP);
-            if (!mimo && shown >= 4 && !hasExplicitCode && !extractExplicitCodes(t + " " + c).isEmpty()) {
+            // Same input chooses the same shared tail for both backends; this is not a backend branch.
+            if (shown >= 4 && !hasExplicitCode && !extractExplicitCodes(t + " " + c).isEmpty()) {
                 hasExplicitCode = true;
             }
             String repeat = repeats != null && repeats[k] > 1 ? prompts.render(TaskPromptDefaults.GROUP_REPEAT,

@@ -35,7 +35,7 @@ final class PromptEditorPage {
     static final String EXTRA_PAGE = "io.github.internetbugs.localainotif.extra.PROMPT_PAGE";
     private static final String LIST = "prompt_live_list", SAVE = "prompt_live_save",
             RESET = "prompt_live_reset", RESET_ALL = "prompt_live_reset_all";
-    private static final String EFFECT = "保存或还原后，下一次新请求会使用新提示词。已显示的旧卡片不会自动重算。测试时请先清除旧卡，再发一条新通知。";
+    private static final String EFFECT = "每个功能只有一份提示词，MNN 和系统 MiMo 共用。保存或还原后，下一次新请求会使用新提示词；已显示的旧卡片不会自动重算。测试时请先清除旧卡，再发一条新通知。";
     private static final String STATE = "prompt_editor_state";
     // Never put the whole catalog (or an unbounded paste) in an Activity state transaction.
     private static final int MAX_STATE_CHARS = 32 * 1024;
