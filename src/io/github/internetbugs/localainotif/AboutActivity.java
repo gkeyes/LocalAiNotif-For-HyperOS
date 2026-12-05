@@ -47,6 +47,8 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.util.List;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 /**
  * HyperOS-styled About page:
@@ -63,6 +65,10 @@ public final class AboutActivity extends Activity {
     private static final long HOOK_PROBE_TIMEOUT_MS = 750L;
     private static final int REQUEST_CODE_SAVE_LOG_AS = 1042;
     private static final String STATE_PENDING_LOG_PATH = "state_pending_log_path";
+    // A reopened About page's read must run after the previous instance's pending write.
+    private static final Executor CONFIG_IO = Executors.newSingleThreadExecutor();
+    private static final String THINKING_HINT =
+            "仅对系统 MiMo 新生成的摘要和概括生效，不影响分类。生成可能更慢，不显示思考过程。";
     private static final String DEFAULT_EXPORT_LOG_SUMMARY =
             "汇总诊断信息与各进程运行日志，自动隐藏通知标题。";
 
@@ -72,6 +78,9 @@ public final class AboutActivity extends Activity {
     private HyperSettingsUi.SwitchRowParts mSystemEntryRow;
     private HyperSettingsUi.SwitchRowParts mHideIconRow;
     private HyperSettingsUi.SwitchRowParts mNativeSummaryAppsRow;
+    private HyperSettingsUi.SwitchRowParts mThinkingTestRow;
+    private TextView mThinkingComparison;
+    private long mThinkingGeneration;  // Main thread: latest read/write or lifecycle invalidation.
     private HyperSettingsUi.NavRowParts mUpdateRow;
     private HyperSettingsUi.NavRowParts mModuleStatusRow;
     private HyperSettingsUi.NavRowParts mDeviceRow;
@@ -132,7 +141,7 @@ public final class AboutActivity extends Activity {
         renderModuleStatus();
         renderDeviceInfo();
         renderModelStatus();
-        refreshConfigAndProbe(true);
+        // onResume requests the initial snapshot (also after returning from backend settings).
     }
 
     @Override
@@ -151,11 +160,15 @@ public final class AboutActivity extends Activity {
     protected void onResume() {
         super.onResume();
         renderLauncherIconState(false);
+        mThinkingTestRow.toggle.setChecked(false, false);
+        mThinkingTestRow.summary.setText("正在读取模型设置…");
         refreshConfigAndProbe(true);
     }
 
     @Override
     protected void onStop() {
+        ++mThinkingGeneration;
+        mHookProbePending = false;
         mMainHandler.removeCallbacks(mHookProbeTimeout);
         if (mReceiversRegistered) {
             unregisterReceiver(mStateReceiver);
@@ -267,6 +280,19 @@ public final class AboutActivity extends Activity {
         mNativeSummaryAppsRow.row.setOnClickListener(this::onNativeSummaryAppsClicked);
         compatCard.addView(mNativeSummaryAppsRow.row);
         content.addView(compatCard);
+
+        content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "实验功能", 20));
+        LinearLayout experimentCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
+        mThinkingTestRow = HyperSettingsUi.createSwitchRow(this, mPalette, "MiMo 思考测试",
+                "正在读取模型设置…", false, true, true);
+        mThinkingTestRow.row.setOnClickListener(this::onThinkingTestClicked);
+        mThinkingTestRow.row.setEnabled(false);
+        mThinkingTestRow.row.setClickable(false);
+        experimentCard.addView(mThinkingTestRow.row);
+        content.addView(experimentCard);
+        mThinkingComparison = HyperSettingsUi.createFooter(this, mPalette, "");
+        mThinkingComparison.setVisibility(View.GONE);
+        content.addView(mThinkingComparison);
 
         // Group 2: 项目信息
         content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "项目信息", 20));
@@ -490,6 +516,60 @@ public final class AboutActivity extends Activity {
                 "无法保存总结范围");
     }
 
+    private void onThinkingTestClicked(View view) {
+        if (!mReceiversRegistered || !view.isEnabled() || !view.isClickable()) return;
+        final long generation = ++mThinkingGeneration;
+        boolean target = !mThinkingTestRow.toggle.isChecked();
+        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        view.setClickable(false);
+        view.setEnabled(false);
+        Bundle delta = new Bundle();
+        delta.putBoolean(Config.KEY_MIMO_THINKING_TEST, target);
+        HyperSettingsUi.saveConfigAsync(this, CONFIG_IO, null, delta,
+                result -> {
+                    if (!mReceiversRegistered || generation != mThinkingGeneration) return;
+                    if (hasThinkingSnapshot(result)) {
+                        // Backend may have changed during IPC. Never echo the requested target.
+                        renderThinkingTest(result, true);
+                    } else {
+                        renderThinkingTest(null, false);
+                        refreshConfigAndProbe(false);
+                    }
+                },
+                () -> {
+                    if (!mReceiversRegistered || generation != mThinkingGeneration) return;
+                    Toast.makeText(this, "无法保存 MiMo 思考测试设置", Toast.LENGTH_SHORT).show();
+                    renderThinkingTest(null, false);
+                    refreshConfigAndProbe(false);
+                }, null);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static boolean hasThinkingSnapshot(Bundle config) {
+        return config != null && (!config.containsKey("status") || "0".equals(config.getString("status")))
+                && config.get(Config.KEY_INFERENCE_BACKEND) instanceof String
+                && config.get(Config.KEY_MIMO_THINKING_AVAILABLE) instanceof Boolean
+                && config.get(Config.KEY_MIMO_THINKING_TEST) instanceof Boolean;
+    }
+
+    private void renderThinkingTest(Bundle config, boolean animate) {
+        boolean known = hasThinkingSnapshot(config);
+        boolean available = known
+                && Config.INFERENCE_BACKEND_MIMO.equals(config.getString(Config.KEY_INFERENCE_BACKEND))
+                && config.getBoolean(Config.KEY_MIMO_THINKING_AVAILABLE, false);
+        mThinkingTestRow.toggle.setChecked(
+                available && config.getBoolean(Config.KEY_MIMO_THINKING_TEST), animate);
+        mThinkingTestRow.row.setEnabled(available);
+        mThinkingTestRow.row.setClickable(available);
+        mThinkingTestRow.row.setAlpha(available ? 1f : 0.62f);
+        mThinkingTestRow.summary.setText(available ? THINKING_HINT : known
+                ? "请先在设置中选择系统 MiMo，再开启测试。" : "暂时无法读取此项设置，请返回后重试。");
+        // Only the provider's anonymous, in-memory timings; never display a request or model result.
+        String comparison = available ? config.getString(Config.KEY_MIMO_THINKING_COMPARISON, "") : "";
+        mThinkingComparison.setText(comparison);
+        mThinkingComparison.setVisibility(comparison == null || comparison.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
     private void onHideIconClicked(View view) {
         boolean currentlyHidden = isLauncherIconHidden();
         if (!currentlyHidden) {
@@ -551,16 +631,23 @@ public final class AboutActivity extends Activity {
     }
 
     private void refreshConfigAndProbe(boolean allowPing) {
-        new Thread(() -> {
+        final long generation = ++mThinkingGeneration;
+        mThinkingTestRow.row.setEnabled(false);
+        mThinkingTestRow.row.setClickable(false);
+        mThinkingComparison.setVisibility(View.GONE);
+        CONFIG_IO.execute(() -> {
             Bundle config = null;
+            ModelCatalog.ActiveSize scannedSize = null;
             try {
                 config = getContentResolver().call(HyperSettingsUi.PROVIDER, "get_config", null, null);
+                scannedSize = ModelCatalog.ActiveSize.read(config);
             } catch (RuntimeException ignored) {
             }
             Bundle finalConfig = config;
-            ModelCatalog.ActiveSize size = ModelCatalog.ActiveSize.read(config);
+            ModelCatalog.ActiveSize size = scannedSize;
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
+                if (isFinishing() || isDestroyed() || !mReceiversRegistered) return;
+                if (generation == mThinkingGeneration) renderThinkingTest(finalConfig, false);
                 if (finalConfig != null) {
                     mActiveSize = size;
                     applyConfigBundle(finalConfig, false);
@@ -572,7 +659,7 @@ public final class AboutActivity extends Activity {
                     triggerSystemHookProbe();
                 }
             });
-        }, "LocalAiNotif-about-load").start();
+        });
     }
 
     private void triggerSystemHookProbe() {

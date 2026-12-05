@@ -22,6 +22,10 @@ public final class Config {
     public static final String INFERENCE_BACKEND_MIMO = "mimo";
     public static final String INFERENCE_BACKEND_MNN = "mnn";
     public static final String DEFAULT_INFERENCE_BACKEND = INFERENCE_BACKEND_MIMO;
+    static final String KEY_MIMO_THINKING_TEST = "mimo_thinking_test";
+    static final String KEY_MIMO_THINKING_AVAILABLE = "mimo_thinking_available"; // read-only UI capability
+    static final String KEY_MIMO_THINKING_COMPARISON = "mimo_thinking_comparison"; // anonymous in-memory timings only
+    static boolean mimoThinkingEligible(String backend) { return INFERENCE_BACKEND_MIMO.equals(backend); }
     public static final String KEY_CLASSIFY_ENABLED = "classify_enabled";
     public static final boolean DEFAULT_CLASSIFY_ENABLED = true;
     public static final String KEY_PRIORITY_ENABLED = "priority_enabled";

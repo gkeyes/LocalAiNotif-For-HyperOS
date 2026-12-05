@@ -152,7 +152,94 @@ public final class MiMoWorkerContractTest {
                         && !MiMoProtocol.isDeadlineFailure("worker retry limit exceeded")
                         && !MiMoProtocol.isDeadlineFailure(null));
 
+        thinkingTerminalContracts();
         System.out.println("OK assertions=" + assertions);
+    }
+
+    private static MiMoWorker.RequestState chat(boolean thinking) {
+        return new MiMoWorker.RequestState("id", "lease", "prompt",
+                new MiMoWorker.GenerationOptions(0.3, 128, thinking, ""), 1000);
+    }
+
+    private static MiMoWorker.ChatSnapshot frame(boolean terminal, boolean ok, String ans) {
+        int status = terminal ? 7 : 2;
+        return new MiMoWorker.ChatSnapshot(status, ok ? 0 : -1, terminal, ok, ans, status, ok ? 0 : -1);
+    }
+
+    private static String frame(MiMoWorker.RequestState state, boolean terminal, boolean ok, String ans) {
+        return MiMoWorker.collectChatOutput(state, state, frame(terminal, ok, ans), 999);
+    }
+
+    private static void thinkingTerminalContracts() {
+        MiMoWorker.RequestState plain = chat(true);
+        require("only the successful plain vendor terminal ans is public",
+                frame(plain, false, true, "earlier unmarked delta") == null
+                && "2 < 5，按时到账。".equals(frame(plain, true, true, "2 < 5，按时到账。<|im_end|>"))
+                && plain.answer.length() == 0 && plain.thinkFraming == MiMoFinalAnswer.Framing.UNMARKED);
+        MiMoWorker.RequestState sentinelTail = chat(true);
+        require("a terminal delta inside a stripped vendor sentinel is not an answer",
+                frame(sentinelTail, false, false, "earlier partial<|im_end|>") == null
+                && "".equals(frame(sentinelTail, true, true, "end|>")));
+        MiMoWorker.RequestState missing = chat(true);
+        require("no terminal ans never promotes unmarked drafts",
+                frame(missing, false, true, "scratch even when partial says OK") == null
+                && "".equals(frame(missing, true, true, "")));
+
+        String wire = "<ThInK>hidden A</tHiNk><think>hidden B</think>验证码 0034 <|im_end|>";
+        boolean everySplit = true;
+        for (int split = 0; split <= wire.length(); split++) {
+            MiMoWorker.RequestState s = chat(true);
+            everySplit &= frame(s, false, true, wire.substring(0, split)) == null
+                    && "验证码 0034".equals(frame(s, true, true, wire.substring(split)))
+                    && s.thinkFraming == MiMoFinalAnswer.Framing.PAIRED && s.answer.length() == 0;
+        }
+        require("mixed-case tags, multiple blocks and sentinels work across every callback split", everySplit);
+        MiMoWorker.RequestState cumulative = chat(true);
+        require("cumulative terminal frame does not double-count a prior opening tag",
+                frame(cumulative, false, false, "<think>step") == null
+                && "最终答复".equals(frame(cumulative, true, true, "<think>step 1</think>最终答复")));
+        MiMoWorker.RequestState filtered = chat(true);
+        require("vendor can supply plain final ans after streaming its closed thinking block",
+                frame(filtered, false, false, "<think>private</think>") == null
+                && "只显示终稿".equals(frame(filtered, true, true, "只显示终稿")));
+        require("preamble or intermediate output before the last pair is not a final",
+                "最终".equals(frame(chat(true), true, true,
+                        "preamble<think>one</think>interim<think>two</think>最终")));
+        require("reasoning only cannot be a successful answer",
+                "".equals(frame(chat(true), true, true, "<think>hidden only</think> <|im_end|>")));
+
+        String[] malformed = {"<think>draft", "prefix</THINK>answer", "<think>x</think>ok<th",
+                "<THI", "<think>x</thin", "<think><think>x</think></think>tail", "<think/>draft",
+                "< think>draft", "<think detail=\"1\">draft", "think>draft", "draft<", "＜think＞draft",
+                "&lt;think&gt;draft"};
+        boolean allClosed = true;
+        for (String raw : malformed) {
+            MiMoWorker.RequestState s = chat(true);
+            allClosed &= "".equals(frame(s, true, true, raw))
+                    && s.thinkFraming == MiMoFinalAnswer.Framing.MALFORMED && s.answer.length() == 0;
+        }
+        require("malformed, truncated, nested or stray tags suppress the entire terminal", allClosed);
+        MiMoWorker.RequestState dangling = chat(true);
+        require("an unclosed prior tag cannot fall back to a clean-looking terminal fragment",
+                frame(dangling, false, false, "<think>draft") == null
+                && "".equals(frame(dangling, true, true, "not proven final")));
+        MiMoWorker.RequestState failed = chat(true);
+        require("vendor failure never releases even a well-framed answer",
+                "".equals(frame(failed, true, false, "<think>secret</think>not successful"))
+                && failed.thinkFraming == MiMoFinalAnswer.Framing.UNCHECKED && failed.answer.length() == 0);
+
+        MiMoWorker.RequestState timed = chat(true);
+        require("partial before deadline and terminal at deadline cannot submit output",
+                frame(timed, false, true, "<think>private</think>tentative") == null
+                && MiMoWorker.collectChatOutput(timed, timed, frame(true, true, "late"), 1000) == null);
+        MiMoWorker.discardOutput(timed, 600);
+        require("draining drops buffered text and rejects even a later successful terminal",
+                timed.answer.length() == 0 && frame(timed, true, true, "still late") == null);
+
+        MiMoWorker.RequestState legacy = chat(false);
+        require("thinking off preserves legacy accumulation, marker text and sentinel cleanup",
+                frame(legacy, false, false, "prefix ") == null
+                && "prefix <think>unchanged</think>".equals(frame(legacy, true, true, "<think>unchanged</think> <|im_end|>")));
     }
 
     public static final class MutableTaskResponse {

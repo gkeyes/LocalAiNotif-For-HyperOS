@@ -473,7 +473,24 @@ final class MiMoWorker {
             maybeRetire(state);
             return;
         }
-        if (!shouldApplyOutput(current, state, now)) return;
+        String text = collectChatOutput(current, state, snapshot, now);
+        if (text == null) return; // partials can only update the in-memory stream
+        int chars = state.options.enableThinking ? text.length() : state.answer.length();
+        Log.i(TAG, "Chat terminal request=" + state.id + " taskStatus=" + snapshot.taskStatus
+                + " taskCode=" + snapshot.taskCode + " bodyStatus=" + snapshot.bodyStatus
+                + " bodyCode=" + snapshot.bodyCode + " chars=" + chars);
+        if (snapshot.ok && !text.isEmpty()) {
+            requestFinish(state, true, text);
+        } else {
+            requestFinish(state, false, "模型任务失败：status=" + snapshot.taskStatus
+                    + ", code=" + snapshot.taskCode + ", bodyStatus=" + snapshot.bodyStatus
+                    + ", bodyCode=" + snapshot.bodyCode + ", chars=" + text.length());
+        }
+    }
+
+    /** Null means wait for a terminal callback. Only this return value can reach a success IPC. */
+    static String collectChatOutput(RequestState current, RequestState state, ChatSnapshot snapshot, long now) {
+        if (!shouldApplyOutput(current, state, now) || (state.options.enableThinking && state.finishRequested)) return null;
         if (!snapshot.fragment.isEmpty()) {
             if (snapshot.taskStatus > 6) {
                 String currentText = state.answer.toString();
@@ -489,17 +506,16 @@ final class MiMoWorker {
                 state.answer.append(snapshot.fragment);
             }
         }
-        if (!snapshot.complete) return;
-        Log.i(TAG, "Chat terminal request=" + state.id + " taskStatus=" + snapshot.taskStatus
-                + " taskCode=" + snapshot.taskCode + " bodyStatus=" + snapshot.bodyStatus
-                + " bodyCode=" + snapshot.bodyCode + " chars=" + state.answer.length());
-        String text = cleanup(state.answer.toString());
-        if (snapshot.ok && !text.isEmpty()) {
-            requestFinish(state, true, text);
-        } else {
-            requestFinish(state, false, "模型任务失败：status=" + snapshot.taskStatus
-                    + ", code=" + snapshot.taskCode + ", bodyStatus=" + snapshot.bodyStatus
-                    + ", bodyCode=" + snapshot.bodyCode + ", chars=" + text.length());
+        if (!snapshot.complete) return null;
+        if (!state.options.enableThinking) return cleanup(state.answer.toString());
+        try {
+            if (!snapshot.ok) return "";
+            MiMoFinalAnswer result = MiMoFinalAnswer.select(cleanup(state.answer.toString()),
+                    cleanup(snapshot.fragment));
+            state.thinkFraming = result.framing;
+            return result.text;
+        } finally {
+            state.answer.setLength(0); // terminal retries must only retain the filtered result
         }
     }
 
@@ -681,6 +697,10 @@ final class MiMoWorker {
             aiHost = null;
         }
         state.closed = true;
+        if (state.options.enableThinking) {
+            Log.i(TAG, "thinking_requested=true think_framing=" + state.thinkFraming
+                    + " final_committed=" + (state.finishSuccess && state.brokerTerminalSettled && !state.draining));
+        }
         state.answer.setLength(0);
         current = null;
         // One more probe drains any buffered rows, including work that arrived before the
@@ -1163,6 +1183,7 @@ final class MiMoWorker {
         final GenerationOptions options;
         final long deadlineAt;
         final StringBuilder answer = new StringBuilder();
+        MiMoFinalAnswer.Framing thinkFraming = MiMoFinalAnswer.Framing.UNCHECKED;
         Object initCallback;
         Object chatCallback;
         int vendorPhase = PHASE_NONE;

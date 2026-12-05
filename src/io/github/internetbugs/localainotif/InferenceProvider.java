@@ -135,6 +135,7 @@ public final class InferenceProvider extends ContentProvider {
             java.util.regex.Pattern.compile("(.)\\1{5,}|(.{2,8})\\2{3,}");
     private static final String NO_THINK = "\n/no_think";
     private static final long MIMO_GENERATION_TIMEOUT_MS = 90_000L;
+    private final MiMoComparison thinkingComparison = new MiMoComparison();
     private static final double MIMO_CLASSIFY_TEMPERATURE = 0.1d;
     private static final double MIMO_RECAP_TEMPERATURE = 0.2d;
     private static final double MIMO_SUMMARY_TEMPERATURE = 0.3d;
@@ -453,6 +454,9 @@ public final class InferenceProvider extends ContentProvider {
                 Config.KEY_REDUCE_FILTER_ICONS, Config.DEFAULT_REDUCE_FILTER_ICONS));
         out.putBoolean(Config.KEY_REDUCE_NORMAL_SOUNDS, prefs.getBoolean(Config.KEY_REDUCE_NORMAL_SOUNDS, false));
         out.putString(Config.KEY_INFERENCE_BACKEND, backend);
+        boolean canThink = Config.mimoThinkingEligible(prefs.getString(
+                Config.KEY_INFERENCE_BACKEND, Config.DEFAULT_INFERENCE_BACKEND));
+
         out.putBoolean(Config.KEY_REDUCE_VOLUME_SHORTCUT, prefs.getBoolean(
                 Config.KEY_REDUCE_VOLUME_SHORTCUT, Config.DEFAULT_REDUCE_VOLUME_SHORTCUT));
         out.putString(Config.KEY_MODEL_PATH, modelPath);
@@ -474,6 +478,10 @@ public final class InferenceProvider extends ContentProvider {
         boolean mimoReady = broker != null && broker.isWorkerReady();
         // A settings snapshot never opens the queue or starts a service just to test it.
         out.putBoolean(MiMoProtocol.KEY_CAN_ENQUEUE, mimoBackend && (mimoReady || hasMiMoHost(context)));
+        boolean canEnqueue = out.getBoolean(MiMoProtocol.KEY_CAN_ENQUEUE, false);
+        out.putBoolean(Config.KEY_MIMO_THINKING_AVAILABLE, canThink && canEnqueue);
+        if (canThink && canEnqueue) out.putString(Config.KEY_MIMO_THINKING_COMPARISON, thinkingComparison.display());
+        out.putBoolean(Config.KEY_MIMO_THINKING_TEST, canThink && canEnqueue && prefs.getBoolean(Config.KEY_MIMO_THINKING_TEST, false));
         out.putBoolean(MiMoProtocol.KEY_CONNECTED, mimoReady);
         boolean verified = mimoReady && broker.isGenerationVerified();
         out.putBoolean(Config.KEY_MODEL_READY, mimoBackend
@@ -530,6 +538,20 @@ public final class InferenceProvider extends ContentProvider {
             changed = true;
             notifySystem = true;
             backendChanged = !newBackend.equals(currentBackend);
+        }
+        if (input.containsKey(Config.KEY_MIMO_THINKING_TEST)) {
+            // A stale About screen cannot select the backend and enable the experiment in one write.
+            if (input.size() != 1 || !(input.get(Config.KEY_MIMO_THINKING_TEST) instanceof Boolean requested))
+                return error("invalid MiMo thinking setting");
+            if (requested && (!Config.mimoThinkingEligible(prefs.getString(
+                    Config.KEY_INFERENCE_BACKEND, Config.DEFAULT_INFERENCE_BACKEND))
+                    || !((mMiMoBroker != null && mMiMoBroker.isWorkerReady()) || hasMiMoHost(context))))
+                return error("system MiMo is unavailable or not selected");
+            editor.putBoolean(Config.KEY_MIMO_THINKING_TEST, requested);
+            changed = true;
+        } else if (input.containsKey(Config.KEY_INFERENCE_BACKEND)
+                && (backendChanged || !Config.mimoThinkingEligible(input.getString(Config.KEY_INFERENCE_BACKEND)))) {
+            editor.remove(Config.KEY_MIMO_THINKING_TEST);
         }
         boolean backendReloadNeeded = false;
         String hardwareBackend = null;
@@ -1239,8 +1261,17 @@ public final class InferenceProvider extends ContentProvider {
         }
     }
 
+    // Snapshot once for a whole new group/recap, including its second attempt. No effect on
+    // already queued requests. Unknown raw backend values must never silently opt in.
+    private synchronized boolean summaryThinking(String backend) {
+        if (!Config.mimoThinkingEligible(backend)) return false;
+        SharedPreferences prefs = configPrefs();
+        return Config.mimoThinkingEligible(prefs.getString(Config.KEY_INFERENCE_BACKEND, Config.DEFAULT_INFERENCE_BACKEND))
+                && prefs.getBoolean(Config.KEY_MIMO_THINKING_TEST, false);
+    }
+
     private TextGenerator generatorFor(String backend, String requestId, double temperature,
-            GenerationBudget budget) {
+            GenerationBudget budget, boolean thinking, MiMoComparison.Kind kind) {
         if (Config.INFERENCE_BACKEND_MIMO.equals(backend)) {
             MiMoBroker broker = getOrCreateMiMoBroker();
             if (broker == null) {
@@ -1255,15 +1286,18 @@ public final class InferenceProvider extends ContentProvider {
                 }
                 // The broker rings only after committing a new pending row.
                 Bundle result;
+                long started = SystemClock.elapsedRealtime();
                 try {
                     result = broker.enqueueAndAwait(systemPrompt, userPrompt,
-                            temperature, maxTokens, false, remainingMs, requestId);
+                            temperature, thinking ? MiMoProtocol.MAX_MAX_TOKENS : maxTokens, thinking,
+                            remainingMs, thinking ? requestId + "-think" : requestId);
                 } catch (RuntimeException failure) {
                     budget.retryNeeded = true;
                     Log.w(TAG, "MiMo queue unavailable for request " + requestId, failure);
                     return "";
                 }
                 if (result != null && result.getBoolean(MiMoProtocol.KEY_OK, false)) {
+                    thinkingComparison.reply(kind, thinking, SystemClock.elapsedRealtime() - started);
                     return result.getString(MiMoProtocol.KEY_RESULT, "");
                 }
                 String state = result == null ? "no-response"
@@ -1292,6 +1326,7 @@ public final class InferenceProvider extends ContentProvider {
         String source = "<notif>\n标题：" + untag(title) + "\n正文：" + untag(body) + "\n</notif>";
 
         String backend = readInferenceBackend();
+        boolean thinking = summaryThinking(backend);
         String base = requestBase(input);
         GenerationBudget budget = new GenerationBudget();
         beginInference();
@@ -1299,7 +1334,7 @@ public final class InferenceProvider extends ContentProvider {
             Bundle restarting = restartingIfWedged("recap_entry");
             if (restarting != null) return restarting;
             TextGenerator firstGenerator = generatorFor(
-                    backend, base + "-recap-1", MIMO_RECAP_TEMPERATURE, budget);
+                    backend, base + "-recap-1", MIMO_RECAP_TEMPERATURE, budget, thinking, MiMoComparison.Kind.RECAP);
             restarting = restartingIfWedged("recap_load");
             if (restarting != null) return restarting;
             if (firstGenerator == null) return budget.retryNeeded ? retryReply() : error("model unavailable");
@@ -1311,7 +1346,7 @@ public final class InferenceProvider extends ContentProvider {
             if (restarting != null) return restarting;
             if (recap.isEmpty() || displayUnits(recap) > RECAP_MAX_BODY_UNITS) {
                 TextGenerator retryGenerator = generatorFor(
-                        backend, base + "-recap-2", MIMO_RECAP_TEMPERATURE, budget);
+                        backend, base + "-recap-2", MIMO_RECAP_TEMPERATURE, budget, thinking, MiMoComparison.Kind.RECAP);
                 restarting = restartingIfWedged("recap_retry_load");
                 if (restarting != null) return restarting;
                 String shorter = retryGenerator == null ? "" : finalizeRecap(
@@ -1373,6 +1408,7 @@ public final class InferenceProvider extends ContentProvider {
         if (titles == null || titles.size() != messages.size()) return error("titles mismatch");
 
         String backend = readInferenceBackend();
+        boolean thinking = summaryThinking(backend);
         String base = requestBase(input);
         GenerationBudget budget = new GenerationBudget();
         beginInference();
@@ -1389,7 +1425,7 @@ public final class InferenceProvider extends ContentProvider {
                 for (int i = 0; i < messages.size(); i++) {
                     String generated = null;
                     TextGenerator generator = generatorFor(backend,
-                            base + "-summary-" + i, MIMO_SUMMARY_TEMPERATURE, budget);
+                            base + "-summary-" + i, MIMO_SUMMARY_TEMPERATURE, budget, thinking, MiMoComparison.Kind.SINGLE);
                     if (generator != null) {
                         try {
                             generated = generateSingle(
@@ -1412,7 +1448,7 @@ public final class InferenceProvider extends ContentProvider {
                 int distinctTitles = input.getInt(IN_DISTINCT_TITLES, -1);
                 String generatedGroup = null;
                 TextGenerator generator = generatorFor(
-                        backend, base + "-group", MIMO_SUMMARY_TEMPERATURE, budget);
+                        backend, base + "-group", MIMO_SUMMARY_TEMPERATURE, budget, thinking, MiMoComparison.Kind.GROUP);
                 if (generator != null) {
                     try {
                         generatedGroup = generateGroup(
@@ -1454,7 +1490,7 @@ public final class InferenceProvider extends ContentProvider {
             Bundle restarting = restartingIfWedged("classify_entry");
             if (restarting != null) return restarting;
             TextGenerator generator = generatorFor(
-                    backend, base + "-classify", MIMO_CLASSIFY_TEMPERATURE, budget);
+                    backend, base + "-classify", MIMO_CLASSIFY_TEMPERATURE, budget, false, null);
             predictions = generator == null ? null
                     : Classifier.llm(generator, titles, messages, packages, channels);
             if (budget.retryNeeded) return retryReply();

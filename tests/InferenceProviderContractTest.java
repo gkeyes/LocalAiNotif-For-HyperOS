@@ -19,6 +19,19 @@ public final class InferenceProviderContractTest {
             throw new AssertionError("Personal engine and MNN hardware preferences must be independent");
         }
 
+        require("only the exact local MiMo backend supports the thinking experiment",
+                Config.mimoThinkingEligible("mimo") && !Config.mimoThinkingEligible("mnn")
+                && !Config.mimoThinkingEligible(null) && !Config.mimoThinkingEligible("remote-mimo")
+                && !Config.mimoThinkingEligible("unknown"));
+        MiMoComparison timings = new MiMoComparison();
+        require("no private timing history at startup", timings.display().isEmpty());
+        timings.reply(MiMoComparison.Kind.GROUP, true, 5100);
+        timings.reply(MiMoComparison.Kind.RECAP, false, 3100);
+        require("do not compare different task types", timings.display().contains("关 3.1 秒；开 暂无"));
+        timings.reply(MiMoComparison.Kind.GROUP, false, 2300);
+        timings.reply(null, false, 1000);
+        require("new group reply pairs only its own on/off timings, excludes classification",
+                timings.display().contains("组摘要，含排队）：关 2.3 秒；开 5.1 秒"));
         require("short IPC logs are unchanged", "hello".equals(DiagnosticLog.ipcTail("hello")));
         String marker = "... (truncated) ...\n";
         String large = "a".repeat(1000 + marker.length() - 1) + "😀"
