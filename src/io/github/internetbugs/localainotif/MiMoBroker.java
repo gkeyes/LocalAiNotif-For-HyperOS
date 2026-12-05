@@ -559,7 +559,15 @@ public final class MiMoBroker {
         out.putBoolean(MiMoProtocol.KEY_FOUND, changed == 1);
         if (changed != 1) out.putString(MiMoProtocol.KEY_ERROR,
                 "lease no longer owns request");
-        if (changed == 1) signal(id);
+        if (changed == 1) {
+            // Called only after the AIService UID + lease checks and a winning terminal update.
+            // An older worker may return an answer without any telemetry; never call that 'off'.
+            if (id.endsWith("-think")) MiMoProbeLog.recordTerminal(id,
+                    extras.get(MiMoProtocol.KEY_THINKING_EVIDENCE), extras.get(MiMoProtocol.KEY_REASONING_FIELD),
+                    extras.get(MiMoProtocol.KEY_REASONING_TOKENS), extras.get(MiMoProtocol.KEY_PREFILL_RAW),
+                    extras.get(MiMoProtocol.KEY_DECODE_RAW), success);
+            signal(id);
+        }
         return out;
     }
 

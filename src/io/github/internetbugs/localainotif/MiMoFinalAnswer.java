@@ -2,7 +2,12 @@ package io.github.internetbugs.localainotif;
 
 /** Privacy boundary for an opted-in, successful terminal ans. Never parse a partial callback. */
 final class MiMoFinalAnswer {
-    enum Framing { UNCHECKED, UNMARKED, PAIRED, MALFORMED }
+    enum Framing {
+        UNCHECKED("unchecked"), UNMARKED("unmarked"), PAIRED_EMPTY("paired_empty"),
+        PAIRED_NONEMPTY("paired_nonempty"), MALFORMED("malformed");
+        final String wire;
+        Framing(String wire) { this.wire = wire; }
+    }
 
     private static final String OPEN = "<think>";
     private static final String CLOSE = "</think>";
@@ -18,16 +23,17 @@ final class MiMoFinalAnswer {
     /** Inputs have the vendor's trailing end-of-message sentinel removed. Never fall back from
      * bad framing to terminalAns: the unclosed marker may have arrived in an earlier delta. */
     static MiMoFinalAnswer select(String stream, String terminalAns) {
-        boolean inside = false;
-        int tail = -1;
+        int start = -1, tail = -1;
+        boolean visible = false;
         for (int i = 0; i < stream.length();) {
             if (stream.regionMatches(true, i, OPEN, 0, OPEN.length())) {
-                if (inside) return INVALID;
-                inside = true;
+                if (start >= 0) return INVALID;
                 i += OPEN.length();
+                start = i;
             } else if (stream.regionMatches(true, i, CLOSE, 0, CLOSE.length())) {
-                if (!inside) return INVALID;
-                inside = false;
+                if (start < 0) return INVALID;
+                if (!visible) visible = MiMoThinkingEvidence.hasVisibleText(stream, start, i);
+                start = -1;
                 i += CLOSE.length();
                 tail = i;
             } else {
@@ -40,10 +46,11 @@ final class MiMoFinalAnswer {
                 i++;
             }
         }
-        if (inside) return INVALID;
+        if (start >= 0) return INVALID;
         // Earlier preambles/intermediate blocks are not the final answer. Without any markers the
         // only authoritative plain text is the SDK's terminal ans, not earlier unmarked deltas.
-        if (tail >= 0) return new MiMoFinalAnswer(stream.substring(tail).trim(), Framing.PAIRED);
+        if (tail >= 0) return new MiMoFinalAnswer(stream.substring(tail).trim(),
+                visible ? Framing.PAIRED_NONEMPTY : Framing.PAIRED_EMPTY);
         // A duplicate final fragment may be just the tail of a stripped end-of-message sentinel.
         // Do not return a substring that is absent from the validated public stream.
         return stream.endsWith(terminalAns) ? new MiMoFinalAnswer(terminalAns, Framing.UNMARKED) : INVALID;

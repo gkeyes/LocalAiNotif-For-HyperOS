@@ -317,7 +317,8 @@ final class MiMoWorker {
                     InitSnapshot snapshot = snapshotInit(args[0]);
                     handler.post(() -> onInitChange(state, snapshot));
                 } else {
-                    ChatSnapshot snapshot = snapshotChat(args[0]);
+                    ChatSnapshot snapshot = snapshotChat(args[0], state.options.enableThinking
+                            && !deadlineExpired(state, System.currentTimeMillis()));
                     handler.post(() -> onChatChange(state, snapshot));
                 }
             } catch (Throwable t) {
@@ -436,7 +437,9 @@ final class MiMoWorker {
         Log.i(TAG, "LLMKit postChat submitted for " + state.id);
     }
 
-    static ChatSnapshot snapshotChat(Object response) throws Exception {
+    static ChatSnapshot snapshotChat(Object response) throws Exception { return snapshotChat(response, false); }
+
+    static ChatSnapshot snapshotChat(Object response, boolean probe) throws Exception {
         int taskStatus = number(invoke(response, "getStatus", new Class<?>[0]));
         int taskCode = number(invoke(response, "getCode", new Class<?>[0]));
         boolean complete = bool(invoke(response, "isComplete", new Class<?>[0]));
@@ -444,6 +447,7 @@ final class MiMoWorker {
         String fragment = "";
         int bodyStatus = -1;
         int bodyCode = -1;
+        MiMoThinkingEvidence vendor = MiMoThinkingEvidence.NONE;
         Object aiResponse = invoke(response, "getResponse", new Class<?>[0]);
         if (aiResponse != null) {
             Object body = invoke(aiResponse, "getBody", new Class<?>[0]);
@@ -455,10 +459,37 @@ final class MiMoWorker {
                         new Class<?>[]{String.class, int.class}, "status", -1));
                 bodyCode = number(invoke(body, "getInt",
                         new Class<?>[]{String.class, int.class}, "code", -1));
+                if (probe && complete && ok) vendor = probeTerminalBody(body);
             }
         }
         return new ChatSnapshot(taskStatus, taskCode, complete, ok, fragment,
-                bodyStatus, bodyCode);
+                bodyStatus, bodyCode, vendor);
+    }
+
+    // Only these four opt-in fields are read. For an ambiguous zero/empty, check one reserved
+    // absent key: a getter which ignores its fallback cannot distinguish missing from zero.
+    private static final String ABSENCE_CONTROL = "__localainotif_missing_field_control__";
+    private static MiMoThinkingEvidence probeTerminalBody(Object body) {
+        // Reduce the optional text immediately: not even the worker Handler receives the string.
+        MiMoThinkingEvidence.Content content = MiMoThinkingEvidence.Content.from(optionalValue(
+                body, "getString", String.class, "reasoning_content", "\u0000missing", ""));
+        Object tokens = optionalValue(body, "getInt", int.class, "reasoning_tokens", -1, 0);
+        Object prefill = optionalValue(body, "getLong", long.class, "prefillTime", -1L, 0L);
+        Object decode = optionalValue(body, "getLong", long.class, "decodeTime", -1L, 0L);
+        return new MiMoThinkingEvidence(content, tokens, prefill, decode);
+    }
+
+    private static Object optionalValue(Object body, String getter, Class<?> type, String key,
+            Object missing, Object ambiguous) {
+        try {
+            Class<?>[] types = {String.class, type};
+            Object value = invoke(body, getter, types, key, missing);
+            if (missing.equals(value)) return null;
+            if (ambiguous.equals(value) && !missing.equals(invoke(body, getter, types, ABSENCE_CONTROL, missing))) return null;
+            return value;
+        } catch (Exception | LinkageError unavailable) {
+            return null; // never log exception messages or disturb the required ans/status/code snapshot
+        }
     }
 
     private void onChatChange(RequestState state, ChatSnapshot snapshot) {
@@ -510,6 +541,7 @@ final class MiMoWorker {
         if (!state.options.enableThinking) return cleanup(state.answer.toString());
         try {
             if (!snapshot.ok) return "";
+            state.vendorEvidence = snapshot.vendorEvidence;
             MiMoFinalAnswer result = MiMoFinalAnswer.select(cleanup(state.answer.toString()),
                     cleanup(snapshot.fragment));
             state.thinkFraming = result.framing;
@@ -538,6 +570,14 @@ final class MiMoWorker {
             Bundle extras = lease(state);
             extras.putString(state.finishSuccess ? MiMoProtocol.KEY_RESULT : MiMoProtocol.KEY_ERROR,
                     state.finishValue);
+            if (state.options.enableThinking) {
+                extras.putString(MiMoProtocol.KEY_THINKING_EVIDENCE, state.thinkFraming.wire);
+                MiMoThinkingEvidence e = state.vendorEvidence;
+                if (e.content.wire != null) extras.putString(MiMoProtocol.KEY_REASONING_FIELD, e.content.wire);
+                if (e.tokens != null) extras.putInt(MiMoProtocol.KEY_REASONING_TOKENS, e.tokens);
+                if (e.prefillRaw != null) extras.putLong(MiMoProtocol.KEY_PREFILL_RAW, e.prefillRaw);
+                if (e.decodeRaw != null) extras.putLong(MiMoProtocol.KEY_DECODE_RAW, e.decodeRaw);
+            }
             Bundle out = brokerCall(state.finishSuccess ? MiMoProtocol.METHOD_COMPLETE
                     : MiMoProtocol.METHOD_FAIL, null, extras);
             if (out != null && out.getBoolean(MiMoProtocol.KEY_OK, false)) {
@@ -1163,9 +1203,16 @@ final class MiMoWorker {
         final String fragment;
         final int bodyStatus;
         final int bodyCode;
+        final MiMoThinkingEvidence vendorEvidence; // reduced scalars only, no reasoning text
 
         ChatSnapshot(int taskStatus, int taskCode, boolean complete, boolean ok,
                 String fragment, int bodyStatus, int bodyCode) {
+            this(taskStatus, taskCode, complete, ok, fragment, bodyStatus, bodyCode, MiMoThinkingEvidence.NONE);
+        }
+
+        private ChatSnapshot(int taskStatus, int taskCode, boolean complete, boolean ok,
+                String fragment, int bodyStatus, int bodyCode, MiMoThinkingEvidence vendorEvidence) {
+            this.vendorEvidence = vendorEvidence;
             this.taskStatus = taskStatus;
             this.taskCode = taskCode;
             this.complete = complete;
@@ -1184,6 +1231,7 @@ final class MiMoWorker {
         final long deadlineAt;
         final StringBuilder answer = new StringBuilder();
         MiMoFinalAnswer.Framing thinkFraming = MiMoFinalAnswer.Framing.UNCHECKED;
+        MiMoThinkingEvidence vendorEvidence = MiMoThinkingEvidence.NONE;
         Object initCallback;
         Object chatCallback;
         int vendorPhase = PHASE_NONE;

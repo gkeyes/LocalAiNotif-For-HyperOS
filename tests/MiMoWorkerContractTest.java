@@ -153,6 +153,7 @@ public final class MiMoWorkerContractTest {
                         && !MiMoProtocol.isDeadlineFailure(null));
 
         thinkingTerminalContracts();
+        thinkingEvidenceContracts();
         System.out.println("OK assertions=" + assertions);
     }
 
@@ -191,7 +192,7 @@ public final class MiMoWorkerContractTest {
             MiMoWorker.RequestState s = chat(true);
             everySplit &= frame(s, false, true, wire.substring(0, split)) == null
                     && "验证码 0034".equals(frame(s, true, true, wire.substring(split)))
-                    && s.thinkFraming == MiMoFinalAnswer.Framing.PAIRED && s.answer.length() == 0;
+                    && s.thinkFraming == MiMoFinalAnswer.Framing.PAIRED_NONEMPTY && s.answer.length() == 0;
         }
         require("mixed-case tags, multiple blocks and sentinels work across every callback split", everySplit);
         MiMoWorker.RequestState cumulative = chat(true);
@@ -240,6 +241,108 @@ public final class MiMoWorkerContractTest {
         require("thinking off preserves legacy accumulation, marker text and sentinel cleanup",
                 frame(legacy, false, false, "prefix ") == null
                 && "prefix <think>unchanged</think>".equals(frame(legacy, true, true, "<think>unchanged</think> <|im_end|>")));
+    }
+
+    private static void thinkingEvidenceContracts() throws Exception {
+        String invisible = "\t\u00a0\u200b\u2060\ufeff\u034f\ufe0f\u115f\u2800&ensp;";
+        MiMoWorker.RequestState empty = chat(true);
+        String emptyBlock = "<ThInK>" + invisible + "</tHiNk>";
+        require("paired markup without visible text is not evidence of a nonempty draft",
+                "ok".equals(frame(empty, true, true, emptyBlock + "<think></think>ok"))
+                && "paired_empty".equals(empty.thinkFraming.wire));
+        for (String marked : new String[]{emptyBlock + "<think>字</think>", "<think>字</think>" + emptyBlock}) {
+            MiMoWorker.RequestState mixed = chat(true);
+            MiMoWorker.ChatSnapshot repeated = new MiMoWorker.ChatSnapshot(7, 0, false, true, marked, 7, 0);
+            require("repeated cumulative partials provide no evidence until the valid terminal",
+                    MiMoWorker.collectChatOutput(mixed, mixed, repeated, 999) == null
+                    && MiMoWorker.collectChatOutput(mixed, mixed, repeated, 999) == null
+                    && "unchecked".equals(mixed.thinkFraming.wire)
+                    && "ok".equals(frame(mixed, true, true, marked + "ok"))
+                    && "paired_nonempty".equals(mixed.thinkFraming.wire));
+        }
+        MiMoWorker.RequestState invalid = chat(true);
+        require("valid pair does not override a later malformed marker",
+                "".equals(frame(invalid, true, true, "<think>visible</think>ok<th"))
+                && "malformed".equals(invalid.thinkFraming.wire));
+
+        ProbeResponse p = new ProbeResponse();
+        p.complete = p.ok = true;
+        require("ordinary callbacks never probe extra fields", MiMoWorker.snapshotChat(p).vendorEvidence == MiMoThinkingEvidence.NONE
+                && MiMoWorker.snapshotChat(p, false).vendorEvidence == MiMoThinkingEvidence.NONE && p.optionalReads == 0);
+        p.complete = false;
+        require("partial callbacks never probe", MiMoWorker.snapshotChat(p, true).vendorEvidence == MiMoThinkingEvidence.NONE && p.optionalReads == 0);
+        p.complete = true; p.ok = false;
+        require("failed callbacks never probe", MiMoWorker.snapshotChat(p, true).vendorEvidence == MiMoThinkingEvidence.NONE && p.optionalReads == 0);
+        p.ok = true;
+        MiMoThinkingEvidence e = MiMoWorker.snapshotChat(p, true).vendorEvidence;
+        require("absent keys do not become measured zeros", e.content.wire == null && e.tokens == null && e.prefillRaw == null && e.decodeRaw == null);
+        p.ignoreFallback = true;
+        e = MiMoWorker.snapshotChat(p, true).vendorEvidence;
+        require("getters hardwiring zero or empty produce no false evidence", e.content.wire == null && e.tokens == null && e.prefillRaw == null && e.decodeRaw == null);
+        p.ignoreFallback = false;
+        p.fields.put("reasoning_content", ""); p.fields.put("reasoning_tokens", 0);
+        p.fields.put("prefillTime", 0L); p.fields.put("decodeTime", 12345678901L);
+        e = MiMoWorker.snapshotChat(p, true).vendorEvidence;
+        require("explicit zero, empty field and raw long values survive without unit conversion",
+                "present_empty".equals(e.content.wire) && Integer.valueOf(0).equals(e.tokens)
+                && Long.valueOf(0).equals(e.prefillRaw) && Long.valueOf(12345678901L).equals(e.decodeRaw));
+        p.fields.put("reasoning_content", "<think><br title='1 > 0'/>" + invisible + "<!-- hidden > note --></think>");
+        e = MiMoWorker.snapshotChat(p, true).vendorEvidence;
+        require("markup, attributes, entities and invisible Unicode alone are not visible reasoning", "present_empty".equals(e.content.wire));
+        p.fields.put("reasoning_content", "<think>可见文本</think>"); p.fields.put("reasoning_tokens", 31);
+        MiMoWorker.ChatSnapshot success = MiMoWorker.snapshotChat(p, true);
+        e = success.vendorEvidence;
+        require("optional observation does not alter ans or take credit for unmarked framing",
+                "ok".equals(success.fragment) && "present_nonempty".equals(e.content.wire) && Integer.valueOf(31).equals(e.tokens));
+        MiMoWorker.RequestState accepted = chat(true);
+        require("optional report accompanies only an accepted terminal", "ok".equals(MiMoWorker.collectChatOutput(accepted, accepted, success, 999))
+                && "unmarked".equals(accepted.thinkFraming.wire) && accepted.vendorEvidence == e);
+        MiMoWorker.RequestState late = chat(true);
+        require("expired, failed and stale callbacks cannot donate vendor evidence or validate partials",
+                frame(late, false, true, "<think>partial</think>") == null
+                && MiMoWorker.collectChatOutput(late, late, success, 1000) == null
+                && MiMoWorker.collectChatOutput(accepted, late, success, 999) == null
+                && "".equals(frame(late, true, false, "late"))
+                && "unchecked".equals(late.thinkFraming.wire) && late.vendorEvidence == MiMoThinkingEvidence.NONE);
+        p.fields.put("reasoning_content", 7); p.fields.put("reasoning_tokens", "31"); p.fields.put("prefillTime", -2L); p.fields.put("decodeTime", 3);
+        e = MiMoWorker.snapshotChat(p, true).vendorEvidence;
+        require("wrong types and negative readings are absent", e.content.wire == null && e.tokens == null && e.prefillRaw == null && e.decodeRaw == null);
+        p.fields.put("reasoning_tokens", MiMoProtocol.MAX_MAX_TOKENS + 1);
+        require("implausible count is absent, not clamped", MiMoWorker.snapshotChat(p, true).vendorEvidence.tokens == null);
+        p.fields.put("reasoning_tokens", MiMoProtocol.MAX_MAX_TOKENS); p.throwsFor = "reasoning_content";
+        e = MiMoWorker.snapshotChat(p, true).vendorEvidence;
+        require("optional throwing reader does not suppress sibling fields or ordinary ans", e.content.wire == null && e.tokens == MiMoProtocol.MAX_MAX_TOKENS);
+        p.throwsFor = "reasoning_tokens";
+        require("throwing numeric accessor is omitted", MiMoWorker.snapshotChat(p, true).vendorEvidence.tokens == null);
+        MiMoWorker.ChatSnapshot old = MiMoWorker.snapshotChat(new MutableTaskResponse(7, 0, true, true,
+                new MutableResponse(0, new MutableBody(0, "ok", 7, 0))), true);
+        require("old body without getLong still delivers ordinary final ans", "ok".equals(old.fragment)
+                && old.vendorEvidence.prefillRaw == null && old.vendorEvidence.decodeRaw == null);
+    }
+
+    public static final class ProbeResponse {
+        final java.util.Map<String, Object> fields = new java.util.HashMap<>();
+        boolean complete, ok, ignoreFallback;
+        int optionalReads;
+        String throwsFor;
+        public int getStatus() { return complete ? 7 : 2; }
+        public int getCode() { return ok ? 0 : 1; }
+        public boolean isOK() { return ok; }
+        public boolean isComplete() { return complete; }
+        public ProbeResponse getResponse() { return this; }
+        public ProbeResponse getBody() { return this; }
+        public Object getString(String key, String fallback) { return key.equals("ans") ? "ok" : optional(key, fallback, ""); }
+        public Object getInt(String key, int fallback) {
+            if (key.equals("status")) return getStatus();
+            if (key.equals("code")) return getCode();
+            return optional(key, fallback, 0);
+        }
+        public Object getLong(String key, long fallback) { return optional(key, fallback, 0L); }
+        private Object optional(String key, Object fallback, Object ignoredFallback) {
+            optionalReads++;
+            if (key.equals(throwsFor)) throw new UnsupportedOperationException();
+            return fields.getOrDefault(key, ignoreFallback ? ignoredFallback : fallback);
+        }
     }
 
     public static final class MutableTaskResponse {

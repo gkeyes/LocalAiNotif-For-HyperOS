@@ -998,6 +998,12 @@ public final class InferenceProvider extends ContentProvider {
                 .append(", wifi_only_download=").append(cfg.getBoolean(Config.KEY_WIFI_ONLY_DOWNLOAD))
                 .append('\n');
 
+        sb.append("\n[MiMo思考测试 v2]\n当前开关=")
+                .append(cfg.getBoolean(Config.KEY_MIMO_THINKING_TEST) ? "开" : "关")
+                .append("（当前设置，不代表历史请求）\n最近终态：").append(MiMoProbeLog.latest())
+                .append("\n请在持久化历史中搜索 MiMo思考测试，同一 sample 对应同一请求。")
+                .append("paired_nonempty=实测返回非空思考段；paired_empty=空段；unmarked=无标记；")
+                .append("unreported=工作进程未上报。reasoning_field/tokens 仅记录成功终帧实际提供的候选字段；not_reported 不是 0。prefillTime_raw/decodeTime_raw 是厂商阶段计时原值，不是思考证明。\n");
         sb.append("\n[Backend Circuit Breaker]\n");
         sb.append(isMnnBackend() ? LlmEngine.buildDiagnosticsSummary(context) : "MiMo active").append('\n');
 
@@ -1287,12 +1293,15 @@ public final class InferenceProvider extends ContentProvider {
                 // The broker rings only after committing a new pending row.
                 Bundle result;
                 long started = SystemClock.elapsedRealtime();
+                String probeId = thinking ? requestId + "-think" : null;
+                if (thinking) MiMoProbeLog.requested(probeId, kind);
                 try {
                     result = broker.enqueueAndAwait(systemPrompt, userPrompt,
                             temperature, thinking ? MiMoProtocol.MAX_MAX_TOKENS : maxTokens, thinking,
-                            remainingMs, thinking ? requestId + "-think" : requestId);
+                            remainingMs, thinking ? probeId : requestId);
                 } catch (RuntimeException failure) {
                     budget.retryNeeded = true;
+                    if (thinking) MiMoProbeLog.noReply(probeId);
                     Log.w(TAG, "MiMo queue unavailable for request " + requestId, failure);
                     return "";
                 }
@@ -1300,6 +1309,7 @@ public final class InferenceProvider extends ContentProvider {
                     thinkingComparison.reply(kind, thinking, SystemClock.elapsedRealtime() - started);
                     return result.getString(MiMoProtocol.KEY_RESULT, "");
                 }
+                if (thinking) MiMoProbeLog.noReply(probeId);
                 String state = result == null ? "no-response"
                         : result.getString(MiMoProtocol.KEY_STATE, "unknown");
                 budget.retryNeeded = result == null || result.getBoolean(MiMoProtocol.STATUS_RETRY);

@@ -48,6 +48,12 @@ public final class MiMoProtocol {
     public static final String KEY_JSON = "json";
     public static final String KEY_STATE = "state";
     public static final String KEY_RESULT = "result";
+    // Optional worker -> broker metadata (v2 test build). Strict allow-list; never model text.
+    static final String KEY_THINKING_EVIDENCE = "mimoThinkingEvidenceV2";
+    static final String KEY_REASONING_FIELD = "mimoReasoningFieldV2"; // fixed enum, NOT content
+    static final String KEY_REASONING_TOKENS = "mimoReasoningTokensV2"; // optional count as reported by SDK
+    static final String KEY_PREFILL_RAW = "mimoPrefillRawV2";
+    static final String KEY_DECODE_RAW = "mimoDecodeRawV2";
     public static final String KEY_ERROR = "error";
     public static final String KEY_WORKER = "worker";
     public static final String KEY_ATTEMPTS = "attempts";

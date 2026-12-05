@@ -23,6 +23,21 @@ public final class InferenceProviderContractTest {
                 Config.mimoThinkingEligible("mimo") && !Config.mimoThinkingEligible("mnn")
                 && !Config.mimoThinkingEligible(null) && !Config.mimoThinkingEligible("remote-mimo")
                 && !Config.mimoThinkingEligible("unknown"));
+        String probe = "private-notification-id-group-think";
+        String missing = MiMoProbeLog.terminal(probe, null, null, null, null, null, true);
+        require("old worker is unreported, not zero or confirmed", missing.contains("evidence=unreported")
+                && missing.contains("reasoning_tokens=not_reported") && missing.endsWith("无法判断"));
+        require("only measured nonempty thinking is confirmed",
+                MiMoProbeLog.terminal(probe, "paired_nonempty", null, null, null, null, true).endsWith("已观察到非空思考段"));
+        require("empty frame and measured engine time do not establish thinking",
+                MiMoProbeLog.terminal(probe, "paired_empty", "present_empty", null, 0L, 932L, true).endsWith("无法判断"));
+        require("reported zero/positive tokens are distinct from missing",
+                MiMoProbeLog.terminal(probe, "unmarked", null, 0, null, null, true).endsWith("计数为0")
+                && MiMoProbeLog.terminal(probe, "unmarked", null, 14, null, null, true).endsWith("正数思考计数"));
+        String invalid = MiMoProbeLog.terminal(probe, "PRIVATE", "PRIVATE", 999999, "PRIVATE", -1L, false);
+        require("never relay raw labels, ID or unbounded counts", !invalid.contains(probe) && !invalid.contains("PRIVATE")
+                && invalid.contains("reasoning_tokens=not_reported") && invalid.endsWith("无法判断"));
+        require("only aliases correlate events", invalid.contains("sample=" + MiMoProbeLog.sample(probe)));
         MiMoComparison timings = new MiMoComparison();
         require("no private timing history at startup", timings.display().isEmpty());
         timings.reply(MiMoComparison.Kind.GROUP, true, 5100);
