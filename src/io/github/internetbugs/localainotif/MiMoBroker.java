@@ -240,6 +240,39 @@ public final class MiMoBroker {
     }
 
     /**
+     * Render all module-owned instructions inside :inference using this request's immutable snapshot.
+     * Even an already-injected main-branch worker forwards empty-system messages without rewrapping.
+     */
+    Bundle enqueueAndAwait(String systemPrompt, String userPrompt, double temperature, int maxTokens,
+            boolean enableThinking, long timeoutMs, String stableRequestId, String taskKind,
+            LivePrompts.Snapshot snapshot) {
+        if (snapshot == null) return error("missing prompt snapshot");
+        String invalid = validateGeneration(systemPrompt, userPrompt, temperature, maxTokens);
+        if (invalid != null) return error(invalid);
+        if (stableRequestId != null && !stableRequestId.isEmpty() && !MiMoProtocol.validId(stableRequestId)) {
+            return error("invalid stable request id");
+        }
+        String finalUser;
+        try {
+            finalUser = MiMoPromptDefaults.render(snapshot, taskKind, systemPrompt, userPrompt);
+        } catch (IllegalArgumentException invalidTemplate) {
+            return error("invalid MiMo prompt"); // never log template text, notification data or exception details
+        }
+        // Preserve both the original input limits above and the final wire limit below. Error, never clip.
+        String id = liveRowId(stableRequestId, snapshot.revision);
+        return enqueueAndAwait(MiMoProtocol.LIVE_WIRE_SYSTEM, finalUser, temperature, maxTokens,
+                enableThinking, timeoutMs, id);
+    }
+
+    /** A retry in the same revision joins its row; a save/reset cannot see an older pending/terminal row. */
+    static String liveRowId(String stableId, long promptRevision) {
+        if (stableId == null || stableId.isEmpty()) stableId = UUID.randomUUID().toString();
+        // The suffix is fixed-width even for a maximum-length caller ID. Never derive it from content.
+        return MiMoProtocol.LIVE_ROW_PREFIX + Long.toString(promptRevision, 36) + ":"
+                + UUID.nameUUIDFromBytes(stableId.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
      * Enqueues and synchronously waits for one raw model result.
      *
      * @param stableRequestId optional id generated outside a Binder retry loop. If the id already
@@ -278,7 +311,7 @@ public final class MiMoBroker {
             requestHash = requestHash(systemPrompt, userPrompt, temperature,
                     maxTokens, enableThinking);
         } catch (JSONException | NoSuchAlgorithmException exception) {
-            Log.e(TAG, "Cannot encode MiMo generation request", exception);
+            Log.e(TAG, "Cannot encode MiMo generation request: " + exception.getClass().getSimpleName());
             return error("cannot encode request");
         }
 
@@ -287,7 +320,7 @@ public final class MiMoBroker {
             Bundle existing = insertOrJoin(id, requestHash, requestJson, userPrompt, now, deadline);
             return existing != null ? existing : await(id, slot, waitMs);
         } catch (RuntimeException exception) {
-            Log.e(TAG, "MiMo enqueue/wait failed", exception);
+            Log.e(TAG, "MiMo enqueue/wait failed: " + exception.getClass().getSimpleName());
             return retryableError("broker unavailable");
         } finally {
             releaseWaitSlot(id, slot);
@@ -480,7 +513,7 @@ public final class MiMoBroker {
             out.putLong(MiMoProtocol.KEY_LEASE_UNTIL, leaseUntil);
             return out;
         } catch (RuntimeException exception) {
-            Log.e(TAG, "MiMo claim failed", exception);
+            Log.e(TAG, "MiMo claim failed: " + exception.getClass().getSimpleName());
             return error("broker unavailable");
         } finally {
             if (cursor != null) cursor.close();

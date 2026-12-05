@@ -7,6 +7,8 @@ public final class Config {
     public static final String AUTHORITY = "io.github.internetbugs.localainotif.provider";
     public static final String LOG_PROVIDER_AUTHORITY = "io.github.internetbugs.localainotif.logprovider";
     public static final String PREFS_NAME = "localai_notif_prefs";
+    // Read-only generation reported by inference; never accept template text in public config.
+    static final String KEY_PROMPT_LIVE_REVISION = "prompt_live_revision";
 
     public static final String KEY_SUMMARIZE_SCREEN_ON = "summarize_screen_on";
     public static final String KEY_NOTIFICATION_THRESHOLD = "notification_threshold";

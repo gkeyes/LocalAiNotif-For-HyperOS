@@ -15,6 +15,10 @@ out = Path(sys.argv[2])
 sources = sorted(str(p) for p in (root / "src").rglob("*.java"))
 sources.extend([
     str(root / "tests" / "InferenceProviderContractTest.java"),
+    str(root / "tests" / "LivePromptRepositoryContractTest.java"),
+    str(root / "tests" / "TaskPromptLiveContractTest.java"),
+    str(root / "tests" / "MiMoLiveWireContractTest.java"),
+    str(root / "tests" / "PromptDeliveryLiveContractTest.java"),
     str(root / "tests" / "MiMoWorkerContractTest.java"),
     str(root / "tests" / "GlowSeedContractTest.java"),
     str(root / "tests" / "ReleaseVersionContractTest.java"),
@@ -48,3 +52,11 @@ java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.DaylightInkContractTest
 java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.SpectrumInkContractTest
+java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
+  io.github.internetbugs.localainotif.LivePromptRepositoryContractTest "$OUT/live-store"
+java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
+  io.github.internetbugs.localainotif.TaskPromptLiveContractTest
+java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
+  io.github.internetbugs.localainotif.MiMoLiveWireContractTest
+java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
+  io.github.internetbugs.localainotif.PromptDeliveryLiveContractTest
