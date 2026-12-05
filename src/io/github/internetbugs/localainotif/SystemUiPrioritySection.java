@@ -1804,7 +1804,7 @@ final class SystemUiPrioritySection {
             y = safeY;
             if (belowMedia || y < originalY - 0.5f) {
                 // The notification stack clips content outside the injected header's bounds.
-                showFloatingLabel(host, x, y, labelAlpha);
+                showFloatingLabel(host, x, y, labelAlpha, 1f, 1f);
                 if (belowMedia && diagDue()) {
                     diagDump("belowMedia", null, mediaHeader, host, x, y, -1f);
                 }
@@ -1829,21 +1829,21 @@ final class SystemUiPrioritySection {
          *  [zen][divider][count] row; only with that proven, else the slot's centre. */
         private boolean placeOwnPillOnDndSlot() {
             if (!(header.getParent() instanceof ViewGroup stack)
-                    || !(stack.getParent() instanceof ViewGroup host)) return false;
+                    || !(stack.getParent() instanceof ViewGroup stackHost)) return false;
             // A 0-sized pill would pin a 0x0 floating label to the host that never gets rebuilt.
             if (getWidth() == 0 || getHeight() == 0) return false;
             // Preferred source: the live row KeyguardZenRow captured from its own collector hook.
             // The tree-scan cache stays as the cross-ROM fallback for builds where it never fired.
             View captured = SystemUiReduceInterruptions.keyguardZenRowInstance();
             // Same-window guard: a captured row from a previous keyguard window must not anchor
-            // the trio path - mapToHost would map across unrelated view roots.
+            // the trio path across unrelated view roots.
             // With an island and no count, HyperOS lays out a zero-width row at its real
             // centre. Its Y is still the shortcut row, even when the clock takes the full screen.
-            boolean allowEmptyRow = LockIslandPlacement.hasIsland(host);
+            boolean allowEmptyRow = LockIslandPlacement.hasIsland(stackHost);
             boolean zenRowCaptured = captured != null && captured.isShown()
                     && (captured.getWidth() > 0 || allowEmptyRow) && captured.getHeight() > 0
                     && captured.getWindowToken() != null
-                    && captured.getWindowToken().equals(host.getWindowToken());
+                    && captured.getWindowToken().equals(stackHost.getWindowToken());
             View row = zenRowCaptured ? captured : null;
             if (row == null) {
                 View windowRoot = this;
@@ -1863,6 +1863,9 @@ final class SystemUiPrioritySection {
                 }
                 if (row == null) return false;
             }
+            // Compute the whole group in the count's local space. HyperOS animates this
+            // parent independently of the notification stack in full-screen AOD.
+            if (!(row.getParent() instanceof ViewGroup host)) return false;
             islands.mapNativeRow(row, host);
             float labelCenterY = placement.centerY();
             View player = findMediaCard(stack);
@@ -2002,7 +2005,11 @@ final class SystemUiPrioritySection {
             }
             float safeY = islands.safeTop(host, x, groupRight, y, getHeight());
             if (safeY < y) hasShownPos = false;
-            showFloatingLabel(host, x, safeY, header.getAlpha() * stack.getAlpha() * row.getTransitionAlpha());
+            islands.map(host, stackHost, x, safeY, x + getWidth(), safeY + getHeight());
+            float scaleX = placement.width() / getWidth();
+            float scaleY = placement.height() / getHeight();
+            showFloatingLabel(stackHost, placement.left, placement.top,
+                    header.getAlpha() * stack.getAlpha() * row.getTransitionAlpha(), scaleX, scaleY);
             islands.lift(row, host, zenSeat ? safeY - y : 0f);
             if (zenSeat) {
                 // showFloatingLabel may have dropped the old copy through removeFloatingLabel,
@@ -2167,14 +2174,18 @@ final class SystemUiPrioritySection {
             return Float.isInfinite(best) ? -1f : best;
         }
 
-        private void showFloatingLabel(ViewGroup host, float x, float y, float alpha) {
+        private void showFloatingLabel(ViewGroup host, float x, float y, float alpha,
+                float scaleX, float scaleY) {
             if (floatingLabel == null || floatingLabel.getParent() != host) {
                 removeFloatingLabel();
                 floatingLabel = new ReduceLockPillView(getContext(), null);
+                floatingLabel.setPivotX(0f);
+                floatingLabel.setPivotY(0f);
                 floatingLabel.setOnClickListener(v -> performClick());
                 host.addView(floatingLabel, getWidth(), getHeight());
             }
-            if (!hasShownPos) {
+            if (!hasShownPos || scaleX != 1f || scaleY != 1f
+                    || floatingLabel.getScaleX() != scaleX || floatingLabel.getScaleY() != scaleY) {
                 shownX = x;
                 shownY = y;
                 hasShownPos = true;
@@ -2194,6 +2205,8 @@ final class SystemUiPrioritySection {
             }
             floatingLabel.setX(shownX);
             floatingLabel.setY(shownY);
+            floatingLabel.setScaleX(scaleX);
+            floatingLabel.setScaleY(scaleY);
             floatingLabel.setAlpha(alpha);
             floatingLabel.setClickable(isClickable());
             setSeatCollapsed(true);

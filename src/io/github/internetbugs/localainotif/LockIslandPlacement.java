@@ -48,7 +48,20 @@ final class LockIslandPlacement {
             for (int i = 0; i < root.getChildCount(); i++) {
                 View island = root.getChildAt(i);
                 if (!isIsland(island)) continue;
-                map(island, host, 0f, 0f, island.getWidth(), island.getHeight());
+                // HyperMusicCover moves this root child with setAnimationMatrix in AOD.
+                // transformMatrixToGlobal includes its ordinary transform only. Compose the
+                // two in the same order as Android's renderer: slot * animation * view.
+                matrix.reset();
+                root.transformMatrixToGlobal(matrix);
+                matrix.preTranslate(island.getLeft() - root.getScrollX(),
+                        island.getTop() - root.getScrollY());
+                Matrix animation = island.getAnimationMatrix();
+                if (animation != null) matrix.preConcat(animation);
+                matrix.preConcat(island.getMatrix());
+                host.transformMatrixToLocal(matrix);
+                bounds.set(0f, 0f, island.getWidth(), island.getHeight());
+                matrix.mapRect(bounds);
+                bounds.offset(host.getScrollX(), host.getScrollY());
                 if (left < bounds.right && right > bounds.left && !bounds.isEmpty()
                         && y < bounds.bottom && y + height > bounds.top) {
                     y = bounds.top - 4f * host.getResources().getDisplayMetrics().density - height;
