@@ -68,6 +68,7 @@ public final class AboutActivity extends Activity {
 
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
     private HyperSettingsUi.Palette mPalette;
+    private PromptEditorPage mPromptPage;
 
     private HyperSettingsUi.SwitchRowParts mSystemEntryRow;
     private HyperSettingsUi.SwitchRowParts mHideIconRow;
@@ -118,15 +119,18 @@ public final class AboutActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         boolean isDark = HyperSettingsUi.applyTheme(this);
         super.onCreate(savedInstanceState);
+        mPalette = HyperSettingsUi.Palette.of(isDark);
+        HyperSettingsUi.configureEdgeToEdge(this, mPalette);
+        if (getIntent().hasExtra(PromptEditorPage.EXTRA_PAGE)) {
+            mPromptPage = new PromptEditorPage(this, mPalette, savedInstanceState);
+            return;
+        }
+
         DiagnosticLog.initProcess("app");
         DiagnosticLog.enableFileSink(this, "app.log");
         if (savedInstanceState != null) {
             mPendingSaveLogPath = savedInstanceState.getString(STATE_PENDING_LOG_PATH);
         }
-
-        mPalette = HyperSettingsUi.Palette.of(isDark);
-        HyperSettingsUi.configureEdgeToEdge(this, mPalette);
-
         setContentView(buildContentView());
         renderLauncherIconState(false);
         renderModuleStatus();
@@ -138,6 +142,10 @@ public final class AboutActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (mPromptPage != null) {
+            mPromptPage.start();
+            return;
+        }
         if (!mReceiversRegistered) {
             IntentFilter filter = new IntentFilter();
             filter.addAction(Config.ACTION_HOOK_STATE_CHANGED);
@@ -150,12 +158,17 @@ public final class AboutActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (mPromptPage != null) {
+            mPromptPage.resume();
+            return;
+        }
         renderLauncherIconState(false);
         refreshConfigAndProbe(true);
     }
 
     @Override
     protected void onStop() {
+        if (mPromptPage != null) mPromptPage.stop();
         mMainHandler.removeCallbacks(mHookProbeTimeout);
         if (mReceiversRegistered) {
             unregisterReceiver(mStateReceiver);
@@ -167,6 +180,7 @@ public final class AboutActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
+        if (mPromptPage != null) mPromptPage.saveState(outState);
         if (mPendingSaveLogPath != null) {
             outState.putString(STATE_PENDING_LOG_PATH, mPendingSaveLogPath);
         }
@@ -208,7 +222,28 @@ public final class AboutActivity extends Activity {
     }
 
     @Override
+    public Object onRetainNonConfigurationInstance() {
+        return mPromptPage != null ? mPromptPage.retainState() : super.onRetainNonConfigurationInstance();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        // Fallback for systems using legacy back dispatch rather than OnBackInvokedDispatcher.
+        if (mPromptPage != null && mPromptPage.systemBack()) return;
+        super.onBackPressed();
+    }
+
+    @Override
+    public void finish() {
+        // The shared shell's back arrow calls finish() directly.
+        if (mPromptPage != null && mPromptPage.confirmLeave()) return;
+        super.finish();
+    }
+
+    @Override
     protected void onDestroy() {
+        if (mPromptPage != null) mPromptPage.destroy();
         if (mUpdateDialog != null && mUpdateDialog.isShowing()) {
             mUpdateDialog.dismiss();
         }
@@ -350,6 +385,14 @@ public final class AboutActivity extends Activity {
         mExportLogRow.row.setOnClickListener(v -> onExportLogClicked());
         envCard.addView(mExportLogRow.row);
         content.addView(envCard);
+
+        content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "调试", 20));
+        LinearLayout debugCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
+        HyperSettingsUi.NavRowParts prompts = HyperSettingsUi.createNavRow(this, mPalette,
+                "提示词调试", "查看和编辑模块生成新请求时使用的提示词。", null, false, true, true);
+        prompts.row.setOnClickListener(v -> PromptEditorPage.open(this, ""));
+        debugCard.addView(prompts.row);
+        content.addView(debugCard);
 
         // Footer: Privacy & offline commitment
         content.addView(HyperSettingsUi.createFooter(

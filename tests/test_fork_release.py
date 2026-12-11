@@ -19,7 +19,7 @@ class PersonalWorkflowTest(unittest.TestCase):
         self.assertRegex(self.workflow, r'(?m)^  workflow_dispatch:$')
         self.assertNotRegex(self.workflow, r'(?m)^  (push|pull_request|schedule):')
         self.assertIn("github.repository == 'gkeyes/LocalAiNotif-For-HyperOS' &&", self.build)
-        self.assertEqual({'refs/heads/main', 'refs/heads/fix-mixed-notification-groups'},
+        self.assertEqual({'refs/heads/main', 'refs/heads/gemini-prompt-limits'},
                          set(re.findall(r"github\.ref == '([^']+)'", self.build)))
 
     def test_build_has_no_signer_secrets(self):

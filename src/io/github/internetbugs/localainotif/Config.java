@@ -7,6 +7,8 @@ public final class Config {
     public static final String AUTHORITY = "io.github.internetbugs.localainotif.provider";
     public static final String LOG_PROVIDER_AUTHORITY = "io.github.internetbugs.localainotif.logprovider";
     public static final String PREFS_NAME = "localai_notif_prefs";
+    // Read-only generation reported by inference; never accept template text in public config.
+    static final String KEY_PROMPT_LIVE_REVISION = "prompt_live_revision";
 
     public static final String KEY_SUMMARIZE_SCREEN_ON = "summarize_screen_on";
     public static final String KEY_NOTIFICATION_THRESHOLD = "notification_threshold";
@@ -88,8 +90,8 @@ public final class Config {
     public static final String ACTION_GLOW_STYLE_CHANGED = "io.github.internetbugs.localainotif.GLOW_STYLE_CHANGED";
     public static final String EXTRA_FROM_SYSTEM_SETTINGS = "localai_from_system_settings";
     public static final String LAUNCHER_ALIAS_CLASS = "io.github.internetbugs.localainotif.MainActivityLauncher";
-    static final int MODULE_VERSION_CODE = 42;
-    static final String MODULE_VERSION_NAME = "2.3.1.11";
+    static final int MODULE_VERSION_CODE = 43;
+    static final String MODULE_VERSION_NAME = "2.3.1.12";
     static final String KEY_MODEL_READY = "model_ready";
     static final String KEY_ENGINE_LOADED = "engine_loaded";
     static final String KEY_ENGINE_LOADING = "engine_loading";

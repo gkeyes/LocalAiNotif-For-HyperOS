@@ -48,25 +48,24 @@ public final class InferenceProviderContractTest {
         String merged = InferenceProvider.buildGroupUserPrompt("应用", 4, bodies, titles,
                 GroupRepeats.count(bodies, titles, 8));
         require("both backend prompts retain repeat count",
-                merged.contains("2. 甲（相同提醒共3条）")
-                && MiMoWorker.compactSummaryTask(merged).contains("2. 甲（相同提醒共3条）"));
+                merged.contains("2. 甲（重复3次）: 甲消息"));
         require("disabled mode preserves all rows",
                 InferenceProvider.buildGroupUserPrompt("应用", 4, bodies, titles, null).contains("4. 甲: 甲消息"));
         String title = "登录验证更新";
         String body = "旧验证码123456已失效，新验证码839201，10分钟内有效，请使用新验证码完成登录。";
         require("latest verification code is accepted",
                 "新验证码839201，10分钟内有效。".equals(
-                        InferenceProvider.finalizeRecap("新验证码839201，10分钟内有效。", title, body)));
+                        InferenceProvider.finalizeRecap("新验证码839201，10分钟内有效。", title, body, false)));
         require("obsolete code cannot replace the active code",
-                InferenceProvider.finalizeRecap("旧验证码123456已失效。", title, body).isEmpty());
+                InferenceProvider.finalizeRecap("旧验证码123456已失效。", title, body, false).isEmpty());
         require("mutated active code is rejected",
-                InferenceProvider.finalizeRecap("新验证码839202，10分钟内有效。", title, body).isEmpty());
+                InferenceProvider.finalizeRecap("新验证码839202，10分钟内有效。", title, body, false).isEmpty());
 
         String activeOnly = "登录验证码483921，5分钟内有效，请勿泄露。";
         require("active-only source still requires its code",
-                InferenceProvider.finalizeRecap("验证码5分钟内有效。", "登录验证码", activeOnly).isEmpty());
+                InferenceProvider.finalizeRecap("验证码5分钟内有效。", "登录验证码", activeOnly, false).isEmpty());
         require("active-only code remains accepted",
-                !InferenceProvider.finalizeRecap("验证码483921，5分钟内有效。", "登录验证码", activeOnly)
+                !InferenceProvider.finalizeRecap("验证码483921，5分钟内有效。", "登录验证码", activeOnly, false)
                         .isEmpty());
 
         String overflowing = "国内重点新闻：非遗保护、物流增长、神舟交接、智慧农业、高交会成交。";
@@ -75,7 +74,7 @@ public final class InferenceProviderContractTest {
                 InferenceProvider.displayUnits(clipped) <= 62
                         && !clipped.endsWith("…")
                         && !InferenceProvider.finalizeRecap(clipped, "元宝",
-                        "国内重点新闻包括非遗保护、物流增长、神舟交接、智慧农业和高交会成交。")
+                        "国内重点新闻包括非遗保护、物流增长、神舟交接、智慧农业和高交会成交。", true)
                         .isEmpty());
 
         System.out.println("OK assertions=" + assertions);

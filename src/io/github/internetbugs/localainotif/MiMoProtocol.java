@@ -46,6 +46,10 @@ public final class MiMoProtocol {
     public static final String KEY_TOKEN = "leaseToken";
     public static final String KEY_TEXT = "text";
     public static final String KEY_JSON = "json";
+    // An empty systemPrompt has always meant "forward KEY_TEXT as one user message, verbatim".
+    // This also works in an already-injected pre-editor worker; no new IPC/permission is required.
+    static final String LIVE_WIRE_SYSTEM = "";
+    static final String LIVE_ROW_PREFIX = "lp1:"; // disjoint from unversioned, suffixed operation IDs
     public static final String KEY_STATE = "state";
     public static final String KEY_RESULT = "result";
     public static final String KEY_ERROR = "error";
