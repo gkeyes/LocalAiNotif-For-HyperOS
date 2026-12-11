@@ -472,7 +472,7 @@ final class SystemUiGroupText {
         if ((Boolean) showingAsLowPriority.invoke(container)) return GroupState.NONE;
         if (isBundle != null && (Boolean) isBundle.invoke(container)) return GroupState.NONE;
         StatusBarNotification summary = sbn(parent);
-        if (summary == null) return GroupState.NONE;
+        if (summary == null || GroupSummaryData.isMiLinkRelay(summary)) return GroupState.NONE;
 
         Bundle extras = summary.getNotification().extras;
         if (extras == null) return GroupState.NONE;
@@ -496,7 +496,8 @@ final class SystemUiGroupText {
             Object child = children.get(index);
             if (needsPublicView(child)) return GroupState.NONE;
             StatusBarNotification notification = sbn(child);
-            if (notification == null || !summary.getGroupKey().equals(notification.getGroupKey())) {
+            if (notification == null || !summary.getGroupKey().equals(notification.getGroupKey())
+                    || GroupSummaryData.isMiLinkRelay(notification)) {
                 return GroupState.NONE;
             }
             if (priorityGroup && !PriorityNotification.isMarked(notification)) return GroupState.NONE;

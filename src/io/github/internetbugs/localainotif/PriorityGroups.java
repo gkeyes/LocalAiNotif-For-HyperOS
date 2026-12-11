@@ -19,7 +19,7 @@ import java.util.Objects;
 import java.util.Set;
 
 final class PriorityGroups {
-    private static final int SUMMARY_ID = 0x4c414e03;
+    private static final int SUMMARY_ID = PriorityNotification.SUMMARY_ID;
     private static final int FLAG_AUTOGROUP_SUMMARY = 0x400;
     private static final int SUMMARY_BASE_FLAGS = Notification.FLAG_LOCAL_ONLY
             | Notification.FLAG_GROUP_SUMMARY | FLAG_AUTOGROUP_SUMMARY;
@@ -72,28 +72,27 @@ final class PriorityGroups {
                 StatusBarNotification sbn = sbn(rec);
                 if (isPrioritySummaryRecord(rec)) {
                     String override = (String) chain.getArg(0);
-                    if (!PriorityNotification.groupKey(sbn.getUserId(), sbn.getPackageName())
-                            .equals(override)) return null;
+                    if (!PriorityNotification.groupKey(sbn).equals(override)) return null;
                 }
                 NativeGroup group = nativeGroups.get(sbn.getKey());
                 if (group == null || group.owner != sbn) return chain.proceed();
                 String override = (String) chain.getArg(0);
-                if (!PriorityNotification.groupKey(sbn.getUserId(), sbn.getPackageName())
-                        .equals(override)) group.override = override;
+                if (!PriorityNotification.groupKey(sbn).equals(override)) group.override = override;
                 return null;
             }
         });
         module.hook(createSummary).intercept(chain -> {
             Object result = chain.proceed();
-            if (result == null || !Integer.valueOf(SUMMARY_ID).equals(chain.getArg(4))
-                    || !PriorityNotification.groupKey((int) chain.getArg(0), (String) chain.getArg(1))
-                            .equals(chain.getArg(3))) return result;
-            StatusBarNotification sbn = sbn(result);
-            sbn.getNotification().extras.putBoolean(PriorityNotification.EXTRA_GROUP_SUMMARY, true);
-            setPostSilently.invoke(result, true);
+            if (result == null || !Integer.valueOf(SUMMARY_ID).equals(chain.getArg(4))) return result;
             synchronized (lock) {
-                Group group = groups.get(App.of(sbn));
-                if (group != null) group.pending = sbn;
+                App app = new App((int) chain.getArg(0), (String) chain.getArg(1), (String) chain.getArg(3));
+                Group group = groups.get(app);
+                if (group != null) {
+                    StatusBarNotification summary = sbn(result);
+                    summary.getNotification().extras.putBoolean(PriorityNotification.EXTRA_GROUP_SUMMARY, true);
+                    setPostSilently.invoke(result, true);
+                    group.pending = summary;
+                }
             }
             return result;
         });
@@ -314,13 +313,9 @@ final class PriorityGroups {
         return SystemClock.uptimeMillis() - group.requestedAt >= POST_TIMEOUT_MS;
     }
 
-    private record App(int user, String pkg) {
+    private record App(int user, String pkg, String groupKey) {
         static App of(StatusBarNotification sbn) {
-            return new App(sbn.getUserId(), sbn.getPackageName());
-        }
-
-        String groupKey() {
-            return PriorityNotification.groupKey(user, pkg);
+            return new App(sbn.getUserId(), sbn.getPackageName(), PriorityNotification.groupKey(sbn));
         }
     }
 

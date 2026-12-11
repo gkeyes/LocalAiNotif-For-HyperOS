@@ -11,6 +11,7 @@ final class PriorityNotification {
     static final int FLAG_SKIP_LLM = 0x08000000;
     static final String EXTRA_PRIORITY = "localai.priority";
     static final String EXTRA_GROUP_SUMMARY = "localai.priority_group_summary";
+    static final int SUMMARY_ID = 0x4c414e03;
     private static final String GROUP_NAME = "io.github.internetbugs.localainotif.priority";
     static final String CLASS_LIST = "localai_class_list";
     static final String VIP_LIST = "localai_vip_list";
@@ -40,10 +41,32 @@ final class PriorityNotification {
     }
 
     static boolean isGrouped(StatusBarNotification sbn) {
-        return groupKey(sbn.getUserId(), sbn.getPackageName()).equals(sbn.getOverrideGroupKey());
+        String override = sbn.getOverrideGroupKey();
+        return override != null && override.equals(groupKey(sbn));
     }
 
-    static String groupKey(int userId, String packageName) {
+    static String groupKey(StatusBarNotification sbn) {
+        Notification notification = sbn.getNotification();
+        if (GroupSummaryData.isMiLinkRelay(sbn)) {
+            // SystemUI can return the relayed app as the display package.
+            // The tag length keeps device/app pairs containing underscores distinct.
+            return relayPrefix(sbn) + sbn.getTag().length() + ":" + notification.getGroup();
+        }
+        // NMS uses the requested group key for both the synthetic summary's tag and group.
+        String tag = sbn.getTag();
+        if (sbn.getId() == SUMMARY_ID && (notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0
+                && notification.extras != null && notification.extras.getBoolean(EXTRA_GROUP_SUMMARY)
+                && tag != null && tag.equals(notification.getGroup()) && tag.startsWith(relayPrefix(sbn))
+                && (GroupSummaryData.MILINK_PACKAGE.equals(sbn.getOpPkg())
+                        || GroupSummaryData.MILINK_PACKAGE.equals(sbn.getPackageName()))) return tag;
+        return groupKey(sbn.getUserId(), sbn.getPackageName());
+    }
+
+    private static String relayPrefix(StatusBarNotification sbn) {
+        return groupKey(sbn.getUserId(), GroupSummaryData.MILINK_PACKAGE) + ":relay:";
+    }
+
+    private static String groupKey(int userId, String packageName) {
         return userId + "|" + packageName + "|g:" + GROUP_NAME;
     }
 
