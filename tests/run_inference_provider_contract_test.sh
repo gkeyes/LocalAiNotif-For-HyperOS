@@ -19,6 +19,7 @@ sources.extend([
     str(root / "tests" / "TaskPromptLiveContractTest.java"),
     str(root / "tests" / "MiMoLiveWireContractTest.java"),
     str(root / "tests" / "PromptDeliveryLiveContractTest.java"),
+    str(root / "tests" / "OnlineEditorContractTest.java"),
     str(root / "tests" / "OnlinePolicyContractTest.java"),
     str(root / "tests" / "OnlineClientContractTest.java"),
     str(root / "tests" / "OnlineRouterContractTest.java"),
@@ -63,6 +64,8 @@ java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.MiMoLiveWireContractTest
 java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.PromptDeliveryLiveContractTest
+java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
+  io.github.internetbugs.localainotif.OnlineEditorContractTest
 java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.OnlinePolicyContractTest "$OUT/online-store"
 

@@ -57,6 +57,30 @@ class OnlineBoundaryTest(unittest.TestCase):
         self.assertIn('request(OnlineApi.TEST, input)', test)
         self.assertEqual(['REVISION'], re.findall(r'input\.put\w+\(OnlineApi\.(\w+),', test))
 
+    def test_editor_uses_the_dialog_ime_and_same_save_action(self):
+        ui = source('OnlineApiActivity')
+        sheet = source('HyperSettingsUi').split('private static void fitEditorToIme(', 1)[1].split('\n    }', 1)[0]
+        self.assertIn('attachBottomSheetContent(this, dialog, card, input)', ui)
+        for marker in ('setDecorFitsSystemWindows(false)', 'SOFT_INPUT_ADJUST_NOTHING',
+                       'WindowInsets.Type.systemBars()', 'WindowInsets.Type.displayCutout()',
+                       'WindowInsets.Type.ime()', 'insets.getInsets(safeTypes)', 'safe.bottom + padB',
+                       'setWindowInsetsAnimationCallback', 'editor.requestFocus()'):
+            self.assertIn(marker, sheet)
+        self.assertNotIn('SOFT_INPUT_ADJUST_RESIZE', ui)
+        action = ui.split('input.setOnEditorActionListener(', 1)[1].split('\n        });', 1)[0]
+        self.assertIn('IME_ACTION_DONE', action)
+        self.assertIn('commit.performClick()', action)
+        self.assertNotIn('save(', action)
+        self.assertIn('scroll.addOnLayoutChangeListener', ui)
+        self.assertIn('input.getText().clear();', ui)
+
+    def test_long_consent_scrolls_separately_from_buttons(self):
+        confirm = source('HyperSettingsUi').split('static Dialog showConfirmDialog(', 1)[1].split('\n    }', 1)[0]
+        self.assertIn('scroll.addView(body', confirm)
+        self.assertIn('body.addView(msg', confirm)
+        self.assertIn('sheet.addView(btnRow', confirm)
+        self.assertNotIn('body.addView(btnRow', confirm)
+
     def test_only_first_ipc_attempt_can_go_online(self):
         hook = source('ModuleMain').split('static Bundle callProvider(Context ctx, String method, Bundle input, BooleanSupplier allowed)', 1)[1]
         self.assertIn('attempt > 0 || restarts > 0', hook)

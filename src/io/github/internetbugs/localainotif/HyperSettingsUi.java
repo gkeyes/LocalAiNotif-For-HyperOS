@@ -41,7 +41,9 @@ import android.view.ViewOutlineProvider;
 import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.LinearInterpolator;
 import android.view.animation.PathInterpolator;
@@ -1243,6 +1245,14 @@ final class HyperSettingsUi {
             Runnable onConfirm) {
         Dialog dialog = createBottomSheetDialog(activity, palette);
         LinearLayout sheet = createDialogCard(activity, palette);
+        // Long consent text must not push the actions below the window in landscape/large type.
+        ScrollView scroll = new ScrollView(activity);
+        LinearLayout body = new LinearLayout(activity);
+        body.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(body, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        sheet.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView title = new TextView(activity);
         title.setText(titleText);
@@ -1254,7 +1264,7 @@ final class HyperSettingsUi {
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         titleLp.setMargins(dp(activity, 22), dp(activity, 22), dp(activity, 22), dp(activity, 10));
-        sheet.addView(title, titleLp);
+        body.addView(title, titleLp);
 
         TextView msg = new TextView(activity);
         msg.setText(messageText);
@@ -1266,14 +1276,15 @@ final class HyperSettingsUi {
         LinearLayout.LayoutParams msgLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         msgLp.setMargins(dp(activity, 24), 0, dp(activity, 24), dp(activity, 20));
-        sheet.addView(msg, msgLp);
+        body.addView(msg, msgLp);
 
         LinearLayout btnRow = new LinearLayout(activity);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
 
         TextView cancelBtn = createSheetButton(activity, palette, "取消", CapsuleStyle.SECONDARY_GRAY);
         cancelBtn.setOnClickListener(v -> dialog.dismiss());
-        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, dp(activity, 46), 1f);
+        cancelBtn.setMinHeight(dp(activity, 46));
+        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         leftLp.setMarginEnd(dp(activity, 10));
         btnRow.addView(cancelBtn, leftLp);
 
@@ -1285,7 +1296,8 @@ final class HyperSettingsUi {
             dialog.dismiss();
             if (onConfirm != null) onConfirm.run();
         });
-        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, dp(activity, 46), 1f);
+        confirmBtn.setMinHeight(dp(activity, 46));
+        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         btnRow.addView(confirmBtn, rightLp);
 
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
@@ -1346,23 +1358,69 @@ final class HyperSettingsUi {
     }
 
     static void attachBottomSheetContent(Activity activity, Dialog dialog, View sheetCard) {
+        attachBottomSheetContent(activity, dialog, sheetCard, null);
+    }
+
+    static void attachBottomSheetContent(Activity activity, Dialog dialog, View sheetCard, View editor) {
         FrameLayout wrapper = new FrameLayout(activity);
         int padH = dp(activity, 12);
         int padB = dp(activity, 12);
         wrapper.setPadding(padH, 0, padH, padB);
         wrapper.addView(sheetCard, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
         dialog.setContentView(wrapper);
 
         Window window = dialog.getWindow();
         if (window != null) {
             window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             window.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-            int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+            int screenW = activity.getWindowManager().getCurrentWindowMetrics().getBounds().width();
             int maxW = dp(activity, 520);
-            window.setLayout(Math.min(screenW, maxW), ViewGroup.LayoutParams.WRAP_CONTENT);
+            window.setLayout(Math.min(screenW, maxW), editor == null
+                    ? ViewGroup.LayoutParams.WRAP_CONTENT : ViewGroup.LayoutParams.MATCH_PARENT);
             window.setDimAmount(isNightMode(activity) ? 0.65f : 0.36f);
+            if (editor != null) fitEditorToIme(dialog, window, wrapper, sheetCard, editor, padH, padB);
         }
+    }
+
+    private static void fitEditorToIme(Dialog dialog, Window window, FrameLayout wrapper,
+                                       View card, View editor, int padH, int padB) {
+        // A floating wrap-content window may report only the IME overlap with its old bounds.
+        // Keep a stable full-height window and let exactly one view handle the combined insets.
+        window.setDecorFitsSystemWindows(false);
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        wrapper.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        wrapper.setOnClickListener(v -> dialog.cancel());
+        card.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        card.setClickable(true); // Only a tap outside the card cancels the editor.
+        int safeTypes = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime();
+        wrapper.setOnApplyWindowInsetsListener((view, insets) -> {
+            Insets safe = insets.getInsets(safeTypes);
+            view.setPadding(safe.left + padH, safe.top, safe.right + padH, safe.bottom + padB);
+            return insets;
+        });
+        // Layout already uses the destination insets. Follow the keyboard between those layouts
+        // without remeasuring the form on every frame or starting an independent animation.
+        wrapper.setClipToPadding(false);
+        wrapper.setWindowInsetsAnimationCallback(new WindowInsetsAnimation.Callback(
+                WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+            @Override public WindowInsets onProgress(WindowInsets insets, List<WindowInsetsAnimation> running) {
+                card.setTranslationY(wrapper.getPaddingBottom() - padB - insets.getInsets(safeTypes).bottom);
+                return insets;
+            }
+
+            @Override public void onEnd(WindowInsetsAnimation animation) {
+                card.setTranslationY(0f);
+            }
+        });
+        dialog.setOnShowListener(ignored -> {
+            if (!dialog.isShowing()) return;
+            wrapper.requestApplyInsets();
+            editor.requestFocus();
+            WindowInsetsController controller = editor.getWindowInsetsController();
+            if (controller != null) controller.show(WindowInsets.Type.ime());
+        });
     }
 
     static TextView createSheetButton(Context context, Palette palette, String text, CapsuleStyle style) {
