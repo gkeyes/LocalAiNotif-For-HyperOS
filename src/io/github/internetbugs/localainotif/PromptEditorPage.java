@@ -12,11 +12,14 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -30,13 +33,20 @@ import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
-/** Internal AboutActivity pages. Only the item ID travels in the Intent; no prompt text does. */
+import io.github.internetbugs.localainotif.LivePrompts.Profile;
+
+/** Internal AboutActivity pages. Only a profile and item ID travel in the Intent, never prompt text. */
 final class PromptEditorPage {
     static final String EXTRA_PAGE = "io.github.internetbugs.localainotif.extra.PROMPT_PAGE";
+    private static final String EXTRA_PROFILE = "io.github.internetbugs.localainotif.extra.PROMPT_PROFILE";
     private static final String LIST = "prompt_live_list", SAVE = "prompt_live_save",
             RESET = "prompt_live_reset", RESET_ALL = "prompt_live_reset_all";
-    private static final String EFFECT = "每个功能只有一份提示词，MNN、系统 MiMo 和在线 API 共用。在线处理时会将对应提示词发给所选服务，请勿填写密钥等隐私信息。保存或还原后，新请求使用新提示词，旧卡片不会自动重算。";
+    private static final String TAB_HELP = "切换标签只影响编辑，不会切换推理方式。";
+    private static final String ONLINE_PRIVACY = "发起在线请求时，提示词会发给所选服务。请勿填写密钥等敏感信息。";
+    private static final String EFFECT = "更改只对使用这套提示词的新请求生效，旧卡片不会自动重算。";
     private static final String STATE = "prompt_editor_state";
+    private static final String OTHER_STATE = "other";
+    private static final int ITEM_COUNT = 6;
     // Never put the whole catalog (or an unbounded paste) in an Activity state transaction.
     private static final int MAX_STATE_CHARS = 32 * 1024;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
@@ -45,7 +55,12 @@ final class PromptEditorPage {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     static void open(Activity host, String id) {
-        host.startActivity(new Intent(host, AboutActivity.class).putExtra(EXTRA_PAGE, id));
+        open(host, id, Profile.LOCAL);
+    }
+
+    private static void open(Activity host, String id, Profile profile) {
+        host.startActivity(new Intent(host, AboutActivity.class)
+                .putExtra(EXTRA_PAGE, id).putExtra(EXTRA_PROFILE, profile.wire));
     }
 
     private record Item(String id, String group, String title, String hint, String builtin,
@@ -55,10 +70,14 @@ final class PromptEditorPage {
         boolean ok() { return error == null; }
     }
 
-    private static Reply call(ContentResolver resolver, String method, String id, Bundle input) {
+    private static Reply call(ContentResolver resolver, Profile profile, String method, String id, Bundle input) {
         try {
+            input.putString(PromptEditorRpc.PROFILE, profile.wire);
             Bundle b = resolver.call(HyperSettingsUi.PROVIDER, method, id, input);
             if (b == null) return Reply.failed("提示词服务没有返回结果");
+            if (!profile.wire.equals(b.getString(PromptEditorRpc.PROFILE))) {
+                return Reply.failed("无法确认提示词配置，请重新核对");
+            }
             if (!b.getBoolean("ok")) {
                 String error = b.getString("error");
                 return Reply.failed(TextUtils.isEmpty(error) ? "提示词服务未能完成操作" : error);
@@ -67,7 +86,7 @@ final class PromptEditorPage {
             if (revision < 0) return Reply.failed("未能确认提示词版本");
             if (!LIST.equals(method)) return new Reply(revision, null, null);
             ArrayList<Bundle> rows = b.getParcelableArrayList("items", Bundle.class);
-            if (rows == null) return Reply.failed("未能读取提示词目录");
+            if (rows == null || rows.size() != ITEM_COUNT) return Reply.failed("提示词目录不完整");
             Map<String, Item> items = new LinkedHashMap<>();
             for (Bundle row : rows) {
                 String key = row.getString("id"), builtin = row.getString("builtin"), value = row.getString("value");
@@ -88,6 +107,7 @@ final class PromptEditorPage {
     private static final class Session {
         final ContentResolver resolver;
         final String id; // empty = list
+        final Profile profile;
         Map<String, Item> items = new LinkedHashMap<>();
         long revision = -1, draftRevision = -1;
         String draft; // null = following provider value; empty string is a real draft
@@ -96,10 +116,12 @@ final class PromptEditorPage {
         int selectionStart, selectionEnd, scrollY;
         Runnable observer;
 
-        Session(ContentResolver resolver, String id, Bundle state) {
+        Session(ContentResolver resolver, String id, Profile profile, Bundle state) {
             this.resolver = resolver;
             this.id = id;
-            if (state == null) return;
+            this.profile = profile;
+            if (state == null || !profile.wire.equals(state.getString(PromptEditorRpc.PROFILE))
+                    || !id.equals(state.getString("id"))) return;
             draft = state.getString("draft");
             draftRevision = state.getLong("base", -1L);
             selectionStart = state.getInt("start");
@@ -112,6 +134,8 @@ final class PromptEditorPage {
 
         Bundle state() {
             Bundle b = new Bundle();
+            b.putString(PromptEditorRpc.PROFILE, profile.wire);
+            b.putString("id", id);
             if (draft != null && draft.length() > MAX_STATE_CHARS) b.putBoolean("oversize", true);
             else b.putString("draft", draft);
             b.putLong("base", draftRevision);
@@ -144,7 +168,7 @@ final class PromptEditorPage {
             boolean read = LIST.equals(method);
             if (pending != null || (!read && !writable())) return;
             if (SAVE.equals(method) && (draft == null || draft.length() > LivePrompts.MAX_CHARS)) return;
-            Bundle input = read ? null : new Bundle();
+            Bundle input = new Bundle();
             if (!read) input.putLong("revision", revision);
             if (SAVE.equals(method)) input.putString("text", draft);
             String arg = read || RESET_ALL.equals(method) ? null : id;
@@ -152,9 +176,9 @@ final class PromptEditorPage {
             pending = method;
             publish();
             IO.execute(() -> {
-                Reply write = read ? null : call(resolver, method, arg, input);
+                Reply write = read ? null : call(resolver, profile, method, arg, input);
                 // Always read a fresh snapshot, even after CAS failure, unknown delivery or rotation.
-                Reply snapshot = call(resolver, LIST, null, null);
+                Reply snapshot = call(resolver, profile, LIST, null, read ? input : new Bundle());
                 MAIN.post(() -> complete(method, submitted, write, snapshot));
             });
         }
@@ -188,13 +212,15 @@ final class PromptEditorPage {
         }
     }
 
+    private record Retained(Session active, Session inactive) {}
+
     private final Activity activity;
     private final HyperSettingsUi.Palette palette;
     private final HyperSettingsUi.PageShell shell;
-    private final Session session;
+    private Session session, inactive; // only the list has two sessions; the editor never switches profile
     private final Runnable observer = this::render;
     private final OnBackInvokedCallback back;
-    private TextView status, retry, scope, counter, save, reset, storedText, builtinText;
+    private TextView localTab, onlineTab, listHelp, status, retry, scope, counter, save, reset, storedText, builtinText;
     private EditText editor;
     private LinearLayout groups, storedCard;
     private HyperSettingsUi.NavRowParts resetAll, builtinRow;
@@ -207,11 +233,25 @@ final class PromptEditorPage {
         this.palette = palette;
         String extra = activity.getIntent().getStringExtra(EXTRA_PAGE);
         String id = extra == null ? "" : extra;
+        Bundle state = saved == null ? null : saved.getBundle(STATE);
+        Profile profile = id.isEmpty() && state != null
+                ? Profile.parse(state.getString(PromptEditorRpc.PROFILE))
+                : Profile.parse(activity.getIntent().getStringExtra(EXTRA_PROFILE));
         Object retained = activity.getLastNonConfigurationInstance();
-        session = retained instanceof Session s && s.id.equals(id) ? s : new Session(
-                activity.getApplicationContext().getContentResolver(), id, saved == null ? null : saved.getBundle(STATE));
+        if (retained instanceof Retained r && r.active().id.equals(id)
+                && (id.isEmpty() || r.active().profile == profile)) {
+            session = r.active();
+            inactive = r.inactive();
+        } else {
+            ContentResolver resolver = activity.getApplicationContext().getContentResolver();
+            session = new Session(resolver, id, profile, state);
+            if (session.list()) inactive = new Session(resolver, id,
+                    profile == Profile.LOCAL ? Profile.ONLINE : Profile.LOCAL,
+                    state == null ? null : state.getBundle(OTHER_STATE));
+        }
         back = this::systemBack;
-        shell = HyperSettingsUi.buildPageShell(activity, palette, session.list() ? "提示词调试" : "编辑提示词", true);
+        shell = HyperSettingsUi.buildPageShell(activity, palette, session.list() ? "提示词设置" : "编辑提示词", true);
+        if (!session.list()) shell.collapsedTitle.setText(tabLabel(session.profile) + " · 编辑提示词");
         shell.content.setFocusableInTouchMode(true);
         shell.root.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
         if (!session.list()) {
@@ -227,7 +267,7 @@ final class PromptEditorPage {
         }
         status = note(0, 8);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        retry = button("重新读取", HyperSettingsUi.CapsuleStyle.SOFT_BLUE, () -> session.request(LIST));
+        retry = button("重新读取", HyperSettingsUi.CapsuleStyle.SOFT_BLUE, () -> request(LIST));
         if (session.list()) buildList(); else buildEditor();
         activity.setContentView(shell.root);
     }
@@ -241,7 +281,7 @@ final class PromptEditorPage {
 
     void resume() {
         // A list can return from its editor without onStop (e.g. multi-window).
-        if (session.pending == null) session.request(LIST); else render();
+        if (session.pending == null) request(LIST); else render();
     }
 
     void stop() {
@@ -254,8 +294,14 @@ final class PromptEditorPage {
     }
 
     void destroy() { stop(); }
-    Object retainState() { rememberPosition(); return session; }
-    void saveState(Bundle b) { rememberPosition(); b.putBundle(STATE, session.state()); }
+    Object retainState() { rememberPosition(); return new Retained(session, inactive); }
+
+    void saveState(Bundle b) {
+        rememberPosition();
+        Bundle state = session.state();
+        if (inactive != null) state.putBundle(OTHER_STATE, inactive.state());
+        b.putBundle(STATE, state);
+    }
 
     private void rememberPosition() {
         if (!restoreScroll) session.scrollY = shell.scrollView.getScrollY();
@@ -289,15 +335,54 @@ final class PromptEditorPage {
         shell.content.addView(retry, margins(28, 0, 8));
     }
 
+    private void request(String method) {
+        if (!started || activity.isFinishing() || activity.isDestroyed()) return;
+        if (session.list()) {
+            rememberPosition();
+            restoreScroll = true;
+        }
+        session.request(method);
+    }
+
+    private void selectProfile(Profile profile) {
+        if (!started || inactive == null || inactive.profile != profile) return;
+        rememberPosition();
+        if (dialog != null) dialog.dismiss();
+        session.observer = null;
+        Session previous = session;
+        session = inactive;
+        inactive = previous;
+        session.observer = observer;
+        restoreScroll = true;
+        shell.scrollView.scrollTo(0, 0);
+        resume(); // swap in this Activity; each in-flight request still owns its original Session
+    }
+
     private void buildList() {
+        LinearLayout segments = new LinearLayout(activity);
+        segments.setOrientation(LinearLayout.HORIZONTAL);
+        segments.setBaselineAligned(false);
+        segments.setBackground(HyperSettingsUi.createPillDrawable(activity,
+                palette.secondaryBtnBg, palette.secondaryBtnBg, 23f, false));
+        segments.setPadding(dp(4), dp(4), dp(4), dp(4));
+        localTab = profileTab(Profile.LOCAL);
+        onlineTab = profileTab(Profile.ONLINE);
+        LinearLayout.LayoutParams first = new LinearLayout.LayoutParams(0, MATCH, 1f);
+        first.setMarginEnd(dp(4));
+        segments.addView(localTab, first);
+        segments.addView(onlineTab, new LinearLayout.LayoutParams(0, MATCH, 1f));
+        shell.content.addView(segments, margins(12, 0, 12));
+        listHelp = note(0, 12);
+        shell.content.addView(listHelp);
         addFeedback();
-        TextView effect = note(0, 12);
-        effect.setText(EFFECT);
-        shell.content.addView(effect);
         LinearLayout card = HyperSettingsUi.createGroupCard(activity, palette, 0);
-        resetAll = HyperSettingsUi.createNavRow(activity, palette, "还原全部默认值", null, null, false, true, true);
-        resetAll.row.setOnClickListener(v -> confirmWrite(RESET_ALL, "还原全部提示词？",
-                "所有已修改的提示词都将替换为内置原文，无法撤销。", "全部还原"));
+        resetAll = HyperSettingsUi.createNavRow(activity, palette, "还原本页默认值", null, null, false, true, true);
+        resetAll.row.setOnClickListener(v -> {
+            String tab = "「" + tabLabel(session.profile) + "」";
+            confirmWrite(RESET_ALL, "还原" + tab + "的全部提示词？",
+                    "仅将" + tab + "（版本 " + session.revision + "）的已修改项替换为默认值。"
+                            + "另一标签不受影响。此操作无法撤销。", "还原本标签");
+        });
         card.addView(resetAll.row);
         shell.content.addView(card);
         groups = new LinearLayout(activity);
@@ -305,17 +390,57 @@ final class PromptEditorPage {
         shell.content.addView(groups);
     }
 
+    private TextView profileTab(Profile profile) {
+        TextView tab = HyperSettingsUi.createSheetButton(activity, palette, tabLabel(profile),
+                HyperSettingsUi.CapsuleStyle.SECONDARY_GRAY);
+        tab.setMinimumHeight(dp(48));
+        tab.setPadding(dp(8), dp(8), dp(8), dp(8)); // SP text may wrap and grow the whole segment row
+        tab.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        tab.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName("android.widget.Button");
+                info.setSelected(host.isSelected());
+            }
+        });
+        tab.setOnClickListener(v -> {
+            if (session.profile == profile) return;
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            selectProfile(profile);
+        });
+        return tab;
+    }
+
+    private void renderTab(TextView tab, boolean selected) {
+        tab.setSelected(selected);
+        HyperSettingsUi.applyCapsuleStyle(activity, palette, tab, selected
+                ? HyperSettingsUi.CapsuleStyle.PRIMARY_BLUE : HyperSettingsUi.CapsuleStyle.SECONDARY_GRAY, 20f);
+        tab.setTypeface(HyperSettingsUi.typeface(selected ? 600 : 500));
+    }
+
     private void renderList() {
+        Session shown = session;
+        boolean local = shown.profile == Profile.LOCAL;
+        renderTab(localTab, local);
+        renderTab(onlineTab, !local);
+        listHelp.setText(join(TAB_HELP, local
+                ? "MNN、系统 MiMo 和在线失败后的本地重试都使用这套提示词。旧版自定义只保留在这里。"
+                : ONLINE_PRIVACY));
+
+        // No row, modified count or revision from a previously rendered tab is usable while loading.
+        Map<String, Item> visible = shown.writable() ? shown.items : null;
         int changed = 0;
-        for (Item item : session.items.values()) if (item.custom()) changed++;
+        if (visible != null) for (Item item : visible.values()) if (item.custom()) changed++;
+        resetAll.title.setText("还原" + tabLabel(shown.profile) + "默认值");
         resetAll.value.setText(changed + " 项已修改");
-        resetAll.value.setVisibility(View.VISIBLE);
-        enabled(resetAll.row, session.writable() && changed != 0);
-        if (displayedItems == session.items) return;
-        displayedItems = session.items;
+        resetAll.value.setVisibility(visible != null ? View.VISIBLE : View.GONE);
+        enabled(resetAll.row, visible != null && changed != 0);
+        if (displayedItems == visible) return;
+        displayedItems = visible;
         groups.removeAllViews();
+        if (visible == null) return;
         Map<String, ArrayList<Item>> sections = new LinkedHashMap<>();
-        for (Item item : displayedItems.values()) {
+        for (Item item : visible.values()) {
             sections.computeIfAbsent(item.group(), k -> new ArrayList<>()).add(item);
         }
         for (Map.Entry<String, ArrayList<Item>> section : sections.entrySet()) {
@@ -330,18 +455,28 @@ final class PromptEditorPage {
                 row.summary.setMaxLines(2);
                 row.summary.setEllipsize(TextUtils.TruncateAt.END);
                 if (item.custom()) row.value.setTextColor(palette.accent);
-                row.row.setOnClickListener(v -> open(activity, item.id()));
+                row.row.setOnClickListener(v -> {
+                    if (started && session == shown && shown.writable() && shown.items == visible) {
+                        open(activity, item.id(), shown.profile);
+                    }
+                });
                 card.addView(row.row);
             }
             groups.addView(card);
         }
-        if (session.revision >= 0) groups.addView(HyperSettingsUi.createFooter(activity, palette,
-                "共 " + displayedItems.size() + " 项 · 版本 " + session.revision));
+        groups.addView(HyperSettingsUi.createFooter(activity, palette,
+                tabLabel(shown.profile) + " · 共 " + visible.size() + " 项 · 版本 " + shown.revision));
     }
 
     private void buildEditor() {
         scope = note(0, 12);
+        scope.setText("正在编辑：" + profileLabel(session.profile));
         shell.content.addView(scope);
+        if (session.profile == Profile.ONLINE) {
+            TextView privacy = note(0, 12);
+            privacy.setText(ONLINE_PRIVACY);
+            shell.content.addView(privacy);
+        }
         shell.content.addView(HyperSettingsUi.createSmallTitle(activity, palette, "编辑文本", 0));
         LinearLayout card = HyperSettingsUi.createGroupCard(activity, palette, 0);
         editor = new EditText(activity);
@@ -386,11 +521,12 @@ final class PromptEditorPage {
 
         LinearLayout buttons = new LinearLayout(activity);
         reset = button("还原此项", HyperSettingsUi.CapsuleStyle.SECONDARY_GRAY, () -> confirmWrite(RESET,
-                "还原这项提示词？", "本项将使用内置原文。还原成功后，本页草稿也会被替换。", "还原此项"));
+                "还原这项提示词？", profileLabel(session.profile) + "的这一项将使用默认值。"
+                        + "还原成功后，本页草稿也会被替换。", "还原此项"));
         save = button("保存修改", HyperSettingsUi.CapsuleStyle.PRIMARY_BLUE, () -> {
             if (session.conflict()) confirmWrite(SAVE, "用草稿覆盖当前版本？",
-                    "其他修改已生效。请先核对下方的当前生效原文，确认后将使用你的草稿。", "确认保存");
-            else session.request(SAVE);
+                    profileLabel(session.profile) + "的版本已更新。请先核对下方的当前生效原文，确认后将使用你的草稿。", "确认保存");
+            else request(SAVE);
         });
         LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0, WRAP, 1);
         left.setMarginEnd(dp(10));
@@ -423,22 +559,40 @@ final class PromptEditorPage {
         status.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
         retry.setVisibility(!session.verified && session.pending == null ? View.VISIBLE : View.GONE);
         if (session.list()) renderList(); else renderEditor();
-        if (restoreScroll && (session.revision >= 0 || session.pending == null)) {
+        restoreScrollAfterLayout();
+    }
+
+    private void restoreScrollAfterLayout() {
+        Session shown = session;
+        if (!restoreScroll || shown.pending != null || (shown.list() && !shown.verified)) return;
+        if (shown.scrollY <= 0) {
             restoreScroll = false;
-            int y = session.scrollY;
-            if (y > 0) shell.scrollView.post(() -> { if (started) shell.scrollView.scrollTo(0, y); });
+            return;
         }
+        shell.scrollView.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                shell.scrollView.getViewTreeObserver().removeOnPreDrawListener(this);
+                // Restore only the selected tab, after its rows have been measured.
+                if (started && session == shown && restoreScroll && shown.pending == null
+                        && (!shown.list() || shown.verified)) {
+                    shell.scrollView.scrollTo(0, shown.scrollY);
+                    restoreScroll = false;
+                }
+                return true;
+            }
+        });
     }
 
     private void renderEditor() {
         Item item = session.item();
         if (item != null) {
             shell.largeTitle.setText(item.title());
-            shell.collapsedTitle.setText(item.title());
+            shell.collapsedTitle.setText(tabLabel(session.profile) + " · " + item.title());
             // Required {{slots}} are listed in the provider's hint; none are invented by the UI.
             String hint = item.builtin().contains("{{") ? item.hint() : join(item.hint(), "此项无占位符。");
-            scope.setText(join(item.group() + " · " + (item.custom() ? "已修改" : "默认") + " · 版本 "
-                    + session.revision, hint));
+            String version = (session.writable() ? "版本 " : "上次读取版本 ") + session.revision;
+            scope.setText(join("正在编辑：" + profileLabel(session.profile), join(item.group() + " · "
+                    + (item.custom() ? "已修改" : "默认") + " · " + version, hint)));
         }
         if (item != null || session.draft != null) {
             String value = session.draft != null ? session.draft : item.value();
@@ -492,9 +646,10 @@ final class PromptEditorPage {
 
     private void confirmWrite(String method, String title, String message, String label) {
         if (!session.writable()) return;
-        long seen = session.revision;
+        Session target = session;
+        long seen = target.revision;
         confirm(title, message, label, !SAVE.equals(method), () -> {
-            if (session.writable() && seen == session.revision) session.request(method);
+            if (session == target && target.writable() && seen == target.revision) request(method);
         });
     }
 
@@ -535,6 +690,10 @@ final class PromptEditorPage {
     }
 
     private int dp(float n) { return HyperSettingsUi.dp(activity, n); }
+    private static String tabLabel(Profile profile) { return profile == Profile.LOCAL ? "本地" : "在线 API"; }
+    private static String profileLabel(Profile profile) {
+        return profile == Profile.LOCAL ? "本地 MNN / 系统 MiMo" : "在线 API";
+    }
     private static int clamp(int i, int len) { return Math.max(0, Math.min(i, len)); }
     private static void enabled(View v, boolean yes) { v.setEnabled(yes); v.setAlpha(yes ? 1f : 0.5f); }
     private static String join(String a, String b) { return a.isEmpty() ? b : b.isEmpty() ? a : a + "\n" + b; }

@@ -40,6 +40,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
+import io.github.internetbugs.localainotif.TextGenerator.Target;
+
 /**
  * Module-app-side inference endpoint (design §2). Runs in its own process
  *   summarize       -> single-notification summaries (status/outputtext_list/errorcode_list)
@@ -131,7 +133,6 @@ public final class InferenceProvider extends ContentProvider {
                     + "|以下是按时间从早到晚的通知|请合并精炼成自然连贯)");
     private static final java.util.regex.Pattern REPEAT_LOOP_PATTERN =
             java.util.regex.Pattern.compile("(.)\\1{5,}|(.{2,8})\\2{3,}");
-    private static final String NO_THINK = "\n" + TaskPromptDefaults.BUILTIN_MNN_SUFFIX;
     private static final long MIMO_GENERATION_TIMEOUT_MS = 90_000L;
     private static final double MIMO_CLASSIFY_TEMPERATURE = 0.10d;
     private static final double MIMO_RECAP_TEMPERATURE = 0.18d;
@@ -227,7 +228,7 @@ public final class InferenceProvider extends ContentProvider {
 
     private LivePrompts.Snapshot notificationPrompts() {
         try { return promptRepository().snapshot(); }
-        catch (java.io.IOException | IllegalStateException | SecurityException unavailable) { return LivePrompts.defaults(); }
+        catch (IllegalStateException | SecurityException unavailable) { return LivePrompts.defaults(); }
     }
 
     private OnlineApi online() {
@@ -1387,7 +1388,7 @@ public final class InferenceProvider extends ContentProvider {
         String app = appLabel(input);
         String title = LlmEngine.clip(safe(input.getString(NotificationRecap.TITLE)), 120);
         String backend = readInferenceBackend();
-        boolean mimo = Config.INFERENCE_BACKEND_MIMO.equals(backend);
+        Target local = Target.local(Config.INFERENCE_BACKEND_MIMO.equals(backend));
         String base = requestBase(input);
         GenerationBudget budget = new GenerationBudget(route);
         beginInference();
@@ -1403,7 +1404,7 @@ public final class InferenceProvider extends ContentProvider {
             restarting = restartingIfWedged("recap_load");
             if (restarting != null) return restarting;
             if (firstGenerator == null) return budget.retryNeeded ? retryReply() : error("model unavailable");
-            String recap = finalizeRecap(generateRecap(firstGenerator, false, prompts, mimo, app, title, body),
+            String recap = finalizeRecap(generateRecap(firstGenerator, false, prompts, local, app, title, body),
                     title, body, false);
             if (budget.retryNeeded) return retryReply();
             restarting = restartingIfWedged("recap_gen");
@@ -1416,7 +1417,7 @@ public final class InferenceProvider extends ContentProvider {
                 restarting = restartingIfWedged("recap_retry_load");
                 if (restarting != null) return restarting;
                 String shorter = retryGenerator == null ? "" : finalizeRecap(
-                        generateRecap(retryGenerator, true, prompts, mimo, app, title, body), title, body, true);
+                        generateRecap(retryGenerator, true, prompts, local, app, title, body), title, body, true);
                 if (budget.retryNeeded) return retryReply();
                 restarting = restartingIfWedged("recap_retry");
                 if (restarting != null) return restarting;
@@ -1443,25 +1444,31 @@ public final class InferenceProvider extends ContentProvider {
     /** Retry online only for an otherwise valid answer that needs compression. */
     static String onlineRecap(OnlineRouter.Session route, LivePrompts.Snapshot prompts,
             String app, String title, String body) {
-        String raw = generateRecap(route.generator(MIMO_RECAP_TEMPERATURE), false, prompts, true, app, title, body);
-        String candidate = finalizeRecap(raw, title, body, true);
-        if (!candidate.isEmpty() && (displayUnits(candidate) > RECAP_FIRST_MAX_UNITS
-                || displayUnits(candidate) >= displayUnits(body))) {
-            String shorter = generateRecap(route.generator(MIMO_RECAP_RETRY_TEMPERATURE), true, prompts,
-                    true, app, title, body);
-            candidate = finalizeRecap(shorter, title, body, true);
-            if (displayUnits(candidate) > RECAP_RETRY_MAX_UNITS || displayUnits(candidate) >= displayUnits(body))
-                candidate = "";
+        String candidate;
+        try {
+            String raw = generateRecap(route.generator(MIMO_RECAP_TEMPERATURE), false, prompts,
+                    Target.ONLINE, app, title, body);
+            candidate = finalizeRecap(raw, title, body, true);
+            if (!candidate.isEmpty() && (displayUnits(candidate) > RECAP_FIRST_MAX_UNITS
+                    || displayUnits(candidate) >= displayUnits(body))) {
+                String shorter = generateRecap(route.generator(MIMO_RECAP_RETRY_TEMPERATURE), true, prompts,
+                        Target.ONLINE, app, title, body);
+                candidate = finalizeRecap(shorter, title, body, true);
+                if (displayUnits(candidate) > RECAP_RETRY_MAX_UNITS || displayUnits(candidate) >= displayUnits(body))
+                    candidate = "";
+            }
+        } catch (IllegalArgumentException invalidOnlineTemplate) {
+            candidate = ""; // An oversized expansion must still allow the independent local template.
         }
         return route.accepted(!candidate.isBlank()) ? candidate : null;
     }
 
     static String generateRecap(TextGenerator generator, boolean retry, LivePrompts.Snapshot prompts,
-            boolean plain, String app, String title, String body) {
+            Target target, String app, String title, String body) {
         String template = retry ? TaskPromptDefaults.RECAP_RETRY : TaskPromptDefaults.RECAP_FIRST;
-        String text = prompts.render(template, "app", untag(safe(app)), "title", untag(safe(title)),
+        String text = target.message(prompts, template, "app", untag(safe(app)), "title", untag(safe(title)),
                 "body", untag(safe(body)));
-        return generator.generate("", wireUser(text, plain), retry ? 64 : 72);
+        return generator.generate("", text, retry ? 64 : 72);
     }
 
     static String finalizeRecap(String raw, String title, String body, boolean retry) {
@@ -1495,13 +1502,15 @@ public final class InferenceProvider extends ContentProvider {
 
     /** The function includes final task validation. Never even load the local generator on remote success. */
     static String routedSummary(OnlineRouter.Session online, double temperature,
-            Supplier<TextGenerator> local, boolean mimo, BiFunction<TextGenerator, Boolean, String> generate) {
+            Supplier<TextGenerator> local, boolean mimo, BiFunction<TextGenerator, Target, String> generate) {
         if (online != null) {
-            String remote = generate.apply(online.generator(temperature), true);
+            String remote;
+            try { remote = generate.apply(online.generator(temperature), Target.ONLINE); }
+            catch (IllegalArgumentException invalidOnlineTemplate) { remote = null; }
             if (online.accepted(remote != null && !remote.isBlank())) return remote;
         }
         TextGenerator generator = local.get();
-        return generator == null ? null : generate.apply(generator, mimo);
+        return generator == null ? null : generate.apply(generator, Target.local(mimo));
     }
 
     private Bundle summarize(Bundle input, boolean withGroup, OnlineRouter.Session route) {
@@ -1542,7 +1551,7 @@ public final class InferenceProvider extends ContentProvider {
                     try {
                         generated = routedSummary(eligible ? route : null, MIMO_SINGLE_TEMPERATURE,
                                 () -> generatorFor(backend, request, MIMO_SINGLE_TEMPERATURE, budget, prompts), mimo,
-                                (generator, plain) -> generateSingle(generator, app, title, cleaned, prompts, plain));
+                                (generator, target) -> generateSingle(generator, app, title, cleaned, prompts, target));
                     } catch (Throwable t) {
                         DiagnosticLog.e(TAG, "Single summary generation failed");
                     }
@@ -1563,8 +1572,8 @@ public final class InferenceProvider extends ContentProvider {
                 try {
                     generatedGroup = routedSummary(eligible ? route : null, MIMO_SUMMARY_TEMPERATURE,
                             () -> generatorFor(backend, base + "-group", MIMO_SUMMARY_TEMPERATURE, budget, prompts),
-                            mimo, (generator, plain) -> generateGroup(generator, app, total, distinctTitles,
-                                    messages, titles, prompts, plain));
+                            mimo, (generator, target) -> generateGroup(generator, app, total, distinctTitles,
+                                    messages, titles, prompts, target));
                 } catch (Throwable t) {
                     DiagnosticLog.e(TAG, "Group summary generation failed");
                 }
@@ -2220,21 +2229,12 @@ public final class InferenceProvider extends ContentProvider {
         notifyEngineStateChanged();
     }
 
-    private String generateSingle(TextGenerator generator, String app, String title, String text) {
-        return generateSingle(generator, app, title, text, LivePrompts.current(), false);
-    }
-
     static String generateSingle(TextGenerator generator, String app, String title, String text,
-            LivePrompts.Snapshot prompts, boolean mimo) {
-        String prompt = prompts.render(TaskPromptDefaults.SINGLE_SHORT,
+            LivePrompts.Snapshot prompts, Target target) {
+        String prompt = target.message(prompts, TaskPromptDefaults.SINGLE_SHORT,
                 "app", String.valueOf(app), "title", untag(safe(title)), "body", untag(safe(text)));
-        String out = clean(generator.generate("", wireUser(prompt, mimo), 48), SINGLE_MAX_CHARS);
+        String out = clean(generator.generate("", prompt, 48), SINGLE_MAX_CHARS);
         return out.isEmpty() ? null : "✨" + out;
-    }
-
-    /** Online chat and MiMo receive the single rendered user message verbatim. */
-    private static String wireUser(String text, boolean plain) {
-        return plain ? text : text + NO_THINK;
     }
 
     /**
@@ -2279,31 +2279,26 @@ public final class InferenceProvider extends ContentProvider {
         return units > 0 && units <= SHORT_PASSTHROUGH_UNITS ? text : null;
     }
 
-    private String generateGroup(TextGenerator generator, String app, int total, int distinctTitles,
-            List<String> messages, List<String> titles) {
-        return generateGroup(generator, app, total, distinctTitles, messages, titles, LivePrompts.current(), false);
-    }
-
     /** The newest bounded window is sent oldest-to-newest. Output guardrails are independent of templates. */
     private String generateGroup(TextGenerator generator, String app, int total, int distinctTitles,
-            List<String> messages, List<String> titles, LivePrompts.Snapshot prompts, boolean mimo) {
+            List<String> messages, List<String> titles, LivePrompts.Snapshot prompts, Target target) {
         boolean merge = getContext().getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE)
                 .getBoolean(Config.KEY_MERGE_DUPLICATE_NOTIFICATIONS, false);
         int[] repeats = merge ? GroupRepeats.count(messages, titles, GROUP_PROMPT_ITEMS) : null;
-        String prompt = buildGroupUserPrompt(app, total, messages, titles, repeats, prompts, mimo);
+        String prompt = buildGroupUserPrompt(app, total, messages, titles, repeats, prompts, target);
         int tokens = total <= 3 ? 100 : 120;
-        String raw = generator.generate("", wireUser(prompt, mimo), tokens);
+        String raw = generator.generate("", prompt, tokens);
         return finalizeGroupSummary(raw, app, total, distinctTitles, messages, titles);
     }
 
     static String buildGroupUserPrompt(String app, int total, List<String> messages, List<String> titles,
             int[] repeats) {
-        return buildGroupUserPrompt(app, total, messages, titles, repeats, LivePrompts.current(), false);
+        return buildGroupUserPrompt(app, total, messages, titles, repeats, LivePrompts.current(), Target.MNN);
     }
 
     /** Builds the single editable group template: one data block, no concatenated system message. */
     static String buildGroupUserPrompt(String app, int total, List<String> messages, List<String> titles,
-            int[] repeats, LivePrompts.Snapshot prompts, boolean mimo) {
+            int[] repeats, LivePrompts.Snapshot prompts, Target target) {
         int count = messages.size();
         int shown = Math.min(count, GROUP_PROMPT_ITEMS);
         int start = count - shown;
@@ -2320,9 +2315,9 @@ public final class InferenceProvider extends ContentProvider {
                     .append(repeat).append(": ").append(c).append('\n');
         }
         if (total <= 3) {
-            return prompts.render(TaskPromptDefaults.GROUP_SHORT, "items", items.toString());
+            return target.message(prompts, TaskPromptDefaults.GROUP_SHORT, "items", items.toString());
         }
-        return prompts.render(TaskPromptDefaults.GROUP_LONG, "window", window, "items", items.toString());
+        return target.message(prompts, TaskPromptDefaults.GROUP_LONG, "window", window, "items", items.toString());
     }
 
     /**

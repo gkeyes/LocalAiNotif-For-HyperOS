@@ -29,7 +29,7 @@ import java.util.function.Consumer;
 public final class OnlineApiActivity extends Activity {
     // Serialize calls across recreation so a new page cannot read before an outstanding save.
     private static final Executor IO = Executors.newSingleThreadExecutor();
-    private static final String DISCLOSURE = "发送到你配置的服务。请求可能包含通知标题、正文、应用名和自定义提示词，分类还会包含包名和通道。"
+    private static final String DISCLOSURE = "发送到你配置的服务。请求可能包含通知标题、正文、应用名和在线提示词，分类还会包含包名和通道。本地提示词不会发送。"
             + "同一通知可能分别请求分类和摘要。服务可能收费并记录请求。敏感识别可能遗漏。";
     private static final String ORIGIN_CHANGE = "更换服务主机或端口会删除原密钥并暂停在线推理，需重新填写密钥并开启。";
 

@@ -22,13 +22,21 @@ public final class OnlineRouterContractTest {
     private static final String URL = "https://gateway.invalid/v1/chat/completions";
     private static final String SINGLE = "事项提醒正文";
     private static final String LONG = "为便于大家参加本周例会，原定周一上午在西楼举办的会议将移至东楼，请提前十分钟到达，会前请准备好讨论提纲。";
-    private static final LivePrompts.Snapshot PROMPTS = new LivePrompts.Snapshot(21, Map.of(
+    private static final LivePrompts.Templates LOCAL = new LivePrompts.Templates(LivePrompts.Profile.LOCAL, 7, Map.of(
+            TaskPromptDefaults.CLASSIFY_BATCH, "本地分类|{{count}}|{{items}}",
+            TaskPromptDefaults.SINGLE_SHORT, "本地单条|{{app}}|{{title}}|{{body}}",
+            TaskPromptDefaults.RECAP_FIRST, "本地首次|{{app}}|{{title}}|{{body}}",
+            TaskPromptDefaults.RECAP_RETRY, "本地压缩|{{app}}|{{title}}|{{body}}",
+            TaskPromptDefaults.GROUP_SHORT, "本地短组|{{items}}",
+            TaskPromptDefaults.GROUP_LONG, "本地长组|{{window}}|{{items}}"));
+    private static final LivePrompts.Templates ONLINE = new LivePrompts.Templates(LivePrompts.Profile.ONLINE, 14, Map.of(
             TaskPromptDefaults.CLASSIFY_BATCH, "分类验证码示例|{{count}}|{{items}}",
             TaskPromptDefaults.SINGLE_SHORT, "单条|{{app}}|{{title}}|{{body}}",
             TaskPromptDefaults.RECAP_FIRST, "首次|{{app}}|{{title}}|{{body}}",
             TaskPromptDefaults.RECAP_RETRY, "压缩|{{app}}|{{title}}|{{body}}",
             TaskPromptDefaults.GROUP_SHORT, "短组|{{items}}",
             TaskPromptDefaults.GROUP_LONG, "长组|{{window}}|{{items}}"));
+    private static final LivePrompts.Snapshot PROMPTS = new LivePrompts.Snapshot(LOCAL, ONLINE);
     private static int checks;
     private static void check(boolean ok, String reason) {
         if (!ok) throw new AssertionError(reason);
@@ -70,11 +78,11 @@ public final class OnlineRouterContractTest {
                         locals.incrementAndGet();
                         if (!ready) return null;
                         return (sys, text, tokens) -> {
-                            check(sys.isEmpty() && text.startsWith("单条|应用|标题|")
+                            check(sys.isEmpty() && text.startsWith("本地单条|应用|标题|")
                                     && text.endsWith("/no_think") != mimo, "selected local template and framing");
                             return "本地答案";
                         };
-                    }, mimo, (gen, plain) -> InferenceProvider.generateSingle(gen, "应用", "标题", body, PROMPTS, plain));
+                    }, mimo, (gen, target) -> InferenceProvider.generateSingle(gen, "应用", "标题", body, PROMPTS, target));
         }
     }
 
@@ -82,8 +90,8 @@ public final class OnlineRouterContractTest {
         var messages = new JSONObject(mock.output.toString(StandardCharsets.UTF_8)).getJSONArray("messages");
         JSONObject first = messages.getJSONObject(0);
         String content = first.getString("content");
-        check(messages.length() == 1 && first.getString("role").equals("user") && !content.contains("/no_think"),
-                "online must be exactly one rendered user message");
+        check(messages.length() == 1 && first.getString("role").equals("user") && !content.contains("/no_think")
+                        && !content.contains("本地"), "online must be one user message without any local-only markers");
         return content;
     }
 
@@ -91,6 +99,8 @@ public final class OnlineRouterContractTest {
         switchesAndFallback();
         classification();
         summaries();
+        profileFallback();
+        invalidOnlineExpansion();
         cooldownAndTests();
         cancellationAndBudget();
         saturationAndTimeout();
@@ -101,7 +111,7 @@ public final class OnlineRouterContractTest {
         Fixture f = new Fixture();
         FakeConnection ok = f.enqueue(200, "在线答案");
         check("✨在线答案".equals(f.single(false, false, SINGLE)) && f.locals.get() == 0, "success without local");
-        check(user(ok).equals("单条|应用|标题|" + SINGLE), "same single template");
+        check(user(ok).equals("单条|应用|标题|" + SINGLE), "only the online single template");
         check("✨本地答案".equals(f.single(true, true, "取件码 1234")) && f.requests.get() == 1, "sensitive local");
         check(f.single(false, false, "取件码 1234") == null && f.requests.get() == 1, "no widening without local");
         f.router.replace(f.settings(2, true, false));
@@ -146,6 +156,7 @@ public final class OnlineRouterContractTest {
                 "inspect inputs not the template, compact authorized rows");
         check(!wire.contains("992812") && !wire.contains("D-hidden") && !wire.contains("secret")
                 && !wire.contains("private-channel") && !wire.contains("私密"), "sensitive fields never included");
+        check(local.get().startsWith("本地分类|3|") && local.get().endsWith("/no_think"), "MNN supplement has its own prompt");
         check(local.get().contains("992812") && local.get().contains("B-body") && local.get().contains("D-hidden")
                 && !local.get().contains("A-body") && !local.get().contains("C-body"), "no second generation of valid ids");
         check(rows[0][1].equals("false") && rows[1][1].equals("true") && rows[2][0].equals("normal")
@@ -185,16 +196,73 @@ public final class OnlineRouterContractTest {
             var group = f.task(false, times);
             check(group.group("日历", titles, text), "ordinary group eligible");
             FakeConnection mock = f.enqueue(200, count == 2 ? "明早九点开会，请带提纲" : "明早九点开会带提纲；今晚下雨记得带伞");
-            String answer = InferenceProvider.routedSummary(group, 0.1, () -> null, false, (gen, plain) -> {
-                String prompt = InferenceProvider.buildGroupUserPrompt("日历", count, text, titles, null, PROMPTS, plain);
+            String answer = InferenceProvider.routedSummary(group, 0.1, () -> null, false, (gen, target) -> {
+                String prompt = InferenceProvider.buildGroupUserPrompt("日历", count, text, titles, null, PROMPTS, target);
                 return InferenceProvider.finalizeGroupSummary(gen.generate("", prompt, 100), "日历", count, 2, text, titles);
             });
             check(answer != null && answer.contains("开会") && user(mock).startsWith(count == 2 ? "短组|" : "长组|"), "group task");
         }
         f.enqueue(200, "不符合业务规则");
         String local = InferenceProvider.routedSummary(f.task(false, 210), 0.1, () -> (sys, text, n) -> "valid", true,
-                (gen, plain) -> "valid".equals(gen.generate("", "mock", 8)) ? "accepted" : null);
+                (gen, target) -> "valid".equals(gen.generate("", "mock", 8)) ? "accepted" : null);
         check("accepted".equals(local), "HTTP success must still pass task guard");
+    }
+
+    private static void profileFallback() throws Exception {
+        for (boolean mimo : new boolean[]{true, false}) {
+            var f = new Fixture();
+            for (int count : new int[]{3, 4}) {
+                List<String> bodies = List.of("甲单已接单", "乙单已接单", "乙单已取货", "乙单已送达").subList(0, count);
+                List<String> titles = java.util.Collections.nCopies(count, "同店");
+                String expected = count == 3 ? "短组|" : "长组|";
+                FakeConnection mock = f.enqueue(503, "");
+                var route = f.task(false, java.util.Arrays.copyOf(new long[]{201, 202, 203, 204}, count));
+                check(route.group("同店", titles, bodies), "both test groups can attempt online first");
+                String got = InferenceProvider.routedSummary(route, 0.1,
+                        () -> (sys, user, n) -> {
+                            check(user.startsWith("本地" + expected) && user.endsWith("/no_think") != mimo,
+                                    "group fallback re-renders the correct local template");
+                            return "本地结果";
+                        }, mimo, (gen, target) -> gen.generate("", InferenceProvider.buildGroupUserPrompt(
+                                "同店", count, bodies, titles, null, PROMPTS, target), 100));
+                check("本地结果".equals(got) && user(mock).startsWith(expected), "group failed online then local");
+            }
+            for (boolean retry : new boolean[]{false, true}) {
+                String got = InferenceProvider.generateRecap((sys, user, n) -> user, retry, PROMPTS,
+                        TextGenerator.Target.local(mimo), "日历", "开会", LONG);
+                check(got.startsWith(retry ? "本地压缩|" : "本地首次|") && got.endsWith("/no_think") != mimo,
+                        "both local recap stages honor the selected model");
+            }
+        }
+        Fixture f = new Fixture();
+        var session = f.task(false, 201, 202);
+        List<String> titles = List.of("订单进度", "退款到账");
+        List<String> texts = List.of("普通通知", "已到账18元");
+        String got = InferenceProvider.routedSummary(session.group("测试", titles, texts) ? session : null,
+                0.1, () -> (sys, user, n) -> user, true, (gen, target) -> gen.generate("",
+                        InferenceProvider.buildGroupUserPrompt("测试", 2, texts, titles, null, PROMPTS, target), 100));
+        check(got.startsWith("本地短组|") && got.contains("已到账18元") && f.requests.get() == 0,
+                "one sensitive item routes the entire group to the local template");
+    }
+
+    private static void invalidOnlineExpansion() {
+        var oversized = new LivePrompts.Snapshot(LOCAL, new LivePrompts.Templates(LivePrompts.Profile.ONLINE, 1,
+                Map.of(TaskPromptDefaults.RECAP_FIRST, "{{app}}{{title}}" + "{{body}}".repeat(40),
+                        TaskPromptDefaults.CLASSIFY_BATCH, "{{count}}" + "{{items}}".repeat(300),
+                        TaskPromptDefaults.SINGLE_SHORT, "{{app}}{{title}}" + "{{body}}".repeat(40))));
+        Fixture f = new Fixture();
+        String large = "x".repeat(2100);
+        check(InferenceProvider.onlineRecap(f.task(false, 201), oversized, "a", "t", large) == null,
+                "oversized recap requests local fallback");
+        String single = InferenceProvider.routedSummary(f.task(false, 201), 0.1,
+                () -> (sys, user, n) -> user.startsWith("本地单条|") ? "本地结果" : "", true,
+                (gen, target) -> InferenceProvider.generateSingle(gen, "a", "t", large, oversized, target));
+        check("✨本地结果".equals(single), "oversized online expansion does not disable local single summary");
+        String[][] rows = Classifier.routed(f.task(true, 201), 0, 0.1, mask -> (sys, user, n) -> {
+            check(user.startsWith("本地分类|1|") && !user.contains("/no_think"), "local MiMo classification");
+            return "{\"items\":[{\"id\":1,\"class\":\"normal\",\"vip\":false}]}";
+        }, List.of("a"), List.of(large), List.of("p"), null, oversized, true);
+        check("normal".equals(rows[0][0]) && f.requests.get() == 0, "invalid expansions never sent");
     }
 
     private static void cooldownAndTests() throws Exception {
@@ -274,7 +342,7 @@ public final class OnlineRouterContractTest {
             var session = slow.task(false, 210);
             slow.now.addAndGet(7800);
             String value = InferenceProvider.routedSummary(session, 0.1, () -> (sys, text, n) -> "local", false,
-                    (gen, plain) -> gen.generate("", "mock", 12));
+                    (gen, target) -> gen.generate("", "mock", 12));
             check("local".equals(value) && slow.router.last().contains("超时"), "timeout cancels wait and keeps local answer");
         } finally { finish.countDown(); }
     }

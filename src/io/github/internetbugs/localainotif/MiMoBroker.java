@@ -241,7 +241,7 @@ public final class MiMoBroker {
 
     /**
      * Send one already-rendered template as the sole user message, named by the prompt revision.
-     * There is no module-side framing: both backends receive the same complete text.
+     * This is the local template without MNN's transport suffix. Never add online instructions here.
      */
     Bundle enqueueAndAwait(String systemPrompt, String userPrompt, double temperature, int maxTokens,
             boolean enableThinking, long timeoutMs, String stableRequestId,

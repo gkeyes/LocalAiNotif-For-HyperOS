@@ -8,10 +8,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.IntFunction;
 
+import io.github.internetbugs.localainotif.TextGenerator.Target;
+
 /** Batch classification; only authorized rows enter an online prompt. */
 final class Classifier {
     private static final String TAG = "LocalAiNotif";
-    private static final String NO_THINK = "\n" + TaskPromptDefaults.BUILTIN_MNN_SUFFIX;
 
     static final String CLASS_IMPORTANT = "important";
     static final String CLASS_NORMAL = "normal";
@@ -43,9 +44,14 @@ final class Classifier {
                 remote.add(i);
         }
         if (!remote.isEmpty()) {
-            String prompt = buildUserPrompt(select(titles, remote), select(messages, remote),
-                    select(packages, remote), select(channels, remote), prompts, true);
-            String raw = route.generator(temperature).generate("", prompt,
+            String prompt;
+            try {
+                prompt = buildUserPrompt(select(titles, remote), select(messages, remote),
+                        select(packages, remote), select(channels, remote), prompts, Target.ONLINE);
+            } catch (IllegalArgumentException invalidOnlineTemplate) {
+                prompt = null; // Let the local model handle the missing rows without a network call.
+            }
+            String raw = prompt == null ? null : route.generator(temperature).generate("", prompt,
                     Math.min(BASE_OUTPUT_TOKENS + TOKENS_PER_ITEM * remote.size(), MAX_OUTPUT_TOKENS));
             String[][] predictions = new String[remote.size()][2];
             parseJson(raw, predictions, true);
@@ -98,7 +104,7 @@ final class Classifier {
         try {
             int maxTokens = Math.min(BASE_OUTPUT_TOKENS + TOKENS_PER_ITEM * n, MAX_OUTPUT_TOKENS);
             raw = engine.generateJsonItems("",
-                    buildUserPrompt(titles, messages, packages, channels, prompts, mimo),
+                    buildUserPrompt(titles, messages, packages, channels, prompts, Target.local(mimo)),
                     maxTokens,
                     n);
         } catch (Throwable t) {
@@ -109,14 +115,8 @@ final class Classifier {
         return result;
     }
 
-    /** Legacy MNN-format helper; direct contract calls use the default snapshot unless scoped. */
     private static String buildUserPrompt(List<String> titles, List<String> messages,
-            List<String> packages, List<String> channels) {
-        return buildUserPrompt(titles, messages, packages, channels, LivePrompts.current(), false);
-    }
-
-    private static String buildUserPrompt(List<String> titles, List<String> messages,
-            List<String> packages, List<String> channels, LivePrompts.Snapshot prompts, boolean mimo) {
+            List<String> packages, List<String> channels, LivePrompts.Snapshot prompts, Target target) {
         int n = messages.size();
         String count = Integer.toString(n);
         StringBuilder items = new StringBuilder();
@@ -127,9 +127,8 @@ final class Classifier {
                     .append("标题:").append(safe(titles.get(i))).append('\n')
                     .append("内容:").append(LlmEngine.clip(safe(messages.get(i)), TEXT_CLIP)).append('\n');
         }
-        String task = prompts.render(TaskPromptDefaults.CLASSIFY_BATCH,
+        return target.message(prompts, TaskPromptDefaults.CLASSIFY_BATCH,
                 "count", count, "items", items.toString());
-        return mimo ? task : task + NO_THINK;
     }
 
     static void parseJson(String raw, String[][] result) {

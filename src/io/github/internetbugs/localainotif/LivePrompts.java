@@ -18,29 +18,49 @@ final class LivePrompts {
     static final int MAX_TOTAL = 48 * 1024; // keeps a list reply far below the Binder limit
     private static final ThreadLocal<Snapshot> REQUEST = new ThreadLocal<>();
 
+    enum Profile {
+        LOCAL("local"), ONLINE("online");
+
+        final String wire;
+        Profile(String wire) { this.wire = wire; }
+
+        static Profile parse(String wire) {
+            // A legacy editor omitted this field; unknown names must not write either profile.
+            if (wire == null || LOCAL.wire.equals(wire)) return LOCAL;
+            if (ONLINE.wire.equals(wire)) return ONLINE;
+            throw new IllegalArgumentException("未知的提示词分组");
+        }
+    }
+
     static final class Entry {
-        final String id, group, title, hint, builtin;
+        final String id, group, title, hint;
+        private final String local, online;
         final List<String> slots;
-        Entry(String id, String group, String title, String hint, String builtin, String... requiredSlots) {
+        Entry(String id, String group, String title, String hint, String local, String online, String... requiredSlots) {
             this.id = Objects.requireNonNull(id); this.group = Objects.requireNonNull(group);
             this.title = Objects.requireNonNull(title); this.hint = Objects.requireNonNull(hint);
-            this.builtin = Objects.requireNonNull(builtin);
+            this.local = Objects.requireNonNull(local);
+            this.online = Objects.requireNonNull(online);
             this.slots = List.copyOf(Arrays.asList(requiredSlots));
             if (this.slots.size() != new HashSet<>(this.slots).size()) throw new IllegalArgumentException("重复的参数声明");
+        }
+
+        String builtin(Profile profile) {
+            return switch (profile) { case LOCAL -> local; case ONLINE -> online; };
         }
     }
     private static final class Catalog {
         static final Map<String, Entry> BY_ID = build();
-        static final Snapshot DEFAULT = new Snapshot(0L, Map.of());
+        static final Snapshot DEFAULT = new Snapshot(new Templates(Profile.LOCAL, 0L, Map.of()),
+                new Templates(Profile.ONLINE, 0L, Map.of()));
         static Map<String, Entry> build() {
             ArrayList<Entry> entries = new ArrayList<>();
-            // One catalog for every backend. Transport framing (MNN's marker, MiMo's single-message
-            // envelope) lives in code and is deliberately not editable per backend.
+            // Only task IDs and slots are shared. Transport framing is not editable.
             TaskPromptDefaults.addTo(entries);
             LinkedHashMap<String, Entry> byId = new LinkedHashMap<>();
             for (Entry e : entries) {
                 if (byId.put(e.id, e) != null) throw new IllegalStateException("重复的提示词 ID: " + e.id);
-                checkSlots(e,e.builtin);
+                for (Profile profile : Profile.values()) checkSlots(e, e.builtin(profile));
             }
             return Collections.unmodifiableMap(byId);
         }
@@ -59,16 +79,38 @@ final class LivePrompts {
         try { return work.get(); }
         finally { if (prev == null) REQUEST.remove(); else REQUEST.set(prev); }
     }
+    /** A request pins both profiles. Only the combined revision crosses the scheduler boundary. */
     static final class Snapshot {
+        final Templates local, online;
+        final long revision;
+
+        Snapshot(Templates local, Templates online) {
+            if (local.profile != Profile.LOCAL || online.profile != Profile.ONLINE)
+                throw new IllegalArgumentException("提示词分组不匹配");
+            this.local = local;
+            this.online = online;
+            this.revision = local.revision + online.revision;
+        }
+
+        Templates forProfile(Profile profile) {
+            return switch (profile) { case LOCAL -> local; case ONLINE -> online; };
+        }
+    }
+
+    /** A renderer for exactly one destination, with its own editor version. */
+    static final class Templates {
+        static final long MAX_REVISION = Long.MAX_VALUE / 2; // two counters fit in a single long
+        final Profile profile;
         final long revision;
         final Map<String,String> overrides;
-        Snapshot(long revision, Map<String,String> values) {
-            if (revision < 0) throw new IllegalArgumentException("版本无效");
+        Templates(Profile profile, long revision, Map<String,String> values) {
+            if (revision < 0 || revision > MAX_REVISION) throw new IllegalArgumentException("版本无效");
+            this.profile = Objects.requireNonNull(profile);
             this.revision = revision;
             this.overrides = Map.copyOf(values);
         }
         boolean custom(String id) { return overrides.containsKey(id); }
-        String text(String id) { String v = overrides.get(id); return v == null ? entry(id).builtin : v; }
+        String text(String id) { return overrides.getOrDefault(id, entry(id).builtin(profile)); }
         String render(String id, String... args) {
             Entry e = entry(id);
             if ((args.length & 1) != 0) throw new IllegalArgumentException("模板参数必须成对");

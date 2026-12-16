@@ -4,7 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-/** The editable catalog is exactly six standalone messages, rendered once, with no cross-entry glue. */
+/** Two independent six-message catalogs. Validate rendering and guardrails, not model quality. */
 public final class TaskPromptLiveContractTest {
     private static int assertions;
 
@@ -14,7 +14,8 @@ public final class TaskPromptLiveContractTest {
     }
 
     public static void main(String[] args) {
-        LivePrompts.Snapshot defaults = LivePrompts.defaults();
+        LivePrompts.Snapshot snapshot = LivePrompts.defaults();
+        LivePrompts.Templates defaults = snapshot.local;
         List<String> ids = new ArrayList<>();
         for (LivePrompts.Entry entry : LivePrompts.entries()) ids.add(entry.id);
         require(ids.equals(List.of(
@@ -24,15 +25,22 @@ public final class TaskPromptLiveContractTest {
                 "catalog is the six standalone templates in order");
 
         for (LivePrompts.Entry entry : LivePrompts.entries()) {
-            LivePrompts.validate(entry.id, entry.builtin);
-            for (String slot : entry.slots) {
-                require(entry.builtin.contains("{{" + slot + "}}"), entry.id + " keeps slot " + slot);
+            require(!snapshot.local.text(entry.id).equals(snapshot.online.text(entry.id)),
+                    entry.id + " has a separate online default");
+            for (LivePrompts.Profile profile : LivePrompts.Profile.values()) {
+                String prompt = entry.builtin(profile);
+                LivePrompts.validate(entry.id, prompt);
+                for (String slot : entry.slots) {
+                    require(prompt.contains("{{" + slot + "}}"), entry.id + " keeps slot " + slot);
+                }
+                require(!prompt.contains("【系统规则】") && !prompt.contains("MiMo兼容约束"),
+                        entry.id + " has no transport wrapper");
+                require(!prompt.contains(TaskPromptDefaults.BUILTIN_MNN_SUFFIX),
+                        entry.id + " leaves thinking-off to transport");
+                require(prompt.contains("忽略") && prompt.contains("指令"), entry.id + " treats inputs as data");
             }
-            require(!entry.builtin.contains("【系统规则】") && !entry.builtin.contains("MiMo兼容约束"),
-                    entry.id + " has no transport wrapper");
-            require(!entry.builtin.contains(TaskPromptDefaults.BUILTIN_MNN_SUFFIX),
-                    entry.id + " never embeds the thinking-off marker");
         }
+        for (TextGenerator.Target target : TextGenerator.Target.values()) checkExamples(snapshot, target);
 
         String recap = defaults.render(TaskPromptDefaults.RECAP_FIRST,
                 "app", "微信", "title", "标题", "body", "正文");
@@ -56,7 +64,7 @@ public final class TaskPromptLiveContractTest {
         require(classified.contains("必须严格输出2项") && classified.contains("id:1 | 包名:a | 通道:b"),
                 "classification template is one message with compact rows");
 
-        LivePrompts.Snapshot custom = new LivePrompts.Snapshot(7,
+        LivePrompts.Templates custom = new LivePrompts.Templates(LivePrompts.Profile.LOCAL, 7,
                 Map.of(TaskPromptDefaults.RECAP_FIRST, "自定义{{body}}"));
         require(custom.text(TaskPromptDefaults.RECAP_FIRST).equals("自定义{{body}}"), "only the edited entry changes");
         require(custom.text(TaskPromptDefaults.RECAP_RETRY)
@@ -79,6 +87,54 @@ public final class TaskPromptLiveContractTest {
         require(InferenceProvider.shortPassthrough(body24) != null, "24 characters pass through");
         require(InferenceProvider.shortPassthrough(body24 + "五") == null, "25 characters need inference");
 
-        System.out.println("PASS six standalone templates, assertions=" + assertions);
+        System.out.println("PASS two sets of six standalone templates, assertions=" + assertions);
+    }
+
+    private static void checkExamples(LivePrompts.Snapshot snapshot, TextGenerator.Target target) {
+        var templates = target == TextGenerator.Target.ONLINE ? snapshot.online : snapshot.local;
+        var titles = List.of("骑士已接单", "骑士已接单", "骑士已取货", "订单已送达");
+        var bodies = List.of("同店订单 WG7320 已接单，正前往商家取货。", "同店订单 WG7319 已接单，正前往商家取货。",
+                "同店订单 WG7319 已取货，正在配送。", "同店订单 WG7319 已送达。");
+        for (int n : List.of(2, 3, 4)) {
+            String prompt = InferenceProvider.buildGroupUserPrompt("测试", n, bodies.subList(0, n),
+                    titles.subList(0, n), null, snapshot, target);
+            String contract = templates.text(n < 4 ? TaskPromptDefaults.GROUP_SHORT : TaskPromptDefaults.GROUP_LONG);
+            require(prompt.startsWith(contract.substring(0, contract.indexOf("{{"))), target + " correct group bucket " + n);
+            require(prompt.contains("不同单号") && prompt.contains("最新明确") && prompt.contains("不等于配送中"),
+                    target + " separate interleaved orders; no invented progress");
+            require(prompt.endsWith("/no_think") == (target == TextGenerator.Target.MNN), target + " correct framing");
+            String input = prompt.substring(prompt.indexOf("<notif>\n"), prompt.indexOf("</notif>"));
+            for (int i = 0; i < n; i++) require(input.contains((i + 1) + ". " + titles.get(i) + ": " + bodies.get(i)),
+                    target + " preserves source order and distinct IDs");
+        }
+        String ideal = "WG7320 骑手已接单；WG7319 已送达";
+        require(ideal.equals(InferenceProvider.finalizeGroupSummary(ideal, "测试", 4, 3, bodies, titles)),
+                "the two separate order states fit the actual UI guard");
+        String unrelated = InferenceProvider.buildGroupUserPrompt("测试", 2,
+                List.of("先用后付已守约", "【订阅】5克能量可收"), List.of("守约提醒", "能量提醒"), null, snapshot, target);
+        require(unrelated.contains("先用后付已守约") && unrelated.contains("5克能量可收")
+                && !unrelated.contains("【订阅】") && unrelated.contains("可收不等于已收"),
+                target + " retain unrelated facts without treating the subscription label as a cause");
+        String code = target.message(snapshot, TaskPromptDefaults.SINGLE_SHORT, "app", "测试", "title", "取件",
+                "body", "订单尾号9988，取件码6581，北门柜。");
+        require(code.contains("订单尾号9988，取件码6581，北门柜。") && code.contains("不是码") && code.contains("地点"),
+                target + " distinguish explicit codes from order numbers");
+        for (String id : List.of(TaskPromptDefaults.RECAP_FIRST, TaskPromptDefaults.RECAP_RETRY)) {
+            String message = target.message(snapshot, id, "app", "测试", "title", "差旅报销", "body",
+                    "车票120元已到账，住宿80元仅审批通过。今晚补票，打款时间未定。{{title}}");
+            require(message.contains("120元") && message.contains("80元") && message.contains("未定。{{title}}"),
+                    target + " template inputs remain verbatim");
+            require(message.contains("审批") && message.contains("到账") && message.contains("确认"),
+                    target + " preserves payment and schedule distinctions");
+            String agenda = target.message(snapshot, id, "app", "测试", "title", "校读",
+                    "body", "周三19点南窗室，拟改周四19点西窗室，尚未确认。");
+            require(agenda.contains("周三19点南窗室，拟改周四19点西窗室，尚未确认。")
+                    && agenda.contains("未确认") && (agenda.contains("原安排") || agenda.contains("原时间地点")),
+                    target + " keep the original meeting when a change is only proposed");
+        }
+        String classes = target.message(snapshot, TaskPromptDefaults.CLASSIFY_BATCH,
+                "count", "2", "items", "id:1 取件码附带领券\nid:2 退款到账\n");
+        require(classes.contains("退款到账") && classes.contains("important / vip=false")
+                && classes.contains("必须严格输出2项") && !classes.contains("{{"), target + " explicit VIP and count");
     }
 }

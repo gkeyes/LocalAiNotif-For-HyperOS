@@ -389,7 +389,7 @@ public final class AboutActivity extends Activity {
         content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "调试", 20));
         LinearLayout debugCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
         HyperSettingsUi.NavRowParts prompts = HyperSettingsUi.createNavRow(this, mPalette,
-                "提示词调试", "查看和编辑模块生成新请求时使用的提示词。", null, false, true, true);
+                "提示词设置", "分别查看和编辑本地模型与在线 API 的提示词。", null, false, true, true);
         prompts.row.setOnClickListener(v -> PromptEditorPage.open(this, ""));
         debugCard.addView(prompts.row);
         content.addView(debugCard);

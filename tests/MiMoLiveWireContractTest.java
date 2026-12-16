@@ -26,9 +26,10 @@ public final class MiMoLiveWireContractTest {
         require(first.startsWith(MiMoProtocol.LIVE_ROW_PREFIX), "live rows keep their private prefix");
 
         for (LivePrompts.Entry entry : LivePrompts.entries()) {
-            require(!entry.builtin.contains("【系统规则】") && !entry.builtin.contains("MiMo兼容约束"),
+            String builtin = entry.builtin(LivePrompts.Profile.LOCAL);
+            require(!builtin.contains("【系统规则】") && !builtin.contains("MiMo兼容约束"),
                     entry.id + " has no legacy wrapper");
-            require(!entry.builtin.contains("/no_think"), entry.id + " leaves thinking-off to transport");
+            require(!builtin.contains("/no_think"), entry.id + " leaves thinking-off to transport");
         }
 
         System.out.println("MiMoLiveWireContractTest OK assertions=" + assertions);
