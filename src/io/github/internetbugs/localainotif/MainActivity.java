@@ -57,6 +57,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
     private HyperSettingsUi.SwitchRowParts mReduceSoundsRow;
     private HyperSettingsUi.SwitchRowParts mReduceVolumeRow;
     private HyperSettingsUi.NavRowParts mReduceTileRow;
+    private HyperSettingsUi.NavRowParts mOnlineApiRow;
     private HyperSettingsUi.NavRowParts mMnnBackendRow;
     private HyperSettingsUi.NavRowParts mModelRow;
     private HyperSettingsUi.NavRowParts mBackendRow;
@@ -502,7 +503,15 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         reduceCard.addView(mReduceTileRow.row);
         content.addView(reduceCard);
 
-        // 4. Section: system model for MiMo-only builds; selectable local backend otherwise.
+        content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "在线推理", 20));
+        LinearLayout onlineCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
+        mOnlineApiRow = HyperSettingsUi.createNavRow(this, mPalette, "在线 API",
+                "配置自选服务与敏感通知保护。", "读取中", true, true, true);
+        mOnlineApiRow.row.setOnClickListener(v -> startActivity(new Intent(this, OnlineApiActivity.class)));
+        onlineCard.addView(mOnlineApiRow.row);
+        content.addView(onlineCard);
+
+        // System model for MiMo-only builds; selectable local backend otherwise.
         content.addView(HyperSettingsUi.createSmallTitle(
                 this, mPalette, Config.MIMO_ONLY ? "系统模型" : "本地模型", 20));
         LinearLayout modelCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
@@ -510,8 +519,8 @@ public final class MainActivity extends Activity implements ModelDownloadManager
             mBackendRow = HyperSettingsUi.createNavRow(
                     this,
                     mPalette,
-                    "推理后端",
-                    "每次请求都使用所选的本地模型。",
+                    "本地推理后端",
+                    "用于仅本地处理，以及在线请求失败后的回退。",
                     inferenceBackendLabel(mInferenceBackend),
                     false,
                     true,
@@ -605,7 +614,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         content.addView(HyperSettingsUi.createFooter(
                 this,
                 mPalette,
-                "请在 LSPosed 中启用本模块并重启设备。所有通知识别与摘要均在本地完成，不上传任何数据。"));
+                "请在 LSPosed 中启用本模块并重启设备。默认在本地识别与摘要；启用在线 API 后，符合条件的通知会发送至你配置的服务。"));
 
         applySummaryDependentAlpha(initialSummary);
         setInferenceBackendVisual(mInferenceBackend);
@@ -781,11 +790,15 @@ public final class MainActivity extends Activity implements ModelDownloadManager
 
     private void renderReduceSubtitle() {
         if (mReduceRow == null) return;
-        boolean modelReady = mLastConfig != null && mLastConfig.getBoolean(Config.KEY_MODEL_READY);
-        if (!modelReady) {
+        if (mLastConfig == null) {
+            mReduceRow.summary.setText("开启系统勿扰，推理可用时由 AI 放行重要通知。");
+        } else if (mLastConfig.getBoolean(OnlineApi.AVAILABLE)) {
+            mReduceRow.summary.setText("开启系统勿扰，按在线 API 设置由 AI 判断是否放行重要通知。");
+        } else if (!mLastConfig.getBoolean(Config.KEY_MODEL_READY)
+                && !mLastConfig.getBoolean(MiMoProtocol.KEY_CAN_ENQUEUE)) {
             mReduceRow.summary.setText(Config.isMimoBackend(mInferenceBackend)
                     ? "使用系统勿扰规则。系统 MiMo 就绪后可智能放行重要通知。"
-                    : "使用系统勿扰规则。下载模型后可智能放行重要通知。");
+                    : "使用系统勿扰规则。下载本地模型或启用在线 API 后可智能放行重要通知。");
         } else {
             mReduceRow.summary.setText("开启系统勿扰，由 AI 放行重要通知。");
         }
@@ -1118,6 +1131,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                     applyConfigBundle(result, animate);
                 } else {
                     renderModelEntry();
+                    if (mLastConfig == null) renderOnlineApiEntry();
                 }
             });
         });
@@ -1338,6 +1352,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         }
         applyVisualRows(config);
         renderSummaryAdvancedSubtitle(config);
+        renderOnlineApiEntry();
         renderModelEntry();
     }
 
@@ -1408,6 +1423,19 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         }
         mSummaryAdvancedRow.summary.setText(sb.toString());
         mSummaryAdvancedRow.summary.setVisibility(View.VISIBLE);
+    }
+
+    private void renderOnlineApiEntry() {
+        if (mOnlineApiRow == null) return;
+        boolean known = mLastConfig != null && mLastConfig.containsKey(OnlineApi.ENABLED);
+        boolean enabled = known && mLastConfig.getBoolean(OnlineApi.ENABLED);
+        boolean available = enabled && mLastConfig.getBoolean(OnlineApi.AVAILABLE);
+        mOnlineApiRow.value.setText(!known ? "未读取" : available ? "已启用" : enabled ? "不可用" : "已关闭");
+        mOnlineApiRow.statusDot.setColor(available ? mPalette.statusReady
+                : enabled ? mPalette.statusWarn : mPalette.textTertiary);
+        mOnlineApiRow.summary.setText(available ? "在线优先，失败时使用" + (Config.isMimoBackend(mInferenceBackend)
+                ? "系统 MiMo。" : " MNN 本地模型。")
+                : enabled ? "暂不能尝试在线推理，请检查配置。" : "配置自选服务与敏感通知保护。");
     }
 
     private void renderModelEntry() {
@@ -1487,7 +1515,9 @@ public final class MainActivity extends Activity implements ModelDownloadManager
             mModelRow.statusDot.setColor(mPalette.statusWarn);
             mModelRow.value.setTextColor(mPalette.accent);
             mModelRow.value.setText("去下载");
-            mModelRow.summary.setText("未下载模型，下载后启用端侧 AI 识别与摘要。");
+            mModelRow.summary.setText(mLastConfig != null && mLastConfig.getBoolean(OnlineApi.AVAILABLE)
+                    ? "未下载本地模型；符合条件的通知仍可尝试在线推理。"
+                    : "未下载本地模型；下载后可使用端侧 AI 识别与摘要。");
         }
     }
 

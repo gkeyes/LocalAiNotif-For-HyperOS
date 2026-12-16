@@ -37,6 +37,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
 /**
  * Module-app-side inference endpoint (design §2). Runs in its own process
@@ -45,7 +47,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   reset_engine    -> drop the MNN engine so it reloads (after a model push)
  *   classify        -> Pass1 batch classification (status/localai_class_list/localai_vip_list)
  *
- * Engine: MNN-LLM via {@link LlmEngine}.
+ * Optional online generation precedes the selected local MNN/MiMo engine.
  * Both summaries and classification require a valid model result; no extractive fallback.
  */
 public final class InferenceProvider extends ContentProvider {
@@ -178,6 +180,7 @@ public final class InferenceProvider extends ContentProvider {
     private long mRetryBrokerAfterMs;  // guarded by this; no timer when initialization fails
     private final Object mVisualLock = new Object();
     private volatile PromptRepository mPromptRepository;
+    private volatile OnlineApi mOnline;
     private final Object mMiMoWakeLock = new Object();
     private boolean mMiMoWakeBound;
     private long mMiMoWakeEpoch;
@@ -227,12 +230,39 @@ public final class InferenceProvider extends ContentProvider {
         catch (java.io.IOException | IllegalStateException | SecurityException unavailable) { return LivePrompts.defaults(); }
     }
 
-    private Bundle runWithPrompts(java.util.function.Supplier<Bundle> operation) {
+    private OnlineApi online() {
+        OnlineApi result = mOnline;
+        if (result != null) return result;
+        synchronized (this) {
+            try {
+                if (mOnline == null) {
+                    File dir = getContext().getNoBackupFilesDir();
+                    if (dir != null) mOnline = new OnlineApi(new OnlineStore(dir.toPath(), new OnlineSecrets()));
+                }
+                return mOnline;
+            } catch (java.io.IOException | RuntimeException unavailable) {
+                return null; // Storage not unlocked or unreadable: local only, never guess consent.
+            }
+        }
+    }
+
+    private Bundle runWithPrompts(String method, Bundle input) {
         LivePrompts.Snapshot s = notificationPrompts();
+        // Debug shell is allowed to exercise local inference, not the user's paid API.
+        OnlineApi api = Binder.getCallingUid() == Process.SHELL_UID ? null : online();
+        boolean classification = METHOD_CLASSIFY.equals(method);
+        OnlineRouter.Session route = api == null ? null : api.begin(input, classification);
         Bundle result;
-        try { result = LivePrompts.with(s, operation); }
+        try {
+            result = LivePrompts.with(s, () -> classification ? classify(input, route)
+                    : NotificationRecap.METHOD.equals(method) ? summarizeRecap(input, route)
+                    : summarize(input, METHOD_SUMMARIZE_GROUP.equals(method), route));
+        }
         catch (IllegalArgumentException invalidTemplate) { result = error("invalid rendered prompt"); }
-        if (result != null) result.putLong(Config.KEY_PROMPT_LIVE_REVISION,s.revision);
+        if (result != null) {
+            result.putLong(Config.KEY_PROMPT_LIVE_REVISION, s.revision);
+            result.putLong(OnlineApi.REVISION, route == null ? 0L : route.receipt());
+        }
         return result;
     }
 
@@ -304,6 +334,20 @@ public final class InferenceProvider extends ContentProvider {
     @Override
     public Bundle call(String method, String arg, Bundle extras) {
         int caller = Binder.getCallingUid();
+        if (OnlineApi.GET.equals(method) || OnlineApi.SET.equals(method) || OnlineApi.TEST.equals(method)) {
+            requireModuleCaller("Only the module can manage online settings");
+            OnlineApi api = online();
+            if (api == null) return error("在线配置暂不可用，请解锁设备后重试");
+            Bundle reply = api.call(method, extras, this::notifyPromptVersionChanged);
+            if (!OnlineApi.TEST.equals(method) && STATUS_OK.equals(reply.getString(OUT_STATUS))) {
+                String local = readInferenceBackend();
+                reply.putString(Config.KEY_INFERENCE_BACKEND, local);
+                reply.putBoolean(OnlineApi.LOCAL_AVAILABLE, Config.INFERENCE_BACKEND_MIMO.equals(local)
+                        ? canUseMiMoLocally()
+                        : ModelCatalog.isModelDirValid(new File(readConfiguredModelPath())));
+            }
+            return reply;
+        }
         if (PromptEditorRpc.handles(method)) {
             // Even the read returns the user's private template text; never grant it to config readers.
             requireModuleCaller("Only the module can edit or inspect prompts");
@@ -360,16 +404,12 @@ public final class InferenceProvider extends ContentProvider {
             case Config.METHOD_SET_MODEL_PATH:
                 return setModelPath(extras);
             case NotificationRecap.METHOD:
-                if (!canRunInference(caller)) throw new SecurityException("Caller cannot request inference");
-                startInferenceRuntime(false);
-                return runWithPrompts(() -> summarizeRecap(extras));
             case METHOD_SUMMARIZE:
             case METHOD_SUMMARIZE_GROUP:
             case METHOD_CLASSIFY:
                 if (!canRunInference(caller)) throw new SecurityException("Caller cannot request inference");
                 startInferenceRuntime(false);
-                return runWithPrompts(() -> METHOD_CLASSIFY.equals(method) ? classify(extras)
-                        : summarize(extras, METHOD_SUMMARIZE_GROUP.equals(method)));
+                return runWithPrompts(method, extras);
             case METHOD_RESET_ENGINE:
                 return resetEngine(extras);
             default:
@@ -490,6 +530,8 @@ public final class InferenceProvider extends ContentProvider {
         out.putBoolean(Config.KEY_REDUCE_NORMAL_SOUNDS, prefs.getBoolean(Config.KEY_REDUCE_NORMAL_SOUNDS, false));
         out.putString(Config.KEY_INFERENCE_BACKEND, backend);
         out.putLong(Config.KEY_PROMPT_LIVE_REVISION,notificationPrompts().revision);
+        OnlineApi api = online();
+        if (api != null) api.project(out);
         out.putBoolean(Config.KEY_REDUCE_VOLUME_SHORTCUT, prefs.getBoolean(
                 Config.KEY_REDUCE_VOLUME_SHORTCUT, Config.DEFAULT_REDUCE_VOLUME_SHORTCUT));
         out.putString(Config.KEY_MODEL_PATH, modelPath);
@@ -1205,8 +1247,9 @@ public final class InferenceProvider extends ContentProvider {
 
     private static String requestBase(Bundle input) {
         String supplied = input == null ? null : input.getString(MiMoProtocol.KEY_CLIENT_REQUEST_ID);
-        if (MiMoProtocol.validClientId(supplied)) return supplied;
-        return UUID.randomUUID().toString();
+        String base = MiMoProtocol.validClientId(supplied) ? supplied : UUID.randomUUID().toString();
+        long revision = input == null ? 0 : input.getLong(OnlineApi.REVISION, 0);
+        return revision > 0 ? base + "-a" + Long.toString(revision, 36) : base;
     }
 
     private void reconfigureMiMo(boolean enabled) {
@@ -1230,6 +1273,11 @@ public final class InferenceProvider extends ContentProvider {
     private static ComponentName miMoService() {
         return new ComponentName(MiMoProtocol.AI_SERVICE_PACKAGE,
                 "com.xiaomi.aiservice.llmmanager.LLMManagerService");
+    }
+
+    private boolean canUseMiMoLocally() {
+        MiMoBroker broker = mMiMoBroker;
+        return (broker != null && broker.isWorkerReady()) || hasMiMoHost(getContext());
     }
 
     private static boolean hasMiMoHost(Context context) {
@@ -1278,7 +1326,11 @@ public final class InferenceProvider extends ContentProvider {
 
     private TextGenerator generatorFor(String backend, String requestId, double temperature,
             GenerationBudget budget, LivePrompts.Snapshot prompts) {
+        if (budget.remainingMs() <= 0) return null;
         if (Config.INFERENCE_BACKEND_MIMO.equals(backend)) {
+            // Online-only eligibility can now reach this point on a ROM with no MiMo host.
+            // Never spend the entire IPC budget waiting on a queue nobody can consume.
+            if (budget.onlineEnabled && !canUseMiMoLocally()) return null;
             MiMoBroker broker = getOrCreateMiMoBroker();
             if (broker == null) {
                 budget.retryNeeded = true;
@@ -1310,10 +1362,11 @@ public final class InferenceProvider extends ContentProvider {
                 return "";
             };
         }
-        return ensureEngineForInference();
+        TextGenerator local = ensureEngineForInference();
+        return budget.remainingMs() <= 0 ? null : local;
     }
 
-    private Bundle summarizeRecap(Bundle input) {
+    private Bundle summarizeRecap(Bundle input, OnlineRouter.Session route) {
         if (input == null) return error("no input");
         String rawBody = input.getString(NotificationRecap.BODY, "");
         SharedPreferences prefs = getContext().getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE);
@@ -1336,9 +1389,13 @@ public final class InferenceProvider extends ContentProvider {
         String backend = readInferenceBackend();
         boolean mimo = Config.INFERENCE_BACKEND_MIMO.equals(backend);
         String base = requestBase(input);
-        GenerationBudget budget = new GenerationBudget();
+        GenerationBudget budget = new GenerationBudget(route);
         beginInference();
         try {
+            if (route != null && route.eligible(0, app, title, rawBody)) {
+                String online = onlineRecap(route, prompts, app, title, body);
+                if (online != null) return recapOk(online);
+            }
             Bundle restarting = restartingIfWedged("recap_entry");
             if (restarting != null) return restarting;
             TextGenerator firstGenerator = generatorFor(
@@ -1383,12 +1440,28 @@ public final class InferenceProvider extends ContentProvider {
         return out;
     }
 
+    /** Retry online only for an otherwise valid answer that needs compression. */
+    static String onlineRecap(OnlineRouter.Session route, LivePrompts.Snapshot prompts,
+            String app, String title, String body) {
+        String raw = generateRecap(route.generator(MIMO_RECAP_TEMPERATURE), false, prompts, true, app, title, body);
+        String candidate = finalizeRecap(raw, title, body, true);
+        if (!candidate.isEmpty() && (displayUnits(candidate) > RECAP_FIRST_MAX_UNITS
+                || displayUnits(candidate) >= displayUnits(body))) {
+            String shorter = generateRecap(route.generator(MIMO_RECAP_RETRY_TEMPERATURE), true, prompts,
+                    true, app, title, body);
+            candidate = finalizeRecap(shorter, title, body, true);
+            if (displayUnits(candidate) > RECAP_RETRY_MAX_UNITS || displayUnits(candidate) >= displayUnits(body))
+                candidate = "";
+        }
+        return route.accepted(!candidate.isBlank()) ? candidate : null;
+    }
+
     static String generateRecap(TextGenerator generator, boolean retry, LivePrompts.Snapshot prompts,
-            boolean mimo, String app, String title, String body) {
+            boolean plain, String app, String title, String body) {
         String template = retry ? TaskPromptDefaults.RECAP_RETRY : TaskPromptDefaults.RECAP_FIRST;
         String text = prompts.render(template, "app", untag(safe(app)), "title", untag(safe(title)),
                 "body", untag(safe(body)));
-        return generator.generate("", wireUser(text, mimo), retry ? 64 : 72);
+        return generator.generate("", wireUser(text, plain), retry ? 64 : 72);
     }
 
     static String finalizeRecap(String raw, String title, String body, boolean retry) {
@@ -1420,7 +1493,18 @@ public final class InferenceProvider extends ContentProvider {
         return finalizeRecap(candidate, title, body, true);
     }
 
-    private Bundle summarize(Bundle input, boolean withGroup) {
+    /** The function includes final task validation. Never even load the local generator on remote success. */
+    static String routedSummary(OnlineRouter.Session online, double temperature,
+            Supplier<TextGenerator> local, boolean mimo, BiFunction<TextGenerator, Boolean, String> generate) {
+        if (online != null) {
+            String remote = generate.apply(online.generator(temperature), true);
+            if (online.accepted(remote != null && !remote.isBlank())) return remote;
+        }
+        TextGenerator generator = local.get();
+        return generator == null ? null : generate.apply(generator, mimo);
+    }
+
+    private Bundle summarize(Bundle input, boolean withGroup, OnlineRouter.Session route) {
         if (input == null) return error("no input");
         List<String> messages = input.getStringArrayList(IN_MESSAGES);
         List<String> titles = input.getStringArrayList(IN_TITLES);
@@ -1431,7 +1515,7 @@ public final class InferenceProvider extends ContentProvider {
         String backend = readInferenceBackend();
         boolean mimo = Config.INFERENCE_BACKEND_MIMO.equals(backend);
         String base = requestBase(input);
-        GenerationBudget budget = new GenerationBudget();
+        GenerationBudget budget = new GenerationBudget(route);
         beginInference();
         try {
             Bundle restarting = restartingIfWedged("summarize_entry");
@@ -1452,14 +1536,15 @@ public final class InferenceProvider extends ContentProvider {
                         continue;
                     }
                     String generated = null;
-                    TextGenerator generator = generatorFor(backend,
-                            base + "-summary-" + i, MIMO_SINGLE_TEMPERATURE, budget, prompts);
-                    if (generator != null) {
-                        try {
-                            generated = generateSingle(generator, app, titles.get(i), cleaned, prompts, mimo);
-                        } catch (Throwable t) {
-                            DiagnosticLog.e(TAG, "Single summary generation failed");
-                        }
+                    String request = base + "-summary-" + i;
+                    String title = titles.get(i);
+                    boolean eligible = route != null && route.eligible(i, app, title, messages.get(i));
+                    try {
+                        generated = routedSummary(eligible ? route : null, MIMO_SINGLE_TEMPERATURE,
+                                () -> generatorFor(backend, request, MIMO_SINGLE_TEMPERATURE, budget, prompts), mimo,
+                                (generator, plain) -> generateSingle(generator, app, title, cleaned, prompts, plain));
+                    } catch (Throwable t) {
+                        DiagnosticLog.e(TAG, "Single summary generation failed");
                     }
                     if (budget.retryNeeded) return retryReply();
                     restarting = restartingIfWedged("summarize_single");
@@ -1474,15 +1559,14 @@ public final class InferenceProvider extends ContentProvider {
                 int total = Math.max(messages.size(), input.getInt(IN_TOTAL_COUNT, 0));
                 int distinctTitles = input.getInt(IN_DISTINCT_TITLES, -1);
                 String generatedGroup = null;
-                TextGenerator generator = generatorFor(
-                        backend, base + "-group", MIMO_SUMMARY_TEMPERATURE, budget, prompts);
-                if (generator != null) {
-                    try {
-                        generatedGroup = generateGroup(
-                                generator, app, total, distinctTitles, messages, titles, prompts, mimo);
-                    } catch (Throwable t) {
-                        DiagnosticLog.e(TAG, "Group summary generation failed");
-                    }
+                boolean eligible = route != null && route.group(app, titles, messages);
+                try {
+                    generatedGroup = routedSummary(eligible ? route : null, MIMO_SUMMARY_TEMPERATURE,
+                            () -> generatorFor(backend, base + "-group", MIMO_SUMMARY_TEMPERATURE, budget, prompts),
+                            mimo, (generator, plain) -> generateGroup(generator, app, total, distinctTitles,
+                                    messages, titles, prompts, plain));
+                } catch (Throwable t) {
+                    DiagnosticLog.e(TAG, "Group summary generation failed");
                 }
                 if (budget.retryNeeded) return retryReply();
                 restarting = restartingIfWedged("summarize_group");
@@ -1497,7 +1581,7 @@ public final class InferenceProvider extends ContentProvider {
     }
 
     /** Pass1 批量分类。缺失或无效的模型输出通过逐项错误码表示。 */
-    private Bundle classify(Bundle input) {
+    private Bundle classify(Bundle input, OnlineRouter.Session route) {
         if (input == null) return error("no input");
         List<String> messages = input.getStringArrayList(IN_MESSAGES);
         List<String> titles = input.getStringArrayList(IN_TITLES);
@@ -1506,13 +1590,14 @@ public final class InferenceProvider extends ContentProvider {
         if (messages == null || messages.isEmpty()) return error("no messages");
         if (titles == null || titles.size() != messages.size()) return error("titles mismatch");
         if (packages == null || packages.size() != messages.size()) return error("packages mismatch");
+        if (channels != null && channels.size() != messages.size()) return error("channels mismatch");
 
         int n = messages.size();
         LivePrompts.Snapshot prompts = LivePrompts.current();
         String backend = readInferenceBackend();
         boolean mimo = Config.INFERENCE_BACKEND_MIMO.equals(backend);
         String base = requestBase(input);
-        GenerationBudget budget = new GenerationBudget();
+        GenerationBudget budget = new GenerationBudget(route);
         String[][] predictions = new String[n][2];
         beginInference();
         try {
@@ -1522,15 +1607,20 @@ public final class InferenceProvider extends ContentProvider {
             // row inside the reliable attention span while preserving the caller's order.
             for (int start = 0; start < n; start += CLASSIFY_BATCH_ITEMS) {
                 int end = Math.min(start + CLASSIFY_BATCH_ITEMS, n);
-                TextGenerator generator = generatorFor(backend,
-                        base + "-classify-" + start, MIMO_CLASSIFY_TEMPERATURE, budget, prompts);
-                if (generator != null) {
-                    String[][] chunk = Classifier.llm(generator, titles.subList(start, end),
-                            messages.subList(start, end), packages.subList(start, end),
-                            channels == null ? null : channels.subList(start, end), prompts, mimo);
-                    for (int i = 0; i < chunk.length && start + i < n; i++) predictions[start + i] = chunk[i];
+                String request = base + "-classify-" + start;
+                int all = (1 << (end - start)) - 1;
+                String[][] chunk = Classifier.routed(route, start, MIMO_CLASSIFY_TEMPERATURE,
+                        mask -> generatorFor(backend, mask == all ? request : request + "-" + mask,
+                                MIMO_CLASSIFY_TEMPERATURE, budget, prompts),
+                        titles.subList(start, end), messages.subList(start, end), packages.subList(start, end),
+                        channels == null ? null : channels.subList(start, end), prompts, mimo);
+                System.arraycopy(chunk, 0, predictions, start, chunk.length);
+                if (budget.retryNeeded) {
+                    // Preserve valid remote predictions when just the local supplement is unavailable.
+                    if (!budget.onlineEnabled || Arrays.stream(predictions).noneMatch(row -> row[0] != null))
+                        return retryReply();
+                    break;
                 }
-                if (budget.retryNeeded) return retryReply();
                 restarting = restartingIfWedged("classify_gen");
                 if (restarting != null) return restarting;
             }
@@ -2142,8 +2232,9 @@ public final class InferenceProvider extends ContentProvider {
         return out.isEmpty() ? null : "✨" + out;
     }
 
-    private static String wireUser(String text, boolean mimo) {
-        return mimo ? text : text + NO_THINK;
+    /** Online chat and MiMo receive the single rendered user message verbatim. */
+    private static String wireUser(String text, boolean plain) {
+        return plain ? text : text + NO_THINK;
     }
 
     /**
@@ -2811,7 +2902,12 @@ public final class InferenceProvider extends ContentProvider {
 
     private static final class GenerationBudget {
         boolean retryNeeded;
+        final boolean onlineEnabled;
         private final long deadlineElapsedMs = safeDeadlineElapsed();
+
+        GenerationBudget(OnlineRouter.Session route) {
+            onlineEnabled = route != null && route.receipt() > 0;
+        }
 
         long remainingMs() {
             return Math.max(0L, deadlineElapsedMs - SystemClock.elapsedRealtime());

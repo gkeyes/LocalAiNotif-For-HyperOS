@@ -59,9 +59,14 @@ final class NotificationSummaries {
 
     // Only the trusted get_config snapshot advances the generation. The first snapshot at
     // revision zero is valid. The local epoch also separates generations after a provider reset.
-    record PromptVersion(long revision, long epoch) {
+    record PromptVersion(long revision, long epoch, long onlineRevision) {
+        PromptVersion(long revision, long epoch) { this(revision, epoch, 0); }
         PromptVersion observe(long next) {
-            return next < 0 || next == revision ? this : new PromptVersion(next, epoch + 1);
+            return observe(next, onlineRevision);
+        }
+        PromptVersion observe(long next, long online) {
+            return next < 0 || online < 0 || (next == revision && online == onlineRevision)
+                    ? this : new PromptVersion(next, epoch + 1, online);
         }
         boolean accepts(PromptVersion started, boolean hasReply, long replyRevision) {
             return this == started && (!hasReply || replyRevision == revision);
@@ -79,9 +84,27 @@ final class NotificationSummaries {
     static final class Delivery {
         final long postTime;
         final PromptVersion prompts;
+        private boolean offeredClassification, offeredRecap;
+        private String offeredGroup;
         private Delivery(long postTime, PromptVersion prompts) {
             this.postTime = postTime;
             this.prompts = prompts;
+        }
+
+        // Consume the offer before IPC. An uncertain completion must never re-send the same
+        // notification on the scheduler's transient retry, even if :inference was restarted.
+        synchronized long offerItem(PromptVersion current, boolean classify) {
+            if (current.onlineRevision == 0 || current.onlineRevision != prompts.onlineRevision
+                    || (classify ? offeredClassification : offeredRecap)) return 0;
+            if (classify) offeredClassification = true;
+            else offeredRecap = true;
+            return postTime;
+        }
+
+        synchronized boolean offerGroup(PromptVersion current, String fingerprint) {
+            if (current.onlineRevision == 0 || fingerprint.equals(offeredGroup)) return false;
+            offeredGroup = fingerprint;
+            return true;
         }
     }
 
@@ -311,9 +334,10 @@ final class NotificationSummaries {
     }
 
     private void onAsyncConfigUpdated() {
-        long revision = settings().getLong(Config.KEY_PROMPT_LIVE_REVISION, 0L);
+        Bundle current = settings();
+        long revision = current.getLong(Config.KEY_PROMPT_LIVE_REVISION, 0L);
         PromptVersion previous = promptVersion;
-        PromptVersion next = previous.observe(revision);
+        PromptVersion next = previous.observe(revision, current.getLong(OnlineApi.REVISION, 0L));
         if (next != previous) {
             // Do not flush published cards, attempts, DND state, or another job's flight lock.
             // Serialize the cut with the worker's guarded in-flight indicator publication.
@@ -360,13 +384,14 @@ final class NotificationSummaries {
     // a revision is usable only for the original revision zero. Null is an ordinary failure.
     private boolean currentReceipt(PromptVersion started, Bundle reply) {
         return promptVersion.accepts(started, reply != null,
-                reply == null ? 0L : reply.getLong(Config.KEY_PROMPT_LIVE_REVISION, 0L));
+                reply == null ? 0L : reply.getLong(Config.KEY_PROMPT_LIVE_REVISION, 0L))
+                && (reply == null || reply.getLong(OnlineApi.REVISION, 0L) == started.onlineRevision);
     }
 
     private static boolean canAttemptInference(Bundle settings) {
         // A cold MiMo host is started *by* a committed first job. Connected/verified are
         // observations, not prerequisites for enqueue. Older providers only have those two bits.
-        return settings.getBoolean(MiMoProtocol.KEY_CAN_ENQUEUE)
+        return settings.getBoolean(OnlineApi.AVAILABLE) || settings.getBoolean(MiMoProtocol.KEY_CAN_ENQUEUE)
                 || settings.getBoolean(Config.KEY_MODEL_READY) || settings.getBoolean(MiMoProtocol.KEY_CONNECTED);
     }
 
@@ -764,6 +789,14 @@ final class NotificationSummaries {
                 input.putString(NotificationRecap.BODY, LlmEngine.clip(targetBody, NotificationRecap.MAX_INPUT_LENGTH));
                 input.putString("appLabel", appLabel(target.sbn.getPackageName()));
                 input.putInt(NotificationRecap.MIN_LENGTH, targetMinLength);
+                input.putLong(OnlineApi.REVISION, started.onlineRevision);
+                long posted = target.delivery.offerItem(started, false);
+                if (posted > 0) {
+                    input.putLongArray(OnlineApi.POSTED, new long[] {posted});
+                    // Check before truncation, including the channel. Send only a hint, never extra text.
+                    input.putBoolean(OnlineApi.SENSITIVE_SOURCE, SensitiveNotification.matches(
+                            target.title, targetBody, target.text, target.channelId, target.sbn.getPackageName()));
+                }
                 reply = ModuleMain.callProvider(context, NotificationRecap.METHOD, input,
                         () -> promptVersion == started && allowsPendingRecap(scope, target.sbn));
                 transientFailure = (reply == null);
@@ -1188,6 +1221,21 @@ final class NotificationSummaries {
                     input.putInt("totalCount", batch.children.size());
                     input.putInt("distinctTitles", countDistinctTitles(batch.children));
                     input.putBoolean(Config.KEY_INCLUDE_ITEM_SUMMARIES, false);
+                    input.putLong(OnlineApi.REVISION, batch.started.onlineRevision);
+                    if (batch.summary.delivery.offerGroup(batch.started, batch.fingerprint)) {
+                        long[] posted = new long[batch.requested.size()];
+                        boolean sensitiveSource = false;
+                        for (int i = 0; i < posted.length; i++) {
+                            Entry child = batch.requested.get(i);
+                            Delivery delivery = child.delivery;
+                            sensitiveSource |= SensitiveNotification.matches(child.channelId, child.sbn.getPackageName());
+                            if (delivery.prompts.onlineRevision == batch.started.onlineRevision) {
+                                posted[i] = delivery.postTime;
+                            }
+                        }
+                        input.putLongArray(OnlineApi.POSTED, posted);
+                        input.putBoolean(OnlineApi.SENSITIVE_SOURCE, sensitiveSource);
+                    }
                     DiagnosticLog.i(TAG, "Requesting group summary: " + batch.requested.size() + " notification(s)");
                     reply = ModuleMain.callProvider(context, "summarize_group", input,
                             () -> allowsPendingGroupSummary(batch));
@@ -1315,6 +1363,10 @@ final class NotificationSummaries {
             input.putStringArrayList("titles", titles);
             input.putStringArrayList("packages", packages);
             input.putStringArrayList("channels", channels);
+            long[] posted = new long[items.size()];
+            for (int i = 0; i < items.size(); i++) posted[i] = items.get(i).delivery.offerItem(started, true);
+            input.putLong(OnlineApi.REVISION, started.onlineRevision);
+            input.putLongArray(OnlineApi.POSTED, posted);
             DiagnosticLog.i(TAG, "Requesting classification for " + items.size() + " notification(s)");
             return ModuleMain.callProvider(context, "classify", input, () -> promptVersion == started);
         } catch (Exception e) {

@@ -324,6 +324,12 @@ public final class ModuleMain extends XposedModule {
         int restarts = 0;
         for (int attempt = 0; attempt <= PROVIDER_RETRY_DELAYS_MS.length; attempt++) {
             if (allowed != null && !allowed.getAsBoolean()) return null;
+            // The first attempt may already have reached a paid service. Retry only locally,
+            // keeping the original MiMo id and the revision used to reject a stale reply.
+            if ((attempt > 0 || restarts > 0) && request != null && request.containsKey(OnlineApi.POSTED)) {
+                request = new Bundle(request);
+                request.remove(OnlineApi.POSTED);
+            }
             try {
                 Bundle reply = callProviderOnceTimed(ctx, uri, method, request);
                 if (reply != null) {

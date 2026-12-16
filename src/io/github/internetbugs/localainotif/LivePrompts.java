@@ -34,7 +34,7 @@ final class LivePrompts {
         static final Snapshot DEFAULT = new Snapshot(0L, Map.of());
         static Map<String, Entry> build() {
             ArrayList<Entry> entries = new ArrayList<>();
-            // One catalog for both backends. Transport framing (MNN's marker, MiMo's single-message
+            // One catalog for every backend. Transport framing (MNN's marker, MiMo's single-message
             // envelope) lives in code and is deliberately not editable per backend.
             TaskPromptDefaults.addTo(entries);
             LinkedHashMap<String, Entry> byId = new LinkedHashMap<>();

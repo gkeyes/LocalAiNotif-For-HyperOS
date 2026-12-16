@@ -1,6 +1,6 @@
 package io.github.internetbugs.localainotif;
 
-/** Minimal generation surface shared by the bundled MNN engine and Xiaomi MiMo broker backend. */
+/** Shared generation surface for MNN, Xiaomi MiMo and explicitly authorized online tasks. */
 @FunctionalInterface
 interface TextGenerator {
     String generate(String systemPrompt, String userPrompt, int maxTokens);

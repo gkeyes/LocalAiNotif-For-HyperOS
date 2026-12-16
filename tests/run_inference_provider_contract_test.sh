@@ -19,6 +19,9 @@ sources.extend([
     str(root / "tests" / "TaskPromptLiveContractTest.java"),
     str(root / "tests" / "MiMoLiveWireContractTest.java"),
     str(root / "tests" / "PromptDeliveryLiveContractTest.java"),
+    str(root / "tests" / "OnlinePolicyContractTest.java"),
+    str(root / "tests" / "OnlineClientContractTest.java"),
+    str(root / "tests" / "OnlineRouterContractTest.java"),
     str(root / "tests" / "MiMoWorkerContractTest.java"),
     str(root / "tests" / "GlowSeedContractTest.java"),
     str(root / "tests" / "ReleaseVersionContractTest.java"),
@@ -60,3 +63,17 @@ java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.MiMoLiveWireContractTest
 java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.PromptDeliveryLiveContractTest
+java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
+  io.github.internetbugs.localainotif.OnlinePolicyContractTest "$OUT/online-store"
+
+# The SDK's org.json is a stub. For the full offline transport suite supply a real implementation
+# (org.json:json:20250517). Never download anything or contact an API from this script.
+if [[ -n "${JSON_JAR:-}" ]]; then
+  test -f "$JSON_JAR"
+  for suite in OnlineClientContractTest OnlineRouterContractTest; do
+    java -Xverify:all -cp "$OUT/classes:$JSON_JAR:$ANDROID_JAR:$LIBXPOSED" \
+      "io.github.internetbugs.localainotif.$suite"
+  done
+else
+  echo 'SKIP fake HTTP and end-to-end routing tests: set JSON_JAR to a JVM org.json jar'
+fi

@@ -361,7 +361,7 @@ public final class AboutActivity extends Activity {
         envCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
 
         mModelStatusRow = HyperSettingsUi.createNavRow(
-                this, mPalette, "当前模型与引擎", "正在检测模型状态…", "检测中", true, false, false);
+                this, mPalette, "本地模型与引擎", "正在检测本地模型状态…", "检测中", true, false, false);
         makeStaticInfoRow(mModelStatusRow);
         envCard.addView(mModelStatusRow.row);
         envCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
@@ -394,11 +394,11 @@ public final class AboutActivity extends Activity {
         debugCard.addView(prompts.row);
         content.addView(debugCard);
 
-        // Footer: Privacy & offline commitment
+        // Footer: default-local behavior and optional online processing.
         content.addView(HyperSettingsUi.createFooter(
                 this,
                 mPalette,
-                "所有通知分类与摘要均在设备本地通过端侧模型完成，不上传任何隐私数据，无需云端 API。"));
+                "通知分类与摘要默认在本地完成。启用在线 API 后，符合条件的通知会发往你配置的服务，可在「在线 API」中设置敏感通知保护。"));
 
         return shell.root;
     }
@@ -454,7 +454,7 @@ public final class AboutActivity extends Activity {
         hero.addView(versionPill, pillLp);
 
         TextView tagline = new TextView(this);
-        tagline.setText("本地端侧大模型驱动的 HyperOS 智能通知模块");
+        tagline.setText("HyperOS 智能通知模块 · 默认使用本地模型");
         tagline.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         tagline.setTypeface(HyperSettingsUi.typeface(400));
         tagline.setTextColor(mPalette.textSecondary);
@@ -727,8 +727,10 @@ public final class AboutActivity extends Activity {
         mModelStatusRow.value.setVisibility(View.VISIBLE);
         mModelStatusRow.summary.setVisibility(View.VISIBLE);
 
-        if (mLastConfig != null && Config.isMimoBackend(mLastConfig.getString(Config.KEY_INFERENCE_BACKEND))) {
+        if (mLastConfig == null) return;
+        if (Config.isMimoBackend(mLastConfig.getString(Config.KEY_INFERENCE_BACKEND))) {
             mModelStatusRow.value.setText("系统 MiMo");
+            mModelStatusRow.value.setTextColor(mPalette.textSecondary);
             mModelStatusRow.statusDot.setColor(ready ? mPalette.statusReady : mPalette.statusWarn);
             mModelStatusRow.summary.setText(buildBackendDiagnosticsSummary());
             return;
@@ -755,7 +757,9 @@ public final class AboutActivity extends Activity {
             mModelStatusRow.statusDot.setColor(mPalette.statusWarn);
             mModelStatusRow.value.setTextColor(mPalette.statusWarn);
             mModelStatusRow.value.setText("未下载");
-            mModelStatusRow.summary.setText("尚未下载或配置本地端侧模型。");
+            mModelStatusRow.summary.setText(mLastConfig.getBoolean(OnlineApi.AVAILABLE)
+                    ? "尚未下载或配置本地模型；符合条件的通知仍可尝试在线推理。"
+                    : "尚未下载或配置本地端侧模型。");
         }
     }
 
@@ -1563,13 +1567,13 @@ public final class AboutActivity extends Activity {
                 .append('\n');
         sb.append("设备与系统: ").append(buildDeviceSummary()).append('\n');
         if (mModelStatusRow != null) {
-            sb.append("模型与引擎: ")
+            sb.append("本地模型与引擎: ")
                     .append(mModelStatusRow.value.getText())
                     .append(" / ")
                     .append(mModelStatusRow.summary.getText())
                     .append('\n');
         }
-        sb.append("推理后端: ").append(buildBackendDiagnosticsSummary()).append('\n');
+        sb.append("本地推理后端: ").append(buildBackendDiagnosticsSummary()).append('\n');
         sb.append("系统设置入口: ").append(mShowInSystemSettings ? "开启" : "关闭").append('\n');
         sb.append("隐藏桌面图标: ").append(isLauncherIconHidden() ? "开启" : "关闭");
         return sb.toString();

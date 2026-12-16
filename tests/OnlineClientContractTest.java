@@ -1,0 +1,358 @@
+package io.github.internetbugs.localainotif;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+/** Offline contract, using a real org.json implementation on the JVM and no Android stubs. */
+public final class OnlineClientContractTest {
+    private static final String ENDPOINT = "https://gateway.invalid";
+    private static final String MODEL = "fixture-model";
+    private static final String KEY = "fixture-key";
+    private static final String PROMPT = "样例明文\n\"测试\"";
+    private static final int TIMEOUT_MS = 10_000;
+
+    public static void main(String[] args) throws Exception {
+        urls();
+        requestAndOutput();
+        failures();
+        bounds();
+        cancelBeforeConnect();
+        cancelWhileOpening();
+        cancelActiveWithoutBlocking();
+        System.out.println("OnlineClient contract passed");
+    }
+
+    private static void urls() {
+        for (String suffix : new String[] {"", "/", "/v1", "/v1/"}) {
+            equal(ENDPOINT + "/v1/chat/completions", OnlineClient.validateUrl(ENDPOINT + suffix));
+        }
+        equal("https://Gateway.invalid:443/custom%2Fpath/chat/completions/",
+                OnlineClient.validateUrl(" HTTPS://Gateway.invalid:443/custom%2Fpath/chat/completions/ "));
+        check(OnlineClient.sameOrigin(ENDPOINT + "/v1", "HTTPS://GATEWAY.invalid:443/other"));
+        check(!OnlineClient.sameOrigin(ENDPOINT, ENDPOINT + ":8443"));
+        check(!OnlineClient.sameOrigin(ENDPOINT, "https://different.invalid"));
+        check(!OnlineClient.sameOrigin(ENDPOINT, "http://gateway.invalid"));
+        check(!OnlineClient.sameOrigin(ENDPOINT, null));
+        for (String invalid : new String[] {null, "", "http://gateway.invalid", "//gateway.invalid",
+                "https:///v1", "https://name:pass@gateway.invalid", ENDPOINT + "?", ENDPOINT + "#",
+                ENDPOINT + "?token=fixture-key", ENDPOINT + ":0", ENDPOINT + ":65536",
+                ENDPOINT + ":", "https://gateway.invalid\\@different.invalid/", ENDPOINT + "/" + "a".repeat(2048)}) {
+            try {
+                OnlineClient.validateUrl(invalid);
+                throw new AssertionError("Invalid URL accepted");
+            } catch (IllegalArgumentException failure) {
+                equal("Invalid HTTPS endpoint", failure.getMessage());
+                check(failure.getCause() == null);
+            }
+        }
+    }
+
+    private static void requestAndOutput() throws Exception {
+        FakeConnection connection = fake(200, reply("stop",
+                " <THINK>internal <analysis>nested</analysis></THINK> 结果 <think>tail"));
+        OnlineClient client = new OnlineClient(endpoint -> {
+            equal(ENDPOINT + "/v1/chat/completions", endpoint.toExternalForm());
+            return connection;
+        });
+        equal("结果", generate(client));
+        equal(1, connection.outputCalls.get());
+        equal(1, connection.statusCalls.get());
+        equal(1, connection.disconnects.get());
+        equal("POST", connection.requestMethod);
+        check(connection.getDoOutput());
+        check(!connection.getInstanceFollowRedirects());
+        check(!connection.getUseCaches());
+        check(connection.getConnectTimeout() > 0 && connection.getConnectTimeout() <= TIMEOUT_MS);
+        check(connection.getReadTimeout() > 0 && connection.getReadTimeout() <= TIMEOUT_MS);
+        equal("application/json; charset=utf-8", connection.getRequestProperty("Content-Type"));
+        equal("Bearer " + KEY, connection.getRequestProperty("Authorization"));
+        equal(connection.output.size(), connection.requestLength);
+        String json = connection.output.toString(StandardCharsets.UTF_8);
+        check(!json.contains(KEY));
+        JSONObject request = new JSONObject(json);
+        equal(5, request.length());
+        equal(MODEL, request.getString("model"));
+        equal(64, request.getInt("max_tokens"));
+        equal(0.2d, request.getDouble("temperature"));
+        check(!request.getBoolean("stream"));
+        JSONArray messages = request.getJSONArray("messages");
+        equal(1, messages.length());
+        JSONObject message = messages.getJSONObject(0);
+        equal(2, message.length());
+        equal("user", message.getString("role"));
+        equal(PROMPT, message.getString("content"));
+        expectFailure("config", () -> generate(client));
+
+        equal("answer", generate(using(fake(200, reply("stop", "implicit reasoning</think>answer")))));
+        equal("first  last", generate(using(fake(200,
+                reply("stop", "first <think>one</think><THINKING any=\"value\">two</THINKING> last")))));
+    }
+
+    private static void failures() throws Exception {
+        for (int status : new int[] {301, 302, 307, 308, 400, 401, 403, 404, 422, 429, 500, 503}) {
+            FakeConnection connection = fake(status, "sensitive error body");
+            String code = switch (status) {
+                case 401, 403 -> "auth";
+                case 429 -> "rate";
+                case 500, 503 -> "server";
+                default -> "invalid";
+            };
+            expectFailure(code, () -> generate(using(connection)));
+            equal(1, connection.statusCalls.get());
+            equal(0, connection.inputCalls.get());
+            equal(1, connection.disconnects.get());
+        }
+
+        for (String invalid : new String[] {"", "{}", "[]", "{not JSON", reply("stop", "answer") + "{}",
+                reply("stop", "answer").replace('"', '\''), reply("stop", "answer") + "\u0000",
+                "{\"choices\":[{\"message\":{\"content\":\"answer\"}}]}",
+                reply("length", "partial answer"), reply("content_filter", "partial answer"),
+                reply("tool_calls", "partial answer"), reply(false, "answer"), reply(JSONObject.NULL, "answer"),
+                reply("stop", 123), reply("stop", new JSONObject().put("text", "answer")),
+                reply("stop", JSONObject.NULL), reply("stop", "   \n"),
+                reply("stop", "<think>reasoning</think>"), reply("stop", "<think>unclosed reasoning"),
+                "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"reasoning_content\":\"secret\"}}]}",
+                "[".repeat(500) + "]".repeat(500)}) {
+            expectFailure("invalid", () -> generate(using(fake(200, invalid))));
+        }
+        FakeConnection malformedUtf8 = new FakeConnection(new URL(ENDPOINT), 200,
+                new byte[] {(byte) 0xc3, 0x28});
+        expectFailure("invalid", () -> generate(using(malformedUtf8)));
+        expectFailure("network", () -> generate(new OnlineClient(endpoint -> {
+            throw new IOException("sensitive URL and credentials must not escape");
+        })));
+        expectFailure("timeout", () -> generate(new OnlineClient(endpoint -> {
+            throw new SocketTimeoutException("sensitive URL and credentials must not escape");
+        })));
+    }
+
+    private static void bounds() throws Exception {
+        OnlineClient.ConnectionFactory noConnection = endpoint -> {
+            throw new AssertionError("Invalid request should not open a connection");
+        };
+        expectFailure("timeout", () -> new OnlineClient(noConnection).generate(
+                ENDPOINT, MODEL, KEY, PROMPT, 64, 0.2d, 0));
+        expectFailure("config", () -> new OnlineClient(noConnection).generate(
+                "http://gateway.invalid", MODEL, KEY, PROMPT, 64, 0.2d, TIMEOUT_MS));
+        expectFailure("config", () -> new OnlineClient(noConnection).generate(
+                ENDPOINT, MODEL, "key\r\ninjected-header: value", PROMPT, 64, 0.2d, TIMEOUT_MS));
+        expectFailure("invalid", () -> new OnlineClient(noConnection).generate(
+                ENDPOINT, MODEL, KEY, "界".repeat(48 * 1024 / 3), 64, 0.2d, TIMEOUT_MS));
+
+        FakeConnection declared = fake(200, reply("stop", "answer"));
+        declared.declaredBytes = 32 * 1024 + 1;
+        expectFailure("invalid", () -> generate(using(declared)));
+        equal(0, declared.inputCalls.get());
+
+        String response = reply("stop", "answer");
+        String atLimit = response + " ".repeat(32 * 1024 - response.getBytes(StandardCharsets.UTF_8).length);
+        equal("answer", generate(using(fake(200, atLimit))));
+        FakeConnection streaming = fake(200, atLimit + " ".repeat(100));
+        expectFailure("invalid", () -> generate(using(streaming)));
+        equal(32 * 1024 + 1, streaming.bytesRead);
+    }
+
+    private static void cancelBeforeConnect() throws Exception {
+        OnlineClient client = new OnlineClient(endpoint -> {
+            throw new AssertionError("Pre-cancelled request opened a connection");
+        });
+        client.cancel();
+        client.cancel();
+        expectFailure("cancelled", () -> generate(client));
+    }
+
+    private static void cancelWhileOpening() throws Exception {
+        CountDownLatch opening = new CountDownLatch(1);
+        CountDownLatch publishConnection = new CountDownLatch(1);
+        FakeConnection connection = fake(200, reply("stop", "answer"));
+        OnlineClient client = new OnlineClient(endpoint -> {
+            opening.countDown();
+            await(publishConnection);
+            return connection;
+        });
+        AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+        Thread worker = runInWorker(workerFailure, () -> expectFailure("cancelled", () -> generate(client)));
+        try {
+            await(opening);
+            client.cancel();
+        } finally {
+            publishConnection.countDown();
+        }
+        finish(worker, workerFailure);
+        equal(0, connection.outputCalls.get());
+        equal(1, connection.disconnects.get());
+    }
+
+    private static void cancelActiveWithoutBlocking() throws Exception {
+        CountDownLatch readingStatus = new CountDownLatch(1);
+        CountDownLatch cancelReturned = new CountDownLatch(1);
+        CountDownLatch disconnectEntered = new CountDownLatch(1);
+        CountDownLatch releaseDisconnect = new CountDownLatch(1);
+        CountDownLatch disconnected = new CountDownLatch(1);
+        FakeConnection connection = new FakeConnection(new URL(ENDPOINT), 200, new byte[0]) {
+            @Override public int getResponseCode() throws IOException {
+                readingStatus.countDown();
+                await(disconnected);
+                throw new IOException("cancel interrupted the connection");
+            }
+
+            @Override public void disconnect() {
+                super.disconnect();
+                disconnectEntered.countDown();
+                await(releaseDisconnect);
+                disconnected.countDown();
+            }
+        };
+        OnlineClient client = using(connection);
+        AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+        AtomicReference<Throwable> cancelFailure = new AtomicReference<>();
+        Thread requestThread = runInWorker(workerFailure, () -> expectFailure("cancelled", () -> generate(client)));
+        await(readingStatus);
+        Thread cancelThread = runInWorker(cancelFailure, () -> {
+            client.cancel();
+            client.cancel();
+            cancelReturned.countDown();
+        });
+        try {
+            await(disconnectEntered);
+            await(cancelReturned);
+        } finally {
+            releaseDisconnect.countDown();
+        }
+        finish(cancelThread, cancelFailure);
+        finish(requestThread, workerFailure);
+        equal(1, connection.disconnects.get());
+        equal(0, connection.inputCalls.get());
+    }
+
+    private static String generate(OnlineClient client) throws OnlineClient.Failure {
+        return client.generate(ENDPOINT, MODEL, KEY, PROMPT, 64, 0.2d, TIMEOUT_MS);
+    }
+
+    private static OnlineClient using(FakeConnection connection) {
+        return new OnlineClient(endpoint -> connection);
+    }
+
+    static FakeConnection fake(int status, String body) throws Exception {
+        return new FakeConnection(new URL(ENDPOINT), status, body.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static String reply(Object finish, Object content) throws Exception {
+        JSONObject message = new JSONObject().put("content", content).put("reasoning_content", "not an answer");
+        JSONObject choice = new JSONObject().put("finish_reason", finish).put("message", message);
+        return new JSONObject().put("choices", new JSONArray().put(choice)).toString();
+    }
+
+    @FunctionalInterface
+    private interface Action { void run() throws Exception; }
+
+    private static void expectFailure(String code, Action action) throws Exception {
+        try {
+            action.run();
+            throw new AssertionError("Expected failure: " + code);
+        } catch (OnlineClient.Failure actual) {
+            equal(code, actual.code);
+            equal(code, actual.getMessage());
+            check(actual.getCause() == null && actual.getSuppressed().length == 0);
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            check(latch.await(3, TimeUnit.SECONDS));
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static Thread runInWorker(AtomicReference<Throwable> failure, Action action) {
+        Thread worker = new Thread(() -> {
+            try {
+                action.run();
+            } catch (Throwable unexpected) {
+                failure.set(unexpected);
+            }
+        });
+        worker.setDaemon(true);
+        worker.start();
+        return worker;
+    }
+
+    private static void finish(Thread worker, AtomicReference<Throwable> failure) throws Exception {
+        worker.join(3_000);
+        check(!worker.isAlive());
+        if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+
+    private static void equal(Object expected, Object actual) {
+        if (!expected.equals(actual)) throw new AssertionError("Expected " + expected + " but was " + actual);
+    }
+
+    private static void check(boolean condition) {
+        if (!condition) throw new AssertionError("Contract assertion failed");
+    }
+
+    static class FakeConnection extends HttpURLConnection {
+        final ByteArrayOutputStream output = new ByteArrayOutputStream();
+        final AtomicInteger outputCalls = new AtomicInteger();
+        final AtomicInteger inputCalls = new AtomicInteger();
+        final AtomicInteger statusCalls = new AtomicInteger();
+        final AtomicInteger disconnects = new AtomicInteger();
+        private final int status;
+        private final byte[] response;
+        String requestMethod;
+        int requestLength;
+        long declaredBytes = -1;
+        int bytesRead;
+
+        FakeConnection(URL url, int status, byte[] response) {
+            super(url);
+            this.status = status;
+            this.response = response;
+        }
+
+        @Override public void connect() { throw new AssertionError("Fake must never connect"); }
+        @Override public void disconnect() { disconnects.incrementAndGet(); }
+        @Override public boolean usingProxy() { return false; }
+        @Override public void setRequestMethod(String method) { requestMethod = method; }
+        @Override public void setFixedLengthStreamingMode(int length) { requestLength = length; }
+        @Override public long getContentLengthLong() { return declaredBytes; }
+        @Override public InputStream getErrorStream() { throw new AssertionError("Error body must not be read"); }
+
+        @Override public OutputStream getOutputStream() {
+            outputCalls.incrementAndGet();
+            return output;
+        }
+
+        @Override public int getResponseCode() throws IOException {
+            statusCalls.incrementAndGet();
+            return status;
+        }
+
+        @Override public InputStream getInputStream() {
+            inputCalls.incrementAndGet();
+            return new ByteArrayInputStream(response) {
+                @Override public int read(byte[] buffer, int offset, int length) {
+                    int read = super.read(buffer, offset, length);
+                    if (read > 0) bytesRead += read;
+                    return read;
+                }
+            };
+        }
+    }
+}

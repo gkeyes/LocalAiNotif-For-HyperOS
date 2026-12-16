@@ -24,7 +24,7 @@ public final class ReduceInterruptionsTileService extends TileService {
 
     private volatile boolean active;
     private volatile boolean lockScreenOnly;
-    private volatile boolean modelReady;
+    private volatile boolean inferenceAvailable;
     private volatile boolean busy;
     private boolean receiverRegistered;
     private boolean stateKnown;
@@ -123,7 +123,7 @@ public final class ReduceInterruptionsTileService extends TileService {
             mainHandler.post(() -> {
                 if (revision != stateRevision) {
                     if (finalCfg != null && stateKnown) {
-                        modelReady = finalCfg.getBoolean(Config.KEY_MODEL_READY);
+                        inferenceAvailable = canAttemptInference(finalCfg);
                         renderTile();
                     }
                     return;
@@ -142,8 +142,14 @@ public final class ReduceInterruptionsTileService extends TileService {
         active = cfg.getBoolean(Config.KEY_REDUCE_ENABLED, Config.DEFAULT_REDUCE_ENABLED);
         lockScreenOnly = cfg.getBoolean(
                 Config.KEY_REDUCE_LOCK_SCREEN_ONLY, Config.DEFAULT_REDUCE_LOCK_SCREEN_ONLY);
-        modelReady = cfg.getBoolean(Config.KEY_MODEL_READY);
+        inferenceAvailable = canAttemptInference(cfg);
         renderTile();
+    }
+
+    private static boolean canAttemptInference(Bundle config) {
+        return config.getBoolean(Config.KEY_MODEL_READY)
+                || config.getBoolean(MiMoProtocol.KEY_CAN_ENQUEUE)
+                || config.getBoolean(OnlineApi.AVAILABLE);
     }
 
     private void renderTile() {
@@ -152,8 +158,10 @@ public final class ReduceInterruptionsTileService extends TileService {
         tile.setLabel("减少干扰");
         tile.setIcon(ReduceInterruptions.createTileIcon(this));
         tile.setState(!stateKnown ? Tile.STATE_UNAVAILABLE : active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
-        if (!modelReady) {
-            tile.setSubtitle(active ? "未下载模型，当前等同勿扰" : "未下载模型");
+        if (!stateKnown) {
+            tile.setSubtitle("正在读取状态…");
+        } else if (!inferenceAvailable) {
+            tile.setSubtitle(active ? "AI 不可用，按系统勿扰规则" : "AI 推理不可用");
         } else if (active) {
             tile.setSubtitle(lockScreenOnly ? "仅锁屏生效" : "放行重要通知");
         } else {

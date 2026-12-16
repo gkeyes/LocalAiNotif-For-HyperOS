@@ -64,6 +64,10 @@
             android:exported="false" />
 
         <activity
+            android:name=".OnlineApiActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".SummarySettingsActivity"
             android:exported="false" />
 

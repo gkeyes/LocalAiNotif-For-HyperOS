@@ -4,9 +4,11 @@ import org.json.JSONException;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntFunction;
 
-/** Pass1 端侧模型批量分类。 */
+/** Batch classification; only authorized rows enter an online prompt. */
 final class Classifier {
     private static final String TAG = "LocalAiNotif";
     private static final String NO_THINK = "\n" + TaskPromptDefaults.BUILTIN_MNN_SUFFIX;
@@ -28,6 +30,56 @@ final class Classifier {
             java.util.regex.Pattern.compile("\\{\\s*\"items\"\\s*:\\s*\\[");
 
     private Classifier() {}
+
+    /** Input slice is at most five rows. Remap each subset's 1-based ids back to the caller's order. */
+    static String[][] routed(OnlineRouter.Session route, int offset, double temperature,
+            IntFunction<TextGenerator> local, List<String> titles, List<String> messages,
+            List<String> packages, List<String> channels, LivePrompts.Snapshot prompts, boolean mimo) {
+        int n = messages.size();
+        String[][] result = new String[n][2];
+        List<Integer> remote = new ArrayList<>();
+        for (int i = 0; route != null && i < n; i++) {
+            if (route.eligible(offset + i, titles.get(i), messages.get(i), packages.get(i), channelAt(channels, i)))
+                remote.add(i);
+        }
+        if (!remote.isEmpty()) {
+            String prompt = buildUserPrompt(select(titles, remote), select(messages, remote),
+                    select(packages, remote), select(channels, remote), prompts, true);
+            String raw = route.generator(temperature).generate("", prompt,
+                    Math.min(BASE_OUTPUT_TOKENS + TOKENS_PER_ITEM * remote.size(), MAX_OUTPUT_TOKENS));
+            String[][] predictions = new String[remote.size()][2];
+            parseJson(raw, predictions, true);
+            boolean complete = true;
+            for (String[] prediction : predictions) if (prediction[0] == null) complete = false;
+            route.accepted(complete);
+            if (route.receipt() >= 0) {
+                for (int i = 0; i < remote.size(); i++) result[remote.get(i)] = predictions[i];
+            }
+        }
+
+        List<Integer> missing = new ArrayList<>();
+        int mask = 0;
+        for (int i = 0; i < n; i++) {
+            if (result[i][0] != null) continue;
+            missing.add(i);
+            mask |= 1 << i;
+        }
+        if (missing.isEmpty()) return result;
+        TextGenerator generator = local.apply(mask);
+        if (generator == null) return result;
+        if (missing.size() == n) return llm(generator, titles, messages, packages, channels, prompts, mimo);
+        String[][] supplement = llm(generator, select(titles, missing), select(messages, missing),
+                select(packages, missing), select(channels, missing), prompts, mimo);
+        for (int i = 0; i < missing.size(); i++) result[missing.get(i)] = supplement[i];
+        return result;
+    }
+
+    private static List<String> select(List<String> values, List<Integer> indices) {
+        if (values == null) return null;
+        List<String> selected = new ArrayList<>(indices.size());
+        for (int i : indices) selected.add(values.get(i));
+        return selected;
+    }
 
     /**
      * 按输入顺序返回 [n][2](class/vip)，缺失或无效的结果不填充。
@@ -81,7 +133,11 @@ final class Classifier {
     }
 
     static void parseJson(String raw, String[][] result) {
-        if (raw == null) return;
+        parseJson(raw, result, false);
+    }
+
+    private static void parseJson(String raw, String[][] result, boolean online) {
+        if (raw == null || (online && (!raw.startsWith("{") || !OnlineClient.validJson(raw)))) return;
         int close = raw.lastIndexOf("</think>");
         if (close >= 0) raw = raw.substring(close + "</think>".length());
         if (raw.contains("<think>")) return;
@@ -93,7 +149,7 @@ final class Classifier {
                 items = new JSONObject(body).optJSONArray("items");
             } catch (JSONException malformed) {
                 // Salvage only an identifiable items envelope, never unrelated prose.
-                if (ITEMS_ENVELOPE.matcher(body).lookingAt()) items = salvageItems(body);
+                if (!online && ITEMS_ENVELOPE.matcher(body).lookingAt()) items = salvageItems(body);
             }
             if (items != null) break;
             start = raw.indexOf('{', end);
@@ -114,6 +170,8 @@ final class Classifier {
             String cls = item.optString("class", "");
             if (!CLASS_IMPORTANT.equals(cls) && !CLASS_NORMAL.equals(cls)
                     && !CLASS_NOISE.equals(cls)) continue;
+            if (online && (!(item.opt("vip") instanceof Boolean)
+                    || (!CLASS_IMPORTANT.equals(cls) && item.optBoolean("vip", false)))) continue;
             if (CLASS_NOISE.equals(cls) && !"false".equals(String.valueOf(item.opt("vip")))) continue;
             // vip 只在 important 时允许 true
             boolean vip = CLASS_IMPORTANT.equals(cls) && item.optBoolean("vip", false);
