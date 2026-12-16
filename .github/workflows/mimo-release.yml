@@ -21,7 +21,8 @@ jobs:
   build:
     if: >-
       github.repository == 'gkeyes/LocalAiNotif-For-HyperOS' &&
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/gemini-prompt-limits')
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/gemini-prompt-limits' ||
+       github.ref == 'refs/heads/online-api-fallback')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
