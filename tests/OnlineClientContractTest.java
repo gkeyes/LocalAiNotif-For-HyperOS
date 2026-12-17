@@ -24,9 +24,11 @@ public final class OnlineClientContractTest {
     private static final String KEY = "fixture-key";
     private static final String PROMPT = "样例明文\n\"测试\"";
     private static final int TIMEOUT_MS = 10_000;
+    private static final String SESSION = "nf_0123456789abcdef0123456789abcdef";
 
     public static void main(String[] args) throws Exception {
         urls();
+        openCode();
         requestAndOutput();
         failures();
         bounds();
@@ -114,6 +116,7 @@ public final class OnlineClientContractTest {
             expectFailure(code, () -> generate(using(connection)));
             equal(1, connection.statusCalls.get());
             equal(0, connection.inputCalls.get());
+            equal(0, connection.errorCalls.get());
             equal(1, connection.disconnects.get());
         }
 
@@ -240,15 +243,79 @@ public final class OnlineClientContractTest {
     }
 
     private static String generate(OnlineClient client) throws OnlineClient.Failure {
-        return client.generate(ENDPOINT, MODEL, KEY, PROMPT, 64, 0.2d, TIMEOUT_MS);
+        return client.generate(ENDPOINT, MODEL, KEY, PROMPT, 64, 0.2d, TIMEOUT_MS, SESSION);
+    }
+
+    private static void openCode() throws Exception {
+        String go = "https://opencode.ai/inference/go";
+        equal(go + "/openai/v1/chat/completions", OnlineClient.validateUrl(go));
+        equal(go + "/openai/v1/chat/completions", OnlineClient.validateUrl(go + "/"));
+        equal(go + "/openai/v1/chat/completions", OnlineClient.validateUrl(go + "/openai/v1"));
+        equal(go + "/openai/v1/chat/completions", OnlineClient.validateUrl(go + "/v1/"));
+        equal(go + "/openai/v1/chat/completions", OnlineClient.validateUrl(go + "/openai/v1/chat/completions"));
+        equal("https://opencode.ai/inference/openai/v1/chat/completions",
+                OnlineClient.validateUrl("https://opencode.ai/inference"));
+        check(OnlineClient.isOpenCode(go) && OnlineClient.isOpenCode("HTTPS://OpenCode.ai/inference"));
+        check(!OnlineClient.isOpenCode(ENDPOINT) && !OnlineClient.isOpenCode("https://opencode.ai.invalid"));
+        check(OnlineClient.newSessionId().matches("nf_[0-9a-f]{32}")
+                && !OnlineClient.newSessionId().equals(OnlineClient.newSessionId()));
+
+        FakeConnection missing = fake(400,
+                "{\"type\":\"error\",\"error\":{\"type\":\"MissingSessionID\",\"message\":\"provider secret\"}}");
+        FakeConnection success = fake(200, reply("stop", "答案"));
+        AtomicInteger opened = new AtomicInteger();
+        String answer = new OnlineClient(endpoint -> {
+            equal(go + "/openai/v1/chat/completions", endpoint.toExternalForm());
+            return opened.getAndIncrement() == 0 ? missing : success;
+        }).generate(go, MODEL, KEY, PROMPT, 64, 0.2d, TIMEOUT_MS, SESSION);
+        equal("答案", answer);
+        equal(2, opened.get());
+        for (FakeConnection connection : new FakeConnection[] {missing, success}) {
+            equal("LocalAiNotif/" + Config.MODULE_VERSION_NAME, connection.getRequestProperty("User-Agent"));
+            equal(SESSION, connection.getRequestProperty("x-opencode-session"));
+            JSONObject body = new JSONObject(connection.output.toString(StandardCharsets.UTF_8));
+            check(!body.has("temperature"));
+            equal(64, body.getInt("max_tokens"));
+            check(!body.getBoolean("stream"));
+            equal(4, body.length());
+        }
+
+        FakeConnection repeated = fake(400,
+                "{\"type\":\"error\",\"error\":{\"type\":\"MissingSessionID\"}}");
+        FakeConnection repeatedAgain = fake(400,
+                "{\"type\":\"error\",\"error\":{\"type\":\"MissingSessionID\"}}");
+        AtomicInteger attempts = new AtomicInteger();
+        expectFailure("session", () -> new OnlineClient(
+                endpoint -> attempts.getAndIncrement() == 0 ? repeated : repeatedAgain)
+                .generate(go, MODEL, KEY, PROMPT, 64, 0.2d, TIMEOUT_MS, SESSION));
+        equal(2, attempts.get());
+
+        for (Object[] row : new Object[][] {
+                {400, "{\"type\":\"error\",\"error\":{\"type\":\"MissingSessionID\"}}", "session"},
+                {403, "{\"error\":{\"type\":\"EntitlementError\"}}", "entitlement"},
+                {401, "{\"error\":{\"type\":\"authentication_error\"}}", "auth"},
+                {400, "{\"error\":{\"type\":\"model_rejected_request\"}}", "rejected"},
+                {429, "{}", "rate"}, {503, "{}", "server"}}) {
+            int status = (int) row[0];
+            FakeConnection first = fake(status, (String) row[1]);
+            FakeConnection fallback = fake(status, (String) row[1]);
+            AtomicInteger calls = new AtomicInteger();
+            expectFailure((String) row[2], () -> new OnlineClient(
+                    endpoint -> calls.getAndIncrement() == 0 ? first : fallback)
+                    .generate(go, MODEL, KEY, PROMPT, 64, 0.2d, TIMEOUT_MS, SESSION));
+        }
     }
 
     private static OnlineClient using(FakeConnection connection) {
         return new OnlineClient(endpoint -> connection);
     }
 
-    static FakeConnection fake(int status, String body) throws Exception {
-        return new FakeConnection(new URL(ENDPOINT), status, body.getBytes(StandardCharsets.UTF_8));
+    static FakeConnection fake(int status, String body) {
+        try {
+            return new FakeConnection(new URL(ENDPOINT), status, body.getBytes(StandardCharsets.UTF_8));
+        } catch (java.net.MalformedURLException impossible) {
+            throw new AssertionError(impossible);
+        }
     }
 
     static String reply(Object finish, Object content) throws Exception {
@@ -311,6 +378,7 @@ public final class OnlineClientContractTest {
         final ByteArrayOutputStream output = new ByteArrayOutputStream();
         final AtomicInteger outputCalls = new AtomicInteger();
         final AtomicInteger inputCalls = new AtomicInteger();
+        final AtomicInteger errorCalls = new AtomicInteger();
         final AtomicInteger statusCalls = new AtomicInteger();
         final AtomicInteger disconnects = new AtomicInteger();
         private final int status;
@@ -332,7 +400,10 @@ public final class OnlineClientContractTest {
         @Override public void setRequestMethod(String method) { requestMethod = method; }
         @Override public void setFixedLengthStreamingMode(int length) { requestLength = length; }
         @Override public long getContentLengthLong() { return declaredBytes; }
-        @Override public InputStream getErrorStream() { throw new AssertionError("Error body must not be read"); }
+        @Override public InputStream getErrorStream() {
+            errorCalls.incrementAndGet();
+            return new ByteArrayInputStream(response);
+        }
 
         @Override public OutputStream getOutputStream() {
             outputCalls.incrementAndGet();

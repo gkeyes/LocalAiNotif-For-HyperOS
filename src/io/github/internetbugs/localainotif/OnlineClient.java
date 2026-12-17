@@ -16,6 +16,7 @@ import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -31,8 +32,12 @@ import java.util.regex.Pattern;
 final class OnlineClient {
     private static final int MAX_REQUEST_BYTES = 48 * 1024;
     private static final int MAX_RESPONSE_BYTES = 32 * 1024;
+    private static final int MAX_ERROR_BYTES = 8 * 1024;
     private static final int MAX_JSON_DEPTH = 64;
     private static final String DEFAULT_PATH = "/v1/chat/completions";
+    private static final String OPEN_CODE_HOST = "opencode.ai";
+    private static final Pattern SESSION_HEADER_VALUE = Pattern.compile("[A-Za-z0-9._-]{1,128}");
+    private static final SecureRandom RANDOM = new SecureRandom();
     private static final Pattern THINKING_TAG = Pattern.compile(
             "<(/?)(think(?:ing)?|analysis|reasoning)(?=[\\s/>]|$)[^>]*(?:>|$)",
             Pattern.CASE_INSENSITIVE);
@@ -57,11 +62,46 @@ final class OnlineClient {
 
     static String validateUrl(String raw) throws IllegalArgumentException {
         URI uri = parseUrl(raw);
+        String path = openCodePath(uri);
+        return "https://" + uri.getRawAuthority() + path;
+    }
+
+    private static String openCodePath(URI uri) {
         String path = uri.getRawPath();
         if (path.isEmpty() || "/".equals(path) || "/v1".equals(path) || "/v1/".equals(path)) {
-            path = DEFAULT_PATH;
+            return DEFAULT_PATH;
         }
-        return "https://" + uri.getRawAuthority() + path;
+        if (!OPEN_CODE_HOST.equalsIgnoreCase(uri.getHost())) return path;
+        // OpenCode documents .../inference[/go]/openai/v1/chat/completions; accept the
+        // base URLs people actually paste and never guess any other custom path.
+        while (path.endsWith("/")) path = path.substring(0, path.length() - 1);
+        if ("/inference".equals(path) || "/inference/go".equals(path)) {
+            return path + "/openai/v1/chat/completions";
+        }
+        if (path.endsWith("/openai/v1")) return path + "/chat/completions";
+        if (path.matches("/inference(?:/go)?/v1")) {
+            return path.substring(0, path.length() - "/v1".length()) + "/openai/v1/chat/completions";
+        }
+        return path;
+    }
+
+    static boolean isOpenCode(String raw) {
+        try {
+            return OPEN_CODE_HOST.equalsIgnoreCase(parseUrl(raw).getHost());
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    /** Opaque, random and prefixed by this app so it never impersonates OpenCode's own IDs. */
+    static String newSessionId() {
+        byte[] random = new byte[16];
+        RANDOM.nextBytes(random);
+        StringBuilder id = new StringBuilder("nf_");
+        for (byte value : random) {
+            id.append(Character.forDigit((value >> 4) & 0xf, 16)).append(Character.forDigit(value & 0xf, 16));
+        }
+        return id.toString();
     }
 
     static boolean sameOrigin(String first, String second) {
@@ -109,6 +149,11 @@ final class OnlineClient {
 
     String generate(String url, String model, String key, String prompt,
             int maxTokens, double temperature, int timeoutMs) throws Failure {
+        return generate(url, model, key, prompt, maxTokens, temperature, timeoutMs, null);
+    }
+
+    String generate(String url, String model, String key, String prompt,
+            int maxTokens, double temperature, int timeoutMs, String sessionId) throws Failure {
         long started = System.nanoTime();
         if (cancelled.get()) throw new Failure("cancelled");
         if (!used.compareAndSet(false, true)) throw new Failure("config");
@@ -116,14 +161,35 @@ final class OnlineClient {
         long deadline = started + timeoutMs * 1_000_000L;
 
         URL endpoint;
+        boolean openCode;
         try {
             endpoint = new URL(validateUrl(url));
+            openCode = OPEN_CODE_HOST.equalsIgnoreCase(endpoint.getHost());
         } catch (IOException | IllegalArgumentException invalid) {
             throw new Failure("config");
         }
-        byte[] payload = requestBody(model, key, prompt, maxTokens, temperature);
-        remainingMs(deadline);
+        String session = openCode
+                ? sessionId != null && SESSION_HEADER_VALUE.matcher(sessionId).matches() ? sessionId : newSessionId()
+                : null;
+        boolean temperatureField = !openCode;
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return attempt(endpoint, model, key, prompt, maxTokens, temperature,
+                        temperatureField, session, deadline);
+            } catch (Failure failed) {
+                // MissingSessionID can be retried once; official endpoints already omit the
+                // sampling fields that reasoning models reject, so nothing else is retried.
+                boolean retry = attempt == 0 && !cancelled.get() && deadline - System.nanoTime() > 0
+                        && "session".equals(failed.code) && session != null;
+                if (!retry) throw failed;
+            }
+        }
+    }
 
+    private String attempt(URL endpoint, String model, String key, String prompt, int maxTokens,
+            double temperature, boolean temperatureField, String session, long deadline) throws Failure {
+        byte[] payload = requestBody(model, key, prompt, maxTokens, temperature, temperatureField);
+        remainingMs(deadline);
         HttpURLConnection connection = null;
         String answer;
         try {
@@ -139,6 +205,11 @@ final class OnlineClient {
             connection.setRequestProperty("Accept", "application/json");
             connection.setRequestProperty("Accept-Encoding", "identity");
             connection.setRequestProperty("Authorization", "Bearer " + key);
+            if (session != null) {
+                // Identify this client and keep one opaque session per task for routing and caching.
+                connection.setRequestProperty("User-Agent", "LocalAiNotif/" + Config.MODULE_VERSION_NAME);
+                connection.setRequestProperty("x-opencode-session", session);
+            }
             connection.setFixedLengthStreamingMode(payload.length);
             int timeLeft = remainingMs(deadline);
             connection.setConnectTimeout(timeLeft);
@@ -152,10 +223,9 @@ final class OnlineClient {
             connection.setReadTimeout(remainingMs(deadline));
             int status = connection.getResponseCode();
             remainingMs(deadline);
-            if (status == 401 || status == 403) throw new Failure("auth");
-            if (status == 429) throw new Failure("rate");
-            if (status >= 500 && status < 600) throw new Failure("server");
-            if (status < 200 || status >= 300) throw new Failure("invalid");
+            if (status < 200 || status >= 300) {
+                throw new Failure(errorCode(status, session != null ? connection : null, deadline));
+            }
             if (connection.getContentLengthLong() > MAX_RESPONSE_BYTES) throw new Failure("invalid");
 
             try (InputStream input = connection.getInputStream()) {
@@ -177,6 +247,40 @@ final class OnlineClient {
         }
         remainingMs(deadline);
         return answer;
+    }
+
+    /** Only whitelisted type names influence control flow; provider messages are never kept. */
+    private String errorCode(int status, HttpURLConnection connection, long deadline) {
+        String type = connection == null ? null : errorType(connection, deadline);
+        if ("MissingSessionID".equals(type)) return "session";
+        if ("model_rejected_request".equals(type)) return "rejected";
+        if ("authentication_error".equals(type) || status == 401) return "auth";
+        if ("EntitlementError".equals(type)) return "entitlement";
+        if (status == 403) return "auth";
+        if (status == 429) return "rate";
+        if (status >= 500 && status < 600) return "server";
+        return "invalid";
+    }
+
+    private String errorType(HttpURLConnection connection, long deadline) {
+        try (InputStream error = connection.getErrorStream()) {
+            if (error == null) return null;
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            byte[] buffer = new byte[1024];
+            while (body.size() < MAX_ERROR_BYTES) {
+                remainingMs(deadline);
+                int count = error.read(buffer, 0, Math.min(buffer.length, MAX_ERROR_BYTES - body.size()));
+                if (count < 0) break;
+                body.write(buffer, 0, count);
+            }
+            String text = StandardCharsets.UTF_8.newDecoder()
+                    .decode(ByteBuffer.wrap(body.toByteArray())).toString();
+            Object envelope = new JSONObject(text).opt("error");
+            Object type = envelope instanceof JSONObject ? ((JSONObject) envelope).opt("type") : null;
+            return type instanceof String ? (String) type : null;
+        } catch (IOException | JSONException | RuntimeException | Failure unreadable) {
+            return null;
+        }
     }
 
     /** Mark cancellation immediately, even before a connection has been constructed. */
@@ -207,7 +311,7 @@ final class OnlineClient {
     }
 
     private static byte[] requestBody(String model, String key, String prompt,
-            int maxTokens, double temperature) throws Failure {
+            int maxTokens, double temperature, boolean temperatureField) throws Failure {
         if (model == null || model.isBlank() || prompt == null || prompt.isBlank()
                 || maxTokens <= 0 || !Double.isFinite(temperature)
                 || key == null || key.isEmpty()) {
@@ -222,8 +326,9 @@ final class OnlineClient {
         try {
             JSONObject message = new JSONObject().put("role", "user").put("content", prompt);
             JSONObject body = new JSONObject().put("model", model).put("max_tokens", maxTokens)
-                    .put("temperature", temperature).put("messages", new JSONArray().put(message))
-                    .put("stream", false);
+                    .put("messages", new JSONArray().put(message)).put("stream", false);
+            // Some reasoning models reject sampling fields outright; default is safer.
+            if (temperatureField) body.put("temperature", temperature);
             byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
             if (payload.length > MAX_REQUEST_BYTES) throw new Failure("invalid");
             return payload;

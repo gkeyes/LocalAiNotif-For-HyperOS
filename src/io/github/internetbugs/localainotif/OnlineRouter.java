@@ -64,6 +64,7 @@ final class OnlineRouter {
         private final long[] posted;
         private final long deadline;
         private final boolean sensitiveSource;
+        private final String sessionId = OnlineClient.newSessionId();
         private String failure;
 
         Session(long authorizedRevision, long[] posted, boolean classification, boolean sensitiveSource) {
@@ -99,7 +100,7 @@ final class OnlineRouter {
         TextGenerator generator(double temperature) {
             return (system, user, tokens) -> {
                 if (failure != null || posted == null || snapshot != settings) return "";
-                Response response = request(snapshot, user, tokens, temperature, deadline, false);
+                Response response = request(snapshot, user, tokens, temperature, deadline, false, sessionId);
                 failure = response.error;
                 return response.text;
             };
@@ -120,7 +121,8 @@ final class OnlineRouter {
 
     String test(OnlineStore.Settings snapshot) {
         if (!snapshot.configured()) return "请先填写地址、模型名称和密钥";
-        Response reply = request(snapshot, "连接测试：请只回复 OK。", 32, 0, clock.getAsLong() + SUMMARY_MS, true);
+        Response reply = request(snapshot, "连接测试：请只回复 OK。", 32, 0,
+                clock.getAsLong() + SUMMARY_MS, true, OnlineClient.newSessionId());
         String error = snapshot == settings ? reply.error : "cancelled";
         note(snapshot, error == null ? "测试连接成功" : "测试失败：" + reason(error));
         return error == null ? null : reason(error);
@@ -133,6 +135,9 @@ final class OnlineRouter {
     private static String reason(String code) {
         return switch (code) {
             case "auth" -> "鉴权失败，请检查密钥";
+            case "entitlement" -> "无此模型或订阅权限";
+            case "session" -> "服务未接受会话标识";
+            case "rejected" -> "模型拒绝了请求参数";
             case "rate" -> "请求受限或额度不足";
             case "server" -> "服务暂不可用";
             case "network" -> "网络连接失败";
@@ -150,7 +155,7 @@ final class OnlineRouter {
     }
 
     private Response request(OnlineStore.Settings snapshot, String prompt, int tokens, double temperature,
-                             long deadline, boolean test) {
+                             long deadline, boolean test, String sessionId) {
         OnlineClient client = clients.get();
         FutureTask<Response> work = new FutureTask<>(() -> {
             String key;
@@ -161,7 +166,7 @@ final class OnlineRouter {
             if (settings != snapshot || Thread.currentThread().isInterrupted()) return Response.failed("cancelled");
             try {
                 String text = client.generate(snapshot.url(), snapshot.model(), key, prompt, tokens,
-                        temperature, (int) remaining);
+                        temperature, (int) remaining, sessionId);
                 return new Response(text, null);
             } catch (OnlineClient.Failure failure) { return Response.failed(failure.code); }
         });

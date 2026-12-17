@@ -14,6 +14,8 @@
 
 入口：模块首页 → **在线 API**。先保存 HTTPS 地址，再填写模型名称和密钥。使用 OpenAI 兼容的非流式 Chat Completions 接口；根地址或 `/v1` 会补全为 `/v1/chat/completions`，也可以填写完整路径。不接受明文 HTTP、地址内嵌凭据、查询参数、片段或重定向。点按「测试连接」只发送固定测试语句，不读取通知、不使用自定义模板、不回退本地；即使总开关关闭，也可手动测试，可能计费。
 
+支持 OpenCode（`opencode.ai`）：填写 `/inference` 或 `/inference/go` 会自动补全为 `/openai/v1/chat/completions`，`/openai/v1` 与 `/v1` 形式的根地址也会归一化。官方端点会带本应用自己的 User-Agent 和单个任务内稳定、随机的 `x-opencode-session`，并省略 `temperature` 等采样参数；其他地址保持通用逻辑。目前只实现 Chat Completions 文本接口，不使用 Responses、Gemini 或 Anthropic 协议，也不在线拉取模型目录，模型名请按服务商目录填写。
+
 | 启用在线 API | 敏感通知仅本地处理 | 新任务如何处理 |
 | --- | --- | --- |
 | 关（默认） | 任意 | 仅使用选定的 MNN 或系统 MiMo，不自动向 API 发送通知。 |

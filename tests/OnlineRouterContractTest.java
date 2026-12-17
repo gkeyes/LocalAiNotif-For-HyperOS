@@ -100,6 +100,7 @@ public final class OnlineRouterContractTest {
         classification();
         summaries();
         profileFallback();
+        openCodeSession();
         invalidOnlineExpansion();
         cooldownAndTests();
         cancellationAndBudget();
@@ -263,6 +264,30 @@ public final class OnlineRouterContractTest {
             return "{\"items\":[{\"id\":1,\"class\":\"normal\",\"vip\":false}]}";
         }, List.of("a"), List.of(large), List.of("p"), null, oversized, true);
         check("normal".equals(rows[0][0]) && f.requests.get() == 0, "invalid expansions never sent");
+    }
+
+    private static void openCodeSession() throws Exception {
+        Fixture f = new Fixture();
+        f.router.replace(new OnlineStore.Settings(1, 100, true, true,
+                "https://opencode.ai/inference/go", "fixture", "sealed"));
+        FakeConnection first = f.enqueue(200, "第一次");
+        FakeConnection second = f.enqueue(200, "第二次");
+        var task = f.task(false, 201);
+        check("第一次".equals(task.generator(0.1).generate("", "one", 10)), "first OpenCode answer");
+        check("第二次".equals(task.generator(0.1).generate("", "two", 10)), "second OpenCode answer");
+        String session = first.getRequestProperty("x-opencode-session");
+        check(session != null && session.matches("nf_[0-9a-f]{32}"), "opaque session id");
+        check(session.equals(second.getRequestProperty("x-opencode-session")), "stable within one task");
+        check(first.getRequestProperty("User-Agent").startsWith("LocalAiNotif/"), "own user agent");
+        check(!new JSONObject(first.output.toString(StandardCharsets.UTF_8)).has("temperature"),
+                "official endpoint receives no sampling field");
+
+        f.next.add(fake(403, "{\"error\":{\"type\":\"EntitlementError\",\"message\":\"private provider detail\"}}"));
+        var denied = f.task(false, 202);
+        check(denied.generator(0.1).generate("", "three", 10).isEmpty() && !denied.accepted(true),
+                "entitlement falls back");
+        check(f.router.last().contains("订阅权限") && !f.router.last().contains("private"),
+                "only the safe reason is shown");
     }
 
     private static void cooldownAndTests() throws Exception {

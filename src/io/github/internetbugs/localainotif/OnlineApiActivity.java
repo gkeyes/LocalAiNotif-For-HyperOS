@@ -105,10 +105,11 @@ public final class OnlineApiActivity extends Activity {
 
         content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "服务配置", 20));
         LinearLayout service = HyperSettingsUi.createGroupCard(this, mPalette, 0);
-        mUrlRow = nav("HTTPS 地址", "使用支持 OpenAI 接口的 HTTPS 服务。", "未填写",
+        mUrlRow = nav("HTTPS 地址", "使用支持 OpenAI 接口的 HTTPS 服务，也支持 OpenCode。", "未填写",
                 true, false, v -> {
                     if (canChange()) edit(OnlineApi.URL, "HTTPS 地址", "https://api.example.com/v1",
-                            mSettings.keySet() ? ORIGIN_CHANGE : "HTTPS 地址可填到域名或 /v1，其他路径请填完整接口地址。");
+                            mSettings.keySet() ? ORIGIN_CHANGE
+                                    : "可填域名或 /v1；OpenCode 可填 /inference 或 /inference/go，会自动补全接口路径。其他路径请填完整接口地址。");
                 });
         mUrlRow.summary.setTextDirection(View.TEXT_DIRECTION_LTR);
         mUrlRow.summary.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);
@@ -181,7 +182,7 @@ public final class OnlineApiActivity extends Activity {
         boolean hasModel = loaded && !settings.model().isEmpty();
         boolean hasKey = loaded && settings.keySet();
         mUrlRow.value.setText(!loaded ? "—" : hasUrl ? "已填写" : "未填写");
-        mUrlRow.summary.setText(hasUrl ? settings.url() : "使用支持 OpenAI 接口的 HTTPS 服务。");
+        mUrlRow.summary.setText(hasUrl ? settings.url() : "使用支持 OpenAI 接口的 HTTPS 服务，也支持 OpenCode。");
         mModelRow.value.setText(!loaded ? "—" : hasModel ? "已填写" : "未填写");
         mModelRow.summary.setText(hasModel ? settings.model() : "填写服务商提供的模型名。");
         mKeyRow.value.setText(!loaded ? "—" : hasKey ? "已设置" : "未设置");
