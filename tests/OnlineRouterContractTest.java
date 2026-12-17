@@ -296,11 +296,16 @@ public final class OnlineRouterContractTest {
         check(f.router.last().contains("订阅权限") && !f.router.last().contains("private"),
                 "only the safe reason is shown");
 
-        f.next.add(fake(200, reply("length", "半句")));
+        f.next.add(fake(200, reply("length", "   ")));
         var cut = f.task(false, 203);
         check(cut.generator(0.1).generate("", "four", 10).isEmpty() && !cut.accepted(true),
                 "a length-limited answer is not accepted");
         check(f.router.last().contains("截断"), "truncation has its own reason");
+
+        f.enqueue(200, "半句也可用");
+        var partial = f.task(false, 204);
+        check("半句也可用".equals(partial.generator(0.1).generate("", "five", 10)) && partial.accepted(true),
+                "non-blank truncated text is still validated and used");
     }
 
     private static void cooldownAndTests() throws Exception {

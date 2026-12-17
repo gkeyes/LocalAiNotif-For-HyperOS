@@ -27,9 +27,9 @@ final class Classifier {
     /** 小模型在无思考模式下的安全上限；每批最多 5 条。 */
     private static final int MAX_OUTPUT_TOKENS = 160;
     /** Reasoning models spend completion tokens on hidden work before writing the JSON. */
-    private static final int ONLINE_BASE_OUTPUT_TOKENS = 64;
-    private static final int ONLINE_TOKENS_PER_ITEM = 64;
-    private static final int ONLINE_MAX_OUTPUT_TOKENS = 512;
+    private static final int ONLINE_BASE_OUTPUT_TOKENS = 256;
+    private static final int ONLINE_TOKENS_PER_ITEM = 128;
+    private static final int ONLINE_MAX_OUTPUT_TOKENS = 1024;
 
     private static final java.util.regex.Pattern ITEMS_ENVELOPE =
             java.util.regex.Pattern.compile("\\{\\s*\"items\"\\s*:\\s*\\[");

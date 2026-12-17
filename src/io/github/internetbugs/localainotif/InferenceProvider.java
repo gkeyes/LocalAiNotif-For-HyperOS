@@ -1469,7 +1469,7 @@ public final class InferenceProvider extends ContentProvider {
         String text = target.message(prompts, template, "app", untag(safe(app)), "title", untag(safe(title)),
                 "body", untag(safe(body)));
         // Reasoning models spend part of the completion budget before the visible answer.
-        return generator.generate("", text, target == Target.ONLINE ? 256 : retry ? 64 : 72);
+        return generator.generate("", text, target == Target.ONLINE ? 768 : retry ? 64 : 72);
     }
 
     static String finalizeRecap(String raw, String title, String body, boolean retry) {
@@ -2234,7 +2234,7 @@ public final class InferenceProvider extends ContentProvider {
             LivePrompts.Snapshot prompts, Target target) {
         String prompt = target.message(prompts, TaskPromptDefaults.SINGLE_SHORT,
                 "app", String.valueOf(app), "title", untag(safe(title)), "body", untag(safe(text)));
-        String out = clean(generator.generate("", prompt, target == Target.ONLINE ? 192 : 48), SINGLE_MAX_CHARS);
+        String out = clean(generator.generate("", prompt, target == Target.ONLINE ? 512 : 48), SINGLE_MAX_CHARS);
         return out.isEmpty() ? null : "✨" + out;
     }
 
@@ -2287,7 +2287,7 @@ public final class InferenceProvider extends ContentProvider {
                 .getBoolean(Config.KEY_MERGE_DUPLICATE_NOTIFICATIONS, false);
         int[] repeats = merge ? GroupRepeats.count(messages, titles, GROUP_PROMPT_ITEMS) : null;
         String prompt = buildGroupUserPrompt(app, total, messages, titles, repeats, prompts, target);
-        int tokens = target == Target.ONLINE ? 256 : total <= 3 ? 100 : 120;
+        int tokens = target == Target.ONLINE ? 768 : total <= 3 ? 100 : 120;
         String raw = generator.generate("", prompt, tokens);
         return finalizeGroupSummary(raw, app, total, distinctTitles, messages, titles);
     }

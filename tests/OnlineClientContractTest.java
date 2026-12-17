@@ -145,7 +145,8 @@ public final class OnlineClientContractTest {
                 + "{\"type\":\"text\",\"text\":\"第一段\"},{\"type\":\"text\",\"text\":\"第二段\"}]}}]}";
         equal("第一段第二段", generate(using(fake(200, parts))));
         equal("answer", generate(using(fake(200, "{\"choices\":[{\"message\":{\"content\":\"answer\"}}]}"))));
-        expectFailure("truncated", () -> generate(using(fake(200, reply("length", "partial answer")))));
+        equal("partial answer", generate(using(fake(200, reply("length", "partial answer")))));
+        expectFailure("truncated", () -> generate(using(fake(200, reply("length", "   ")))));
         expectFailure("empty", () -> generate(using(fake(200, reply("stop", "   \n")))));
         expectFailure("format", () -> generate(using(fake(200, reply("stop", 123)))));
         expectFailure("format", () -> generate(using(fake(200, reply("stop", new JSONObject().put("text", "answer"))))));
@@ -157,7 +158,9 @@ public final class OnlineClientContractTest {
                 + "data: [DONE]\n";
         equal("你好", generate(using(fake(200, events))));
         String cut = "data: {\"choices\":[{\"delta\":{\"content\":\"半\"},\"finish_reason\":\"length\"}]}\n";
-        expectFailure("truncated", () -> generate(using(fake(200, cut))));
+        equal("半", generate(using(fake(200, cut))));
+        String blankCut = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n";
+        expectFailure("truncated", () -> generate(using(fake(200, blankCut))));
     }
 
     private static void bounds() throws Exception {

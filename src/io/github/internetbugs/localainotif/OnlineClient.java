@@ -370,9 +370,9 @@ final class OnlineClient {
             JSONArray choices = root.optJSONArray("choices");
             JSONObject choice = choices == null ? null : choices.optJSONObject(0);
             if (choice == null) throw new Failure("invalid");
-            if ("length".equals(choice.opt("finish_reason"))) throw new Failure("truncated");
             // Many compatible gateways omit the field; an explicit non-stop reason is a failure.
-            if (choice.has("finish_reason") && !"stop".equals(choice.opt("finish_reason")))
+            Object finish = choice.opt("finish_reason");
+            if (choice.has("finish_reason") && !"stop".equals(finish) && !"length".equals(finish))
                 throw new Failure("invalid");
             JSONObject message = choice.optJSONObject("message");
             Object rawContent = message == null ? null : message.opt("content");
@@ -380,7 +380,9 @@ final class OnlineClient {
             String content = textContent(rawContent);
             if (content == null) throw new Failure("format");
             String answer = stripThinking(content);
-            if (answer.isBlank()) throw new Failure(content.isBlank() ? "empty" : "invalid");
+            // A length-limited reply is still usable if it has text; the task guard decides.
+            if (answer.isBlank()) throw new Failure("length".equals(finish) ? "truncated"
+                    : content.isBlank() ? "empty" : "invalid");
             return answer;
         } catch (CharacterCodingException | JSONException invalid) {
             throw new Failure("invalid");
@@ -426,9 +428,8 @@ final class OnlineClient {
                 // Ignore one malformed event; the final answer still has to pass the checks below.
             }
         }
-        if ("length".equals(finish)) throw new Failure("truncated");
         String cleaned = stripThinking(answer.toString());
-        if (cleaned.isBlank()) throw new Failure("empty");
+        if (cleaned.isBlank()) throw new Failure("length".equals(finish) ? "truncated" : "empty");
         return cleaned;
     }
 
