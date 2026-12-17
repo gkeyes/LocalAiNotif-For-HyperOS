@@ -16,6 +16,8 @@
 
 支持 OpenCode（`opencode.ai`）：填写 `/inference` 或 `/inference/go` 会自动补全为 `/openai/v1/chat/completions`，`/openai/v1` 与 `/v1` 形式的根地址也会归一化。官方端点会带本应用自己的 User-Agent 和单个任务内稳定、随机的 `x-opencode-session`，并省略 `temperature` 等采样参数；其他地址保持通用逻辑。目前只实现 Chat Completions 文本接口，不使用 Responses、Gemini 或 Anthropic 协议，也不在线拉取模型目录，模型名请按服务商目录填写。
 
+在线结果会区分「返回为空」「被截断」「格式不符」和「未通过内容校验」。思考类模型有额外的输出余量，避免推理过程耗尽上限；文本内容块和非流式的 SSE 响应也可解析。分类只接受完整、可解析的 JSON 对象，摘要仍须通过长度、数字和验证码保真检查，不通过时回退本地。
+
 | 启用在线 API | 敏感通知仅本地处理 | 新任务如何处理 |
 | --- | --- | --- |
 | 关（默认） | 任意 | 仅使用选定的 MNN 或系统 MiMo，不自动向 API 发送通知。 |

@@ -362,20 +362,74 @@ final class OnlineClient {
     private static String parseAnswer(byte[] response) throws Failure {
         try {
             String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(response)).toString();
+            // Some gateways stream even when stream=false; aggregate the deltas safely.
+            if (text.stripLeading().startsWith("data:")) return parseEvents(text);
             new JsonSyntax(text).check();
             JSONObject root = new JSONObject(text);
             if (!root.isNull("error")) throw new Failure("invalid");
             JSONArray choices = root.optJSONArray("choices");
             JSONObject choice = choices == null ? null : choices.optJSONObject(0);
-            if (choice == null || !"stop".equals(choice.opt("finish_reason"))) throw new Failure("invalid");
+            if (choice == null) throw new Failure("invalid");
+            if ("length".equals(choice.opt("finish_reason"))) throw new Failure("truncated");
+            // Many compatible gateways omit the field; an explicit non-stop reason is a failure.
+            if (choice.has("finish_reason") && !"stop".equals(choice.opt("finish_reason")))
+                throw new Failure("invalid");
             JSONObject message = choice.optJSONObject("message");
-            if (message == null || !(message.opt("content") instanceof String)) throw new Failure("invalid");
-            String answer = stripThinking((String) message.opt("content"));
-            if (answer.isBlank()) throw new Failure("invalid");
+            Object rawContent = message == null ? null : message.opt("content");
+            if (rawContent == null || JSONObject.NULL.equals(rawContent)) throw new Failure("empty");
+            String content = textContent(rawContent);
+            if (content == null) throw new Failure("format");
+            String answer = stripThinking(content);
+            if (answer.isBlank()) throw new Failure(content.isBlank() ? "empty" : "invalid");
             return answer;
         } catch (CharacterCodingException | JSONException invalid) {
             throw new Failure("invalid");
         }
+    }
+
+    /** OpenAI-compatible content is a string, but some gateways send text parts. */
+    private static String textContent(Object content) {
+        if (content instanceof String) return (String) content;
+        if (!(content instanceof JSONArray parts)) return null;
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < parts.length(); i++) {
+            Object part = parts.opt(i);
+            if (part instanceof String) {
+                text.append((String) part);
+            } else if (part instanceof JSONObject block) {
+                Object value = block.opt("text");
+                if (!(value instanceof String)) value = block.opt("content");
+                if (value instanceof String) text.append((String) value);
+            }
+        }
+        return text.toString();
+    }
+
+    /** Bounded fallback for an SSE body: only answer deltas and the final finish reason. */
+    private static String parseEvents(String text) throws Failure {
+        StringBuilder answer = new StringBuilder();
+        String finish = null;
+        for (String line : text.split("\n")) {
+            String stripped = line.strip();
+            if (!stripped.startsWith("data:")) continue;
+            String data = stripped.substring("data:".length()).strip();
+            if (data.isEmpty() || "[DONE]".equals(data)) continue;
+            try {
+                JSONArray choices = new JSONObject(data).optJSONArray("choices");
+                JSONObject choice = choices == null ? null : choices.optJSONObject(0);
+                if (choice == null) continue;
+                JSONObject delta = choice.optJSONObject("delta");
+                String content = textContent(delta == null ? null : delta.opt("content"));
+                if (content != null) answer.append(content);
+                if (choice.opt("finish_reason") instanceof String reason) finish = reason;
+            } catch (JSONException malformed) {
+                // Ignore one malformed event; the final answer still has to pass the checks below.
+            }
+        }
+        if ("length".equals(finish)) throw new Failure("truncated");
+        String cleaned = stripThinking(answer.toString());
+        if (cleaned.isBlank()) throw new Failure("empty");
+        return cleaned;
     }
 
     private static String stripThinking(String content) {

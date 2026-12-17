@@ -30,6 +30,7 @@ public final class OnlineClientContractTest {
         urls();
         openCode();
         requestAndOutput();
+        responseShapes();
         failures();
         bounds();
         cancelBeforeConnect();
@@ -122,13 +123,9 @@ public final class OnlineClientContractTest {
 
         for (String invalid : new String[] {"", "{}", "[]", "{not JSON", reply("stop", "answer") + "{}",
                 reply("stop", "answer").replace('"', '\''), reply("stop", "answer") + "\u0000",
-                "{\"choices\":[{\"message\":{\"content\":\"answer\"}}]}",
-                reply("length", "partial answer"), reply("content_filter", "partial answer"),
+                reply("content_filter", "partial answer"),
                 reply("tool_calls", "partial answer"), reply(false, "answer"), reply(JSONObject.NULL, "answer"),
-                reply("stop", 123), reply("stop", new JSONObject().put("text", "answer")),
-                reply("stop", JSONObject.NULL), reply("stop", "   \n"),
                 reply("stop", "<think>reasoning</think>"), reply("stop", "<think>unclosed reasoning"),
-                "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"reasoning_content\":\"secret\"}}]}",
                 "[".repeat(500) + "]".repeat(500)}) {
             expectFailure("invalid", () -> generate(using(fake(200, invalid))));
         }
@@ -141,6 +138,26 @@ public final class OnlineClientContractTest {
         expectFailure("timeout", () -> generate(new OnlineClient(endpoint -> {
             throw new SocketTimeoutException("sensitive URL and credentials must not escape");
         })));
+    }
+
+    private static void responseShapes() throws Exception {
+        String parts = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":["
+                + "{\"type\":\"text\",\"text\":\"第一段\"},{\"type\":\"text\",\"text\":\"第二段\"}]}}]}";
+        equal("第一段第二段", generate(using(fake(200, parts))));
+        equal("answer", generate(using(fake(200, "{\"choices\":[{\"message\":{\"content\":\"answer\"}}]}"))));
+        expectFailure("truncated", () -> generate(using(fake(200, reply("length", "partial answer")))));
+        expectFailure("empty", () -> generate(using(fake(200, reply("stop", "   \n")))));
+        expectFailure("format", () -> generate(using(fake(200, reply("stop", 123)))));
+        expectFailure("format", () -> generate(using(fake(200, reply("stop", new JSONObject().put("text", "answer"))))));
+        expectFailure("empty", () -> generate(using(fake(200, reply("stop", JSONObject.NULL)))));
+        expectFailure("empty", () -> generate(using(fake(200,
+                "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"reasoning_content\":\"secret\"}}]}"))));
+        String events = "data: {\"choices\":[{\"delta\":{\"content\":\"你\"},\"finish_reason\":null}]}\n\n"
+                + "data: {\"choices\":[{\"delta\":{\"content\":\"好\"},\"finish_reason\":\"stop\"}]}\n\n"
+                + "data: [DONE]\n";
+        equal("你好", generate(using(fake(200, events))));
+        String cut = "data: {\"choices\":[{\"delta\":{\"content\":\"半\"},\"finish_reason\":\"length\"}]}\n";
+        expectFailure("truncated", () -> generate(using(fake(200, cut))));
     }
 
     private static void bounds() throws Exception {

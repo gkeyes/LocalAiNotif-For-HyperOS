@@ -138,6 +138,9 @@ final class OnlineRouter {
             case "entitlement" -> "无此模型或订阅权限";
             case "session" -> "服务未接受会话标识";
             case "rejected" -> "模型拒绝了请求参数";
+            case "truncated" -> "在线返回被截断";
+            case "empty" -> "在线返回为空";
+            case "format" -> "在线返回格式不符";
             case "rate" -> "请求受限或额度不足";
             case "server" -> "服务暂不可用";
             case "network" -> "网络连接失败";

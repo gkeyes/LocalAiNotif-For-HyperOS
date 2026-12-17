@@ -26,6 +26,10 @@ final class Classifier {
     private static final int TOKENS_PER_ITEM = 24;
     /** 小模型在无思考模式下的安全上限；每批最多 5 条。 */
     private static final int MAX_OUTPUT_TOKENS = 160;
+    /** Reasoning models spend completion tokens on hidden work before writing the JSON. */
+    private static final int ONLINE_BASE_OUTPUT_TOKENS = 64;
+    private static final int ONLINE_TOKENS_PER_ITEM = 64;
+    private static final int ONLINE_MAX_OUTPUT_TOKENS = 512;
 
     private static final java.util.regex.Pattern ITEMS_ENVELOPE =
             java.util.regex.Pattern.compile("\\{\\s*\"items\"\\s*:\\s*\\[");
@@ -52,7 +56,8 @@ final class Classifier {
                 prompt = null; // Let the local model handle the missing rows without a network call.
             }
             String raw = prompt == null ? null : route.generator(temperature).generate("", prompt,
-                    Math.min(BASE_OUTPUT_TOKENS + TOKENS_PER_ITEM * remote.size(), MAX_OUTPUT_TOKENS));
+                    Math.min(ONLINE_BASE_OUTPUT_TOKENS + ONLINE_TOKENS_PER_ITEM * remote.size(),
+                            ONLINE_MAX_OUTPUT_TOKENS));
             String[][] predictions = new String[remote.size()][2];
             parseJson(raw, predictions, true);
             boolean complete = true;
@@ -136,7 +141,9 @@ final class Classifier {
     }
 
     private static void parseJson(String raw, String[][] result, boolean online) {
-        if (raw == null || (online && (!raw.startsWith("{") || !OnlineClient.validJson(raw)))) return;
+        if (raw == null) return;
+        if (online) raw = onlineJson(raw);
+        if (online && (!raw.startsWith("{") || !OnlineClient.validJson(raw))) return;
         int close = raw.lastIndexOf("</think>");
         if (close >= 0) raw = raw.substring(close + "</think>".length());
         if (raw.contains("<think>")) return;
@@ -177,6 +184,14 @@ final class Classifier {
             result[idx][0] = cls;
             result[idx][1] = vip ? "true" : "false";
         }
+    }
+
+    /** Remove exactly one markdown fence; never salvage prose around the object. */
+    private static String onlineJson(String raw) {
+        String text = raw.trim();
+        if (!text.startsWith("```")) return text;
+        int line = text.indexOf('\n'), end = text.lastIndexOf("```");
+        return line < 0 || end <= line ? text : text.substring(line + 1, end).trim();
     }
 
     /** Exclusive end of one object, or the end of a truncated response. */

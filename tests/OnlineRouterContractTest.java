@@ -160,8 +160,15 @@ public final class OnlineRouterContractTest {
         check(local.get().startsWith("本地分类|3|") && local.get().endsWith("/no_think"), "MNN supplement has its own prompt");
         check(local.get().contains("992812") && local.get().contains("B-body") && local.get().contains("D-hidden")
                 && !local.get().contains("A-body") && !local.get().contains("C-body"), "no second generation of valid ids");
+        check(new JSONObject(mock.output.toString(StandardCharsets.UTF_8)).getInt("max_tokens") > 160,
+                "reasoning models get online headroom");
         check(rows[0][1].equals("false") && rows[1][1].equals("true") && rows[2][0].equals("normal")
                 && rows[3][0].equals("noise") && rows[4][1].equals("true"), "merged in original order");
+        f.enqueue(200, "```json\n{\"items\":[{\"id\":1,\"class\":\"important\",\"vip\":true}]}\n```");
+        String[][] fenced = Classifier.routed(f.task(true, 211), 0, 0.1,
+                mask -> {throw new AssertionError("loaded local");}, List.of("a"), List.of("b"),
+                List.of("c"), null, PROMPTS, true);
+        check("true".equals(fenced[0][1]), "one fenced JSON object is accepted online");
         String one = "{\"id\":1,\"class\":\"important\",\"vip\":true}";
         f.enqueue(200, "{\"items\":[" + one + "]}");
         String[][] complete = Classifier.routed(f.task(true, 211), 0, 0.1, mask -> {throw new AssertionError("loaded local");},
@@ -288,6 +295,12 @@ public final class OnlineRouterContractTest {
                 "entitlement falls back");
         check(f.router.last().contains("订阅权限") && !f.router.last().contains("private"),
                 "only the safe reason is shown");
+
+        f.next.add(fake(200, reply("length", "半句")));
+        var cut = f.task(false, 203);
+        check(cut.generator(0.1).generate("", "four", 10).isEmpty() && !cut.accepted(true),
+                "a length-limited answer is not accepted");
+        check(f.router.last().contains("截断"), "truncation has its own reason");
     }
 
     private static void cooldownAndTests() throws Exception {
