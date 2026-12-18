@@ -124,7 +124,7 @@ public final class OnlineApiActivity extends Activity {
         mModelRow.summary.setEllipsize(TextUtils.TruncateAt.END);
         service.addView(mModelRow.row);
         service.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
-        mEffortRow = nav("思考强度", "仅影响在线 API。关闭最快，低、中、高逐级增加思考深度。", "",
+        mEffortRow = nav("思考强度", "仅影响在线 API。关闭最快，低、中、高逐级增加思考深度。", "—",
                 false, false, v -> chooseEffort());
         service.addView(mEffortRow.row);
         service.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
@@ -190,6 +190,7 @@ public final class OnlineApiActivity extends Activity {
         mUrlRow.summary.setText(hasUrl ? settings.url() : "使用支持 OpenAI 接口的 HTTPS 服务，也支持 OpenCode。");
         mModelRow.value.setText(!loaded ? "—" : hasModel ? "已填写" : "未填写");
         mModelRow.summary.setText(hasModel ? settings.model() : "填写服务商提供的模型名。");
+        mEffortRow.value.setVisibility(View.VISIBLE);
         mEffortRow.value.setText(loaded ? effortLabel(settings.effort()) : "—");
         mKeyRow.value.setText(!loaded ? "—" : hasKey ? "已设置" : "未设置");
         mKeyRow.summary.setText(!hasUrl ? "先保存 HTTPS 地址。"
