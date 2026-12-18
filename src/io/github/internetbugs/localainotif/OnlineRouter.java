@@ -119,13 +119,25 @@ final class OnlineRouter {
         }
     }
 
-    String test(OnlineStore.Settings snapshot) {
-        if (!snapshot.configured()) return "请先填写地址、模型名称和密钥";
-        Response reply = request(snapshot, "连接测试：请只回复 OK。", 32, 0,
-                clock.getAsLong() + SUMMARY_MS, true, OnlineClient.newSessionId());
+    /** Synthetic notification round trip; contains no real notification or credential. */
+    record TestReport(boolean ok, String status, String request, String reasoning,
+                      String answer, long elapsedMs) {}
+
+    TestReport test(OnlineStore.Settings snapshot) {
+        if (!snapshot.configured()) {
+            return new TestReport(false, "请先填写地址、模型名称和密钥", "", "", "", 0);
+        }
+        long started = clock.getAsLong();
+        String items = "id:1 | 包名:com.example.test | 通道:测试\n"
+                + "标题:测试通知\n内容:今晚 8 点在三楼开会，请提前十分钟到达。\n";
+        String prompt = TextGenerator.Target.ONLINE.message(LivePrompts.defaults(),
+                TaskPromptDefaults.CLASSIFY_BATCH, "count", "1", "items", items);
+        Response reply = request(snapshot, prompt, 512, 0,
+                started + SUMMARY_MS, true, OnlineClient.newSessionId());
         String error = snapshot == settings ? reply.error : "cancelled";
         note(snapshot, error == null ? "测试连接成功" : "测试失败：" + reason(error));
-        return error == null ? null : reason(error);
+        return new TestReport(error == null, error == null ? "成功" : reason(error),
+                reply.request, reply.reasoning, reply.text, clock.getAsLong() - started);
     }
 
     private synchronized void note(OnlineStore.Settings snapshot, String message) {
@@ -153,8 +165,8 @@ final class OnlineRouter {
         };
     }
 
-    private record Response(String text, String error) {
-        static Response failed(String code) { return new Response("", code); }
+    private record Response(String text, String error, String request, String reasoning) {
+        static Response failed(String code) { return new Response("", code, "", ""); }
     }
 
     private Response request(OnlineStore.Settings snapshot, String prompt, int tokens, double temperature,
@@ -168,10 +180,10 @@ final class OnlineRouter {
             if (remaining <= 0) return Response.failed("timeout");
             if (settings != snapshot || Thread.currentThread().isInterrupted()) return Response.failed("cancelled");
             try {
-                String text = client.generate(snapshot.url(), snapshot.model(), key, prompt, tokens,
-                        temperature, (int) remaining, sessionId);
-                return new Response(text, null);
-            } catch (OnlineClient.Failure failure) { return Response.failed(failure.code); }
+                OnlineClient.Probe probe = client.probe(snapshot.url(), snapshot.model(), key, prompt, tokens,
+                        temperature, (int) remaining, sessionId, snapshot.effort());
+                return new Response(probe.answer(), probe.failure(), probe.request(), probe.reasoning());
+            } catch (RuntimeException failure) { return Response.failed("invalid"); }
         });
         synchronized (this) {
             if (settings != snapshot || (!test && !snapshot.enabled())) return Response.failed("cancelled");

@@ -38,6 +38,7 @@ public final class OnlineApiActivity extends Activity {
     private HyperSettingsUi.SwitchRowParts mSensitiveRow;
     private HyperSettingsUi.NavRowParts mUrlRow;
     private HyperSettingsUi.NavRowParts mModelRow;
+    private HyperSettingsUi.NavRowParts mEffortRow;
     private HyperSettingsUi.NavRowParts mKeyRow;
     private HyperSettingsUi.NavRowParts mDeleteRow;
     private HyperSettingsUi.NavRowParts mTestRow;
@@ -123,6 +124,10 @@ public final class OnlineApiActivity extends Activity {
         mModelRow.summary.setEllipsize(TextUtils.TruncateAt.END);
         service.addView(mModelRow.row);
         service.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
+        mEffortRow = nav("思考强度", "仅影响在线 API。关闭最快，低、中、高逐级增加思考深度。", "",
+                false, false, v -> chooseEffort());
+        service.addView(mEffortRow.row);
+        service.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
         mKeyRow = nav("API 密钥", "先保存 HTTPS 地址。已保存的密钥不会显示。", "未设置",
                 false, false, v -> {
                     if (canChange()) edit(OnlineApi.KEY, mSettings.keySet() ? "更换 API 密钥" : "设置 API 密钥",
@@ -185,6 +190,7 @@ public final class OnlineApiActivity extends Activity {
         mUrlRow.summary.setText(hasUrl ? settings.url() : "使用支持 OpenAI 接口的 HTTPS 服务，也支持 OpenCode。");
         mModelRow.value.setText(!loaded ? "—" : hasModel ? "已填写" : "未填写");
         mModelRow.summary.setText(hasModel ? settings.model() : "填写服务商提供的模型名。");
+        mEffortRow.value.setText(loaded ? effortLabel(settings.effort()) : "—");
         mKeyRow.value.setText(!loaded ? "—" : hasKey ? "已设置" : "未设置");
         mKeyRow.summary.setText(!hasUrl ? "先保存 HTTPS 地址。"
                 : hasKey ? "点按更换。已保存的密钥不会显示。" : "点按输入密钥，不会回显。");
@@ -201,6 +207,7 @@ public final class OnlineApiActivity extends Activity {
         actionable(mSensitiveRow.row, editable);
         actionable(mUrlRow.row, editable);
         actionable(mModelRow.row, editable);
+        actionable(mEffortRow.row, editable);
         actionable(mKeyRow.row, editable && !mSettings.url().isEmpty());
         actionable(mDeleteRow.row, editable && mSettings.keySet());
         actionable(mTestRow.row, editable && mSettings.configured());
@@ -252,6 +259,67 @@ public final class OnlineApiActivity extends Activity {
             delta.putString(OnlineApi.KEY, "");
             save(delta);
         });
+    }
+
+    private void chooseEffort() {
+        if (!canChange() || mDialog != null) return;
+        Dialog dialog = HyperSettingsUi.createBottomSheetDialog(this, mPalette);
+        LinearLayout card = HyperSettingsUi.createDialogCard(this, mPalette);
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp(20), dp(18), dp(20), dp(12));
+        TextView heading = new TextView(this);
+        heading.setText("思考强度");
+        heading.setTextSize(17.5f);
+        heading.setTypeface(HyperSettingsUi.typeface(500));
+        heading.setTextColor(mPalette.textPrimary);
+        sheet.addView(heading);
+        TextView info = new TextView(this);
+        info.setText("仅影响在线 API。关闭最快；不同服务商会按自身支持的档位映射，被拒绝时自动去掉该参数重试。");
+        info.setTextSize(13.5f);
+        info.setLineSpacing(dp(3), 1.0f);
+        info.setTextColor(mPalette.textSecondary);
+        info.setPadding(0, dp(6), 0, 0);
+        sheet.addView(info);
+        for (OnlineStore.Effort effort : OnlineStore.Effort.values()) {
+            TextView choice = HyperSettingsUi.createSheetButton(this, mPalette, effortLabel(effort),
+                    mSettings.effort() == effort ? HyperSettingsUi.CapsuleStyle.PRIMARY_BLUE
+                            : HyperSettingsUi.CapsuleStyle.SECONDARY_GRAY);
+            choice.setMinHeight(dp(46));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            params.topMargin = dp(8);
+            choice.setOnClickListener(v -> {
+                if (!canChange() || mDialog != dialog || !dialog.isShowing()) return;
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                dialog.dismiss();
+                Bundle delta = new Bundle();
+                delta.putString(OnlineApi.EFFORT, effort.wire);
+                save(delta);
+            });
+            sheet.addView(choice, params);
+        }
+        TextView cancel = HyperSettingsUi.createSheetButton(this, mPalette, "取消",
+                HyperSettingsUi.CapsuleStyle.SECONDARY_GRAY);
+        cancel.setMinHeight(dp(46));
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cancelParams.topMargin = dp(12);
+        sheet.addView(cancel, cancelParams);
+        card.addView(sheet);
+        HyperSettingsUi.attachBottomSheetContent(this, dialog, card);
+        trackDialog(dialog, null);
+        dialog.show();
+    }
+
+    private static String effortLabel(OnlineStore.Effort effort) {
+        return switch (effort) {
+            case OFF -> "关闭";
+            case LOW -> "低";
+            case MEDIUM -> "中";
+            case HIGH -> "高";
+        };
     }
 
     private void confirm(String title, String body, String button, boolean destructive, Runnable action) {
@@ -532,10 +600,32 @@ public final class OnlineApiActivity extends Activity {
                 mSettings = latest;
                 render(!reading && !testing);
                 if (editorResult != null) editorResult.accept(message);
-                if (message != null && mResumed && (editorResult == null || mDialog == null || mReadFailed))
+                boolean reported = testing && reply != null && reply.containsKey(OnlineApi.TEST_REQUEST);
+                if (reported) showTestReport(reply);
+                if (!reported && message != null && mResumed
+                        && (editorResult == null || mDialog == null || mReadFailed))
                     Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
             });
         });
+    }
+
+    private void showTestReport(Bundle reply) {
+        if (!mResumed || isFinishing() || isDestroyed() || mDialog != null || mSettings == null) return;
+        String request = reply.getString(OnlineApi.TEST_REQUEST, "");
+        String reasoning = reply.getString(OnlineApi.TEST_REASONING, "");
+        String answer = reply.getString(OnlineApi.TEST_ANSWER, "");
+        StringBuilder body = new StringBuilder()
+                .append("地址：").append(mSettings.url()).append('\n')
+                .append("模型：").append(mSettings.model()).append('\n')
+                .append("思考强度：").append(effortLabel(mSettings.effort())).append('\n')
+                .append("耗时：").append(reply.getLong(OnlineApi.TEST_ELAPSED)).append(" 毫秒\n")
+                .append("结果：").append(reply.getString(OnlineApi.TEST_STATUS, "")).append("\n\n")
+                .append("【发送的内容】\n").append(request.isEmpty() ? "（无）" : request).append("\n\n")
+                .append("【模型的思考】\n").append(reasoning.isEmpty() ? "（未返回）" : reasoning).append("\n\n")
+                .append("【最终回答】\n").append(answer.isEmpty() ? "（空）" : answer);
+        Dialog report = HyperSettingsUi.showConfirmDialog(this, mPalette, "测试详情",
+                body.toString(), "关闭", false, () -> {});
+        trackDialog(report, null);
     }
 
     private Bundle call(String method, Bundle input) {
@@ -561,7 +651,8 @@ public final class OnlineApiActivity extends Activity {
     }
 
     private record Settings(boolean enabled, boolean sensitiveLocal, String url, String model, boolean keySet,
-                            String last, long revision, String backend, boolean localAvailable) {
+                            String last, long revision, String backend, boolean localAvailable,
+                            OnlineStore.Effort effort) {
         boolean configured() {
             return !url.isEmpty() && !model.isEmpty() && keySet;
         }
@@ -572,7 +663,12 @@ public final class OnlineApiActivity extends Activity {
                     payload.getString(OnlineApi.URL, ""), payload.getString(OnlineApi.MODEL, ""),
                     payload.getBoolean(OnlineApi.KEY_SET), payload.getString(OnlineApi.LAST, ""),
                     payload.getLong(OnlineApi.REVISION), payload.getString(Config.KEY_INFERENCE_BACKEND),
-                    payload.getBoolean(OnlineApi.LOCAL_AVAILABLE));
+                    payload.getBoolean(OnlineApi.LOCAL_AVAILABLE), effort(payload.getString(OnlineApi.EFFORT)));
+        }
+
+        private static OnlineStore.Effort effort(String wire) {
+            try { return OnlineStore.Effort.parse(wire); }
+            catch (IllegalArgumentException invalid) { return OnlineStore.Effort.OFF; }
         }
     }
 }

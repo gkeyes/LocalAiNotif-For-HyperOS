@@ -1,11 +1,15 @@
 package io.github.internetbugs.localainotif;
 
 import java.io.IOException;
+import java.io.BufferedOutputStream;
+import java.io.DataOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.CRC32;
+import java.util.zip.CheckedOutputStream;
 
 /** No Android service or JSON implementation required. Only synthetic settings under the test's temp dir. */
 public final class OnlinePolicyContractTest {
@@ -33,36 +37,56 @@ public final class OnlinePolicyContractTest {
         OnlineStore store = new OnlineStore(dir, FAKE);
         var fresh = store.read();
         check(!fresh.enabled() && fresh.sensitiveLocal() && fresh.routeVersion() == 0, "new install or upgrade");
-        rejected(() -> store.save(fresh, 0, true, null, true, null, null, null, 100));
-        rejected(() -> store.save(fresh, 0, null, false, false, null, null, null, 100));
-        rejected(() -> store.save(fresh, 0, null, null, false, "http://fixture.invalid", null, KEY, 100));
-        rejected(() -> store.save(fresh, 0, null, null, false, URL, null, KEY + "\n", 100));
-        var configured = store.save(fresh, 0, null, null, false, URL, "model-a", KEY, 100);
+        rejected(() -> store.save(fresh, 0, true, null, true, null, null, null, null, 100));
+        rejected(() -> store.save(fresh, 0, null, false, false, null, null, null, null, 100));
+        rejected(() -> store.save(fresh, 0, null, null, false, "http://fixture.invalid", null, KEY, null, 100));
+        rejected(() -> store.save(fresh, 0, null, null, false, URL, null, KEY + "\n", null, 100));
+        var configured = store.save(fresh, 0, null, null, false, URL, "model-a", KEY, null, 100);
         check(!configured.enabled() && configured.configured() && configured.routeVersion() == 0, "save is not opt-in");
         Path file = dir.resolve("online-api-v1.bin");
         check(!Files.readString(file, StandardCharsets.ISO_8859_1).contains(KEY), "only sealed credential stored");
         check(!configured.toString().contains(URL) && !configured.toString().contains("opaque"), "no settings dump");
-        rejected(() -> store.save(configured, 1, true, null, false, null, null, null, 200));
-        rejected(() -> store.save(configured, 0, true, null, true, null, null, null, 200));
-        var enabled = store.save(configured, 1, true, null, true, null, null, null, 200);
+        rejected(() -> store.save(configured, 1, true, null, false, null, null, null, null, 200));
+        rejected(() -> store.save(configured, 0, true, null, true, null, null, null, null, 200));
+        var enabled = store.save(configured, 1, true, null, true, null, null, null, null, 200);
         check(enabled.equals(new OnlineStore(dir, FAKE).read()) && enabled.routeVersion() == 2
                 && enabled.since() == 200 && enabled.sensitiveLocal(), "durable restart and consent timestamp");
-        var relaxed = store.save(enabled, 2, null, false, true, null, null, null, 300);
+        var relaxed = store.save(enabled, 2, null, false, true, null, null, null, null, 300);
         check(relaxed.enabled() && !relaxed.sensitiveLocal() && relaxed.since() == 300, "second opt-in independent");
-        var off = store.save(relaxed, 3, false, null, false, null, null, null, 400);
+        var off = store.save(relaxed, 3, false, null, false, null, null, null, null, 400);
         check(off.configured() && !off.sensitiveLocal() && off.routeVersion() == 0, "off preserves other settings");
-        var back = store.save(off, 4, true, null, true, URL + ":443/other", null, null, 500);
+        var back = store.save(off, 4, true, null, true, URL + ":443/other", null, null, null, 500);
         check(back.enabled() && !back.sensitiveLocal() && back.since() == 500, "same HTTPS origin keeps credential");
-        var safer = store.save(back, 5, null, true, false, null, null, null, 600);
+        var safer = store.save(back, 5, null, true, false, null, null, null, null, 600);
         check(safer.enabled() && safer.sensitiveLocal(), "protection can be restored without disabling API");
-        var moved = store.save(safer, 6, null, null, false, URL + ":8443", null, null, 700);
+        var moved = store.save(safer, 6, null, null, false, URL + ":8443", null, null, null, 700);
         check(!moved.enabled() && moved.sealed().isEmpty() && store.read().equals(moved), "port change clears atomically");
-        var next = store.save(moved, 7, true, null, true, null, null, KEY, 800);
-        var changed = store.save(next, 8, null, null, false, "https://other.invalid", null, null, 900);
+        var next = store.save(moved, 7, true, null, true, null, null, KEY, null, 800);
+        var changed = store.save(next, 8, null, null, false, "https://other.invalid", null, null, null, 900);
         check(!changed.enabled() && !changed.configured(), "host change clears");
-        var reset = store.save(changed, 9, true, null, true, null, null, KEY, 1000);
-        var removed = store.save(reset, 10, null, null, false, null, null, "", 1100);
+        var reset = store.save(changed, 9, true, null, true, null, null, KEY, null, 1000);
+        var removed = store.save(reset, 10, null, null, false, null, null, "", null, 1100);
         check(!removed.enabled() && removed.sealed().isEmpty() && !removed.url().isEmpty(), "explicit delete");
+        check(removed.effort() == OnlineStore.Effort.OFF, "legacy setting keeps the model's own effort");
+        var effort = store.save(removed, 11, null, null, false, null, null, null, OnlineStore.Effort.HIGH, 1200);
+        check(effort.effort() == OnlineStore.Effort.HIGH && store.read().equals(effort), "effort persists");
+        check(store.save(effort, 12, null, null, false, null, null, null, null, 1300) == effort,
+                "omitting effort keeps it");
+
+        Path legacy = Files.createDirectory(dir.resolve("legacy"));
+        CRC32 crc = new CRC32();
+        try (DataOutputStream out = new DataOutputStream(new CheckedOutputStream(
+                new BufferedOutputStream(Files.newOutputStream(legacy.resolve("online-api-v1.bin"))), crc))) {
+            out.writeInt(0x4e415031);
+            out.writeLong(3); out.writeLong(100);
+            out.writeBoolean(false); out.writeBoolean(true);
+            out.writeUTF(OnlineClient.validateUrl(URL)); out.writeUTF("model-a"); out.writeUTF("opaque");
+            out.writeLong(crc.getValue());
+        }
+        var upgraded = new OnlineStore(legacy, FAKE).read();
+        check(upgraded.revision() == 3 && upgraded.configured()
+                && upgraded.effort() == OnlineStore.Effort.OFF, "NAP1 upgrade defaults to model effort");
+
         byte[] damaged = Files.readAllBytes(file);
         damaged[21] ^= 1; // toggle just the sensitive-local bit
         Files.write(file, damaged);

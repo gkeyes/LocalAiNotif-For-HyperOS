@@ -46,6 +46,10 @@ final class OnlineClient {
     private final AtomicBoolean used = new AtomicBoolean();
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private final AtomicReference<HttpURLConnection> active = new AtomicReference<>();
+    private String lastRequest = "", lastReasoning = "";
+
+    /** Last bounded request body and reply reasoning, for the synthetic settings test only. */
+    record Probe(String request, String reasoning, String answer, String failure) {}
 
     @FunctionalInterface
     interface ConnectionFactory {
@@ -154,6 +158,12 @@ final class OnlineClient {
 
     String generate(String url, String model, String key, String prompt,
             int maxTokens, double temperature, int timeoutMs, String sessionId) throws Failure {
+        return generate(url, model, key, prompt, maxTokens, temperature, timeoutMs, sessionId, null);
+    }
+
+    String generate(String url, String model, String key, String prompt,
+            int maxTokens, double temperature, int timeoutMs, String sessionId,
+            OnlineStore.Effort effort) throws Failure {
         long started = System.nanoTime();
         if (cancelled.get()) throw new Failure("cancelled");
         if (!used.compareAndSet(false, true)) throw new Failure("config");
@@ -172,23 +182,41 @@ final class OnlineClient {
                 ? sessionId != null && SESSION_HEADER_VALUE.matcher(sessionId).matches() ? sessionId : newSessionId()
                 : null;
         boolean temperatureField = !openCode;
+        boolean reasoning = effort != null;
         for (int attempt = 0; ; attempt++) {
             try {
                 return attempt(endpoint, model, key, prompt, maxTokens, temperature,
-                        temperatureField, session, deadline);
+                        temperatureField, session, reasoning ? effort : null, deadline);
             } catch (Failure failed) {
                 // MissingSessionID can be retried once; official endpoints already omit the
-                // sampling fields that reasoning models reject, so nothing else is retried.
+                // sampling fields that reasoning models reject. A rejected reasoning field is
+                // dropped once rather than losing the whole answer.
                 boolean retry = attempt == 0 && !cancelled.get() && deadline - System.nanoTime() > 0
-                        && "session".equals(failed.code) && session != null;
+                        && (("session".equals(failed.code) && session != null)
+                        || ("rejected".equals(failed.code) && reasoning));
                 if (!retry) throw failed;
+                if ("rejected".equals(failed.code)) reasoning = false;
             }
         }
     }
 
+    Probe probe(String url, String model, String key, String prompt, int maxTokens,
+            double temperature, int timeoutMs, String sessionId, OnlineStore.Effort effort) {
+        lastRequest = "";
+        lastReasoning = "";
+        try {
+            String answer = generate(url, model, key, prompt, maxTokens, temperature, timeoutMs, sessionId, effort);
+            return new Probe(lastRequest, lastReasoning, answer, null);
+        } catch (Failure failed) {
+            return new Probe(lastRequest, lastReasoning, "", failed.code);
+        }
+    }
+
     private String attempt(URL endpoint, String model, String key, String prompt, int maxTokens,
-            double temperature, boolean temperatureField, String session, long deadline) throws Failure {
-        byte[] payload = requestBody(model, key, prompt, maxTokens, temperature, temperatureField);
+            double temperature, boolean temperatureField, String session,
+            OnlineStore.Effort effort, long deadline) throws Failure {
+        byte[] payload = requestBody(model, key, prompt, maxTokens, temperature, temperatureField, endpoint, effort);
+        lastRequest = new String(payload, StandardCharsets.UTF_8);
         remainingMs(deadline);
         HttpURLConnection connection = null;
         String answer;
@@ -224,7 +252,8 @@ final class OnlineClient {
             int status = connection.getResponseCode();
             remainingMs(deadline);
             if (status < 200 || status >= 300) {
-                throw new Failure(errorCode(status, session != null ? connection : null, deadline));
+                // Read only the bounded error type; the provider's message is never kept.
+                throw new Failure(errorCode(status, connection, deadline));
             }
             if (connection.getContentLengthLong() > MAX_RESPONSE_BYTES) throw new Failure("invalid");
 
@@ -277,6 +306,11 @@ final class OnlineClient {
                     .decode(ByteBuffer.wrap(body.toByteArray())).toString();
             Object envelope = new JSONObject(text).opt("error");
             Object type = envelope instanceof JSONObject ? ((JSONObject) envelope).opt("type") : null;
+            Object parameter = envelope instanceof JSONObject ? ((JSONObject) envelope).opt("param") : null;
+            if ("invalid_request_error".equals(type) && parameter instanceof String field
+                    && ("reasoning_effort".equals(field) || "thinking".equals(field) || "temperature".equals(field))) {
+                return "model_rejected_request";
+            }
             return type instanceof String ? (String) type : null;
         } catch (IOException | JSONException | RuntimeException | Failure unreadable) {
             return null;
@@ -311,7 +345,8 @@ final class OnlineClient {
     }
 
     private static byte[] requestBody(String model, String key, String prompt,
-            int maxTokens, double temperature, boolean temperatureField) throws Failure {
+            int maxTokens, double temperature, boolean temperatureField, URL endpoint,
+            OnlineStore.Effort effort) throws Failure {
         if (model == null || model.isBlank() || prompt == null || prompt.isBlank()
                 || maxTokens <= 0 || !Double.isFinite(temperature)
                 || key == null || key.isEmpty()) {
@@ -329,12 +364,33 @@ final class OnlineClient {
                     .put("messages", new JSONArray().put(message)).put("stream", false);
             // Some reasoning models reject sampling fields outright; default is safer.
             if (temperatureField) body.put("temperature", temperature);
+            reasoning(body, endpoint, effort);
             byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
             if (payload.length > MAX_REQUEST_BYTES) throw new Failure("invalid");
             return payload;
         } catch (JSONException invalid) {
             throw new Failure("config");
         }
+    }
+
+    /** One control, mapped to what each named provider actually accepts. */
+    private static void reasoning(JSONObject body, URL endpoint, OnlineStore.Effort effort) throws JSONException {
+        if (effort == null) return;
+        String host = endpoint.getHost() == null ? "" : endpoint.getHost().toLowerCase(Locale.ROOT);
+        boolean deepSeek = "deepseek.com".equals(host) || host.endsWith(".deepseek.com");
+        boolean miniMax = host.contains("minimax");
+        if (effort == OnlineStore.Effort.OFF) {
+            if (deepSeek || miniMax) body.put("thinking", new JSONObject().put("type", "disabled"));
+            else body.put("reasoning_effort", "none");
+            return;
+        }
+        // DeepSeek accepts only low/high/max; medium maps to its high tier and high to max.
+        String level = deepSeek ? switch (effort) {
+            case LOW -> "low";
+            case HIGH -> "max";
+            default -> "high";
+        } : effort.wire;
+        body.put("reasoning_effort", level);
     }
 
     private byte[] readResponse(InputStream input, long deadline) throws IOException, Failure {
@@ -359,7 +415,7 @@ final class OnlineClient {
         } catch (Failure invalid) { return false; }
     }
 
-    private static String parseAnswer(byte[] response) throws Failure {
+    private String parseAnswer(byte[] response) throws Failure {
         try {
             String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(response)).toString();
             // Some gateways stream even when stream=false; aggregate the deltas safely.
@@ -375,6 +431,7 @@ final class OnlineClient {
             if (choice.has("finish_reason") && !"stop".equals(finish) && !"length".equals(finish))
                 throw new Failure("invalid");
             JSONObject message = choice.optJSONObject("message");
+            lastReasoning = reasoningText(message);
             Object rawContent = message == null ? null : message.opt("content");
             if (rawContent == null || JSONObject.NULL.equals(rawContent)) throw new Failure("empty");
             String content = textContent(rawContent);
@@ -387,6 +444,16 @@ final class OnlineClient {
         } catch (CharacterCodingException | JSONException invalid) {
             throw new Failure("invalid");
         }
+    }
+
+    /** Reasoning fields are display-only; they never become the answer. */
+    private static String reasoningText(JSONObject message) {
+        if (message == null) return "";
+        for (String field : new String[] {"reasoning_content", "reasoning"}) {
+            String text = textContent(message.opt(field));
+            if (text != null && !text.isBlank()) return text;
+        }
+        return "";
     }
 
     /** OpenAI-compatible content is a string, but some gateways send text parts. */
@@ -408,8 +475,9 @@ final class OnlineClient {
     }
 
     /** Bounded fallback for an SSE body: only answer deltas and the final finish reason. */
-    private static String parseEvents(String text) throws Failure {
+    private String parseEvents(String text) throws Failure {
         StringBuilder answer = new StringBuilder();
+        StringBuilder reasoning = new StringBuilder();
         String finish = null;
         for (String line : text.split("\n")) {
             String stripped = line.strip();
@@ -423,11 +491,14 @@ final class OnlineClient {
                 JSONObject delta = choice.optJSONObject("delta");
                 String content = textContent(delta == null ? null : delta.opt("content"));
                 if (content != null) answer.append(content);
+                String thought = reasoningText(delta);
+                if (!thought.isEmpty()) reasoning.append(thought);
                 if (choice.opt("finish_reason") instanceof String reason) finish = reason;
             } catch (JSONException malformed) {
                 // Ignore one malformed event; the final answer still has to pass the checks below.
             }
         }
+        lastReasoning = reasoning.toString();
         String cleaned = stripThinking(answer.toString());
         if (cleaned.isBlank()) throw new Failure("length".equals(finish) ? "truncated" : "empty");
         return cleaned;

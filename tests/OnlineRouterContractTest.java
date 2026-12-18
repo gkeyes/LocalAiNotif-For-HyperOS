@@ -61,7 +61,8 @@ public final class OnlineRouterContractTest {
         }
         @Override public String seal(String url, String key) { throw new AssertionError(); }
         OnlineStore.Settings settings(int revision, boolean enabled, boolean protect) {
-            return new OnlineStore.Settings(revision, enabled ? 100 : 0, enabled, protect, URL, "fixture", "sealed");
+            return new OnlineStore.Settings(revision, enabled ? 100 : 0, enabled, protect, URL, "fixture", "sealed",
+                    OnlineStore.Effort.OFF);
         }
         OnlineRouter.Session task(boolean classify, long... times) {
             return router.new Session(router.settings().routeVersion(), times, classify, false);
@@ -276,7 +277,7 @@ public final class OnlineRouterContractTest {
     private static void openCodeSession() throws Exception {
         Fixture f = new Fixture();
         f.router.replace(new OnlineStore.Settings(1, 100, true, true,
-                "https://opencode.ai/inference/go", "fixture", "sealed"));
+                "https://opencode.ai/inference/go", "fixture", "sealed", OnlineStore.Effort.LOW));
         FakeConnection first = f.enqueue(200, "第一次");
         FakeConnection second = f.enqueue(200, "第二次");
         var task = f.task(false, 201);
@@ -328,12 +329,17 @@ public final class OnlineRouterContractTest {
         f.single(true, false, SINGLE);
         check(f.requests.get() == 6 && f.router.last().contains("鉴权"), "auth pause");
         FakeConnection test = f.enqueue(200, "OK");
-        check(f.router.test(f.router.settings()) == null && user(test).equals("连接测试：请只回复 OK。"), "explicit synthetic test");
+        OnlineRouter.TestReport report = f.router.test(f.router.settings());
+        check(report.ok() && report.answer().equals("OK") && report.reasoning().equals("not an answer")
+                && report.request().contains("测试通知") && user(test).contains("测试通知")
+                && report.elapsedMs() >= 0, "explicit synthetic notification test with full detail");
         f.enqueue(200, "已恢复");
         check("✨已恢复".equals(f.single(false, false, SINGLE)), "test clears auth pause");
         f.router.replace(f.settings(5, false, true));
         f.enqueue(503, "private server message");
-        check(f.router.test(f.router.settings()) != null && !f.router.last().contains("private") && !f.router.settings().enabled(),
+        OnlineRouter.TestReport failed = f.router.test(f.router.settings());
+        check(!failed.ok() && !failed.request().isEmpty() && !f.router.last().contains("private")
+                && !f.router.settings().enabled(),
                 "test failure not hidden by fallback, test does not opt in");
     }
 

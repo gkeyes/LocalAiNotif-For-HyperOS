@@ -29,6 +29,7 @@ public final class OnlineClientContractTest {
     public static void main(String[] args) throws Exception {
         urls();
         openCode();
+        reasoningEffort();
         requestAndOutput();
         responseShapes();
         failures();
@@ -117,7 +118,6 @@ public final class OnlineClientContractTest {
             expectFailure(code, () -> generate(using(connection)));
             equal(1, connection.statusCalls.get());
             equal(0, connection.inputCalls.get());
-            equal(0, connection.errorCalls.get());
             equal(1, connection.disconnects.get());
         }
 
@@ -264,6 +264,48 @@ public final class OnlineClientContractTest {
 
     private static String generate(OnlineClient client) throws OnlineClient.Failure {
         return client.generate(ENDPOINT, MODEL, KEY, PROMPT, 64, 0.2d, TIMEOUT_MS, SESSION);
+    }
+
+    private static String generate(OnlineClient client, String endpoint,
+            OnlineStore.Effort effort) throws OnlineClient.Failure {
+        return client.generate(endpoint, MODEL, KEY, PROMPT, 64, 0.2d, TIMEOUT_MS, SESSION, effort);
+    }
+
+    private static void reasoningEffort() throws Exception {
+        FakeConnection generic = fake(200, reply("stop", "答案"));
+        equal("答案", generate(using(generic), ENDPOINT, OnlineStore.Effort.MEDIUM));
+        equal("medium", new JSONObject(generic.output.toString(StandardCharsets.UTF_8)).getString("reasoning_effort"));
+
+        FakeConnection openCode = fake(200, reply("stop", "答案"));
+        equal("答案", generate(using(openCode), "https://opencode.ai/inference/go", OnlineStore.Effort.HIGH));
+        JSONObject openCodeBody = new JSONObject(openCode.output.toString(StandardCharsets.UTF_8));
+        equal("high", openCodeBody.getString("reasoning_effort"));
+        check(!openCodeBody.has("temperature"));
+
+        FakeConnection deepSeekOff = fake(200, reply("stop", "答案"));
+        generate(using(deepSeekOff), "https://api.deepseek.com", OnlineStore.Effort.OFF);
+        JSONObject offBody = new JSONObject(deepSeekOff.output.toString(StandardCharsets.UTF_8));
+        equal("disabled", offBody.getJSONObject("thinking").getString("type"));
+        check(!offBody.has("reasoning_effort"));
+
+        FakeConnection deepSeekHigh = fake(200, reply("stop", "答案"));
+        generate(using(deepSeekHigh), "https://api.deepseek.com", OnlineStore.Effort.HIGH);
+        equal("max", new JSONObject(deepSeekHigh.output.toString(StandardCharsets.UTF_8))
+                .getString("reasoning_effort"));
+
+        FakeConnection miniMaxOff = fake(200, reply("stop", "答案"));
+        generate(using(miniMaxOff), "https://api.minimax.io/v1", OnlineStore.Effort.OFF);
+        equal("disabled", new JSONObject(miniMaxOff.output.toString(StandardCharsets.UTF_8))
+                .getJSONObject("thinking").getString("type"));
+
+        FakeConnection rejected = fake(400,
+                "{\"error\":{\"type\":\"invalid_request_error\",\"param\":\"reasoning_effort\"}}");
+        FakeConnection accepted = fake(200, reply("stop", "好"));
+        AtomicInteger attempts = new AtomicInteger();
+        equal("好", new OnlineClient(endpoint -> attempts.getAndIncrement() == 0 ? rejected : accepted)
+                .generate(ENDPOINT, MODEL, KEY, PROMPT, 64, 0.2d, TIMEOUT_MS, SESSION, OnlineStore.Effort.HIGH));
+        check(new JSONObject(rejected.output.toString(StandardCharsets.UTF_8)).has("reasoning_effort"));
+        check(!new JSONObject(accepted.output.toString(StandardCharsets.UTF_8)).has("reasoning_effort"));
     }
 
     private static void openCode() throws Exception {
