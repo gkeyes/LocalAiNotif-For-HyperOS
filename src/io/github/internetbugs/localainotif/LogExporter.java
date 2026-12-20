@@ -52,13 +52,15 @@ final class LogExporter {
             "android",
             PROC_SYSTEM_UI,
             PROC_SETTINGS,
-            PROC_MIUI_NOTIF
+            PROC_MIUI_NOTIF,
+            MiMoProtocol.AI_SERVICE_PACKAGE
     };
     private static final String[] ORDERED_PROCESSES = {
             PROC_SYSTEM_SERVER,
             PROC_SYSTEM_UI,
             PROC_SETTINGS,
-            PROC_MIUI_NOTIF
+            PROC_MIUI_NOTIF,
+            MiMoProtocol.AI_SERVICE_PACKAGE
     };
 
     private static final long CROSS_PROCESS_WAIT_MS = 750L;
@@ -332,6 +334,9 @@ final class LogExporter {
         } else {
             report.append("(无崩溃记录)\n");
         }
+
+        appendProcessSection(report, "[11] 小米 AI 服务 Hook 日志",
+                processReports.get(MiMoProtocol.AI_SERVICE_PACKAGE));
 
         // 6. Write report to cache/exported_logs/ for instant save or share.
         File exportDir = LogShareProvider.exportDirectory(context);
