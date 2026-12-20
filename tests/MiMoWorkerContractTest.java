@@ -1,5 +1,7 @@
 package io.github.internetbugs.localainotif;
 
+import java.util.List;
+
 /** Pure-JVM assertions for MiMo prompt, snapshot, deadline and fail-closed contracts. */
 public final class MiMoWorkerContractTest {
     private static int assertions;
@@ -15,6 +17,7 @@ public final class MiMoWorkerContractTest {
     }
 
     public static void main(String[] args) throws Exception {
+        checkDeliveryFacts();
         String plain = "你好\n/no_think";
         MiMoWorker.MessagePlan unchanged = MiMoWorker.buildMessagePlan(
                 plain, MiMoWorker.GenerationOptions.defaults());
@@ -213,5 +216,45 @@ public final class MiMoWorkerContractTest {
             if ("code".equals(key)) return code;
             return fallback;
         }
+    }
+
+    private static void checkDeliveryFacts() {
+        String cn = "商品已发货，预计明天送达。如需修改收货地址，请在今天下午六点前联系配送公司。";
+        String tw = "商品已寄出，預計明天送達。如需變更收件地址，請在今天下午六點前聯絡配送公司。";
+        String ja = "ご注文の商品が発送されました。お届け予定日は明日です。配達先の変更は本日午後6時までです。";
+        String ko = "주문하신 상품이 발송되었습니다. 내일 도착할 예정입니다. 배송지 변경은 오늘 오후 6시까지 가능합니다.";
+        String en = "Your parcel has shipped and should arrive tomorrow. Change the delivery address before 6 PM today.";
+        for (String[] sample : new String[][] {
+                {cn, "订单已发货，预计明晚送达。", "已发货，预计明天送达"},
+                {cn, "可在下午六点前修改收货地址，否则订单将按原计划发货", "今天18:00前可改址"},
+                {tw, "商品已寄出，預計明天下午六點前可聯絡配送公司變更收件地址", "已寄出，明日送達，今日下午6點前可改址"},
+                {tw, "包裹已寄出，预计明日送达。", "包裹已寄出，預計明日送達。"},
+                {ja, "明日に発送。配送状況は注文履歴から確認できます。", "商品は発送済み、明日お届け予定です。"},
+                {ko, "내일 주문하신 상품이 발송되며, 배송지 변경은 오늘 오후 6 시까지 가능합니다.",
+                        "상품 발송 완료, 내일 도착 예정"},
+                {en, "Your parcel shipped tomorrow; change address before 6 PM.", "Parcel shipped, due to arrive tomorrow."},
+                {en, "Package delivered today.", "Change address by 18:00 today."},
+                {cn, "明天下午六点送达。", "明天送达，今天下午6点前可修改地址。"},
+                {cn, "快递已送达。", "包裹已发货。"},
+        }) {
+            String body = sample[0], bad = sample[1], good = sample[2];
+            var language = DeliveryFacts.from(body);
+            require("grounded delivery information passes: " + good, language.accepts(good));
+            require("reject unsupported delivery claim in recap and digest: " + bad,
+                    InferenceProvider.finalizeRecap(bad, "Shop", body, true).isEmpty()
+                            && InferenceProvider.finalizeGroupSummary(bad, "Shop", 1, 1,
+                                    List.of(body), List.of("Shop")) == null);
+        }
+        require("delivery time and address deadline cannot be exchanged between messages",
+                InferenceProvider.finalizeGroupSummary("包裹已发货，明天下午六点前可改址", "Shop", 2, 1,
+                        List.of("包裹已发货，预计明天送达。", "今天下午六点前可修改地址。"),
+                        List.of("快递", "快递")) == null);
+        require("future shipping is valid only when supported by the notification",
+                DeliveryFacts.from("包裹预计明天发货，后天送达").accepts("明日发货，后天送达")
+                        && !DeliveryFacts.from("包裹预计明天发货，后天送达").accepts("商品已发货"));
+        require("delivery checks ignore non-shipping messages",
+                DeliveryFacts.from("The team will ship the software tomorrow.").accepts("Ship tomorrow")
+                        && DeliveryFacts.from("Tu pedido ya ha salido del almacén y llegará mañana.")
+                                .accepts("Tu pedido llegará mañana."));
     }
 }

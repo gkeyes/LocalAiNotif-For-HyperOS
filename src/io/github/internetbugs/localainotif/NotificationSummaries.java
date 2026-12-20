@@ -327,10 +327,8 @@ final class NotificationSummaries {
         return config.get();
     }
 
-    private void onReduceStateMirrored(boolean active) {
-        if (config != null) {
-            config.putBooleanLocal(Config.KEY_REDUCE_ENABLED, active);
-        }
+    private Runnable onReduceStateMirrored(boolean active) {
+        return config != null ? config.putBooleanLocal(Config.KEY_REDUCE_ENABLED, active) : null;
     }
 
     private void onAsyncConfigUpdated() {
@@ -951,10 +949,10 @@ final class NotificationSummaries {
                 if (unsent(batch) == 0) continue;
                 attempted.put(batch.id, batch.fingerprint);
                 inFlight.put(batch.id, batch);
-                for (Entry entry : batch.children) {
+                for (Entry entry : batch.toClassify) {
                     submittedItems.put(entry.sbn.getKey(), entry.classificationToken);
+                    classificationInFlight.add(entry.classificationToken);
                 }
-                for (Entry entry : batch.toClassify) classificationInFlight.add(entry.classificationToken);
                 boolean needsSummary = batch.summary != null && !cachedGroups.containsKey(batch.id);
                 executor.execute(() -> request(batch, needsSummary));
             }

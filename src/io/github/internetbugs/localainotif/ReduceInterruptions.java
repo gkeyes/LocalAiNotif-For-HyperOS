@@ -24,6 +24,8 @@ import android.service.notification.StatusBarNotification;
  */
 final class ReduceInterruptions {
     static final String ACTION_STATE_CHANGED = "io.github.internetbugs.localainotif.REDUCE_STATE_CHANGED";
+    /** Held by system_server (the only state publisher); required of senders by every state receiver. */
+    static final String STATE_SENDER_PERMISSION = "android.permission.STATUS_BAR_SERVICE";
     static final String ACTION_REQUEST_MODE = "io.github.internetbugs.localainotif.REDUCE_REQUEST_MODE";
     static final String ACTION_ICON_FILTER = "io.github.internetbugs.localainotif.REDUCE_ICON_FILTER";
     static final String ACTION_VOLUME_SHORTCUT = "io.github.internetbugs.localainotif.REDUCE_VOLUME_SHORTCUT";

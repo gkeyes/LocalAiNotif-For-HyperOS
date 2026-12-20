@@ -1483,6 +1483,7 @@ public final class InferenceProvider extends ContentProvider {
         if (secondEnd != BreakIterator.DONE) recap = recap.substring(0, secondEnd).stripTrailing();
         if (displayUnits(recap) < 4 || recap.endsWith("…") || recap.endsWith("...")) return "";
         if (normalizeForComparison(recap).equals(normalizeForComparison(title))
+                || !DeliveryFacts.from(body).accepts(recap)
                 || dropsRequiredExplicitCode(recap, 1, false, List.of(body), List.of(title))) return "";
         if (!retry && (displayUnits(recap) > RECAP_FIRST_MAX_UNITS
                 || displayUnits(recap) >= displayUnits(body))) return "";
@@ -2372,6 +2373,7 @@ public final class InferenceProvider extends ContentProvider {
             }
             bounded = widened;
         }
+        if (!DeliveryFacts.from(String.join("\n", fedMessages)).accepts(bounded)) return null;
         return appendSuffix ? appendOverflowSuffix(bounded, effectiveTotal) : bounded;
     }
 

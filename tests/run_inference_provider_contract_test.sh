@@ -14,6 +14,7 @@ root = Path(sys.argv[1])
 out = Path(sys.argv[2])
 sources = sorted(str(p) for p in (root / "src").rglob("*.java"))
 sources.extend([
+    str(root / "tests" / "DownloadRecoveryTest.java"),
     str(root / "tests" / "InferenceProviderContractTest.java"),
     str(root / "tests" / "LivePromptRepositoryContractTest.java"),
     str(root / "tests" / "TaskPromptLiveContractTest.java"),
@@ -40,6 +41,8 @@ javac --release 17 \
   -d "$OUT/classes" \
   @"$OUT/sources.txt"
 
+java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
+  io.github.internetbugs.localainotif.DownloadRecoveryTest "$OUT/models"
 java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
   io.github.internetbugs.localainotif.InferenceProviderContractTest
 java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \

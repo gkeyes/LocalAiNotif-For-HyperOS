@@ -43,6 +43,7 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
 
     static final long LOAD_TIMEOUT_MS = 45_000L;
     static final long SMOKE_PROBE_TIMEOUT_MS = 15_000L;
+    private static final long LOAD_WAIT_SLICE_MS = 1_000L;
     static final long GENERATE_TIMEOUT_MS = 25_000L;
     private static final long DESTROY_TIMEOUT_MS = 5_000L;
 
@@ -1137,6 +1138,9 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
         }
         Future<T> future = NATIVE_EXECUTOR.submit(task);
         try {
+            if ("create".equals(stage) || "smoke_probe".equals(stage)) {
+                return awaitNativeLoad(future, timeoutMs, backend, stage);
+            }
             return future.get(timeoutMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException timeout) {
             sWedgedBackend = backend != null ? backend : "";
@@ -1155,6 +1159,28 @@ public final class LlmEngine implements AutoCloseable, TextGenerator {
             if (cause instanceof Error err) throw err;
             throw new RuntimeException(cause);
         }
+    }
+
+    // HyperOS can freeze the entire process during preload. A single timed get then
+    // expires on thaw, before the JNI worker has a chance to finish. Charge at most
+    // one slice per wait, and keep waiting on the same task with a finite budget.
+    private static <T> T awaitNativeLoad(Future<T> future, long timeoutMs, String backend, String stage)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        long remainingMs = timeoutMs;
+        while (remainingMs > LOAD_WAIT_SLICE_MS) {
+            long startNs = System.nanoTime();
+            try {
+                return future.get(LOAD_WAIT_SLICE_MS, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException elapsed) {
+                remainingMs -= LOAD_WAIT_SLICE_MS;
+                long gapMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs) - LOAD_WAIT_SLICE_MS;
+                if (gapMs >= LOAD_WAIT_SLICE_MS) {
+                    DiagnosticLog.i(TAG, "MNN " + stage + " watchdog resumed after " + gapMs
+                            + "ms scheduling gap on backend=" + backend + ", remaining=" + remainingMs + "ms");
+                }
+            }
+        }
+        return future.get(remainingMs, TimeUnit.MILLISECONDS);
     }
 
     private static final class NativeWedgedException extends Exception {

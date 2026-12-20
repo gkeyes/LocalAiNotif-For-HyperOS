@@ -231,9 +231,12 @@ public final class MainActivity extends Activity implements ModelDownloadManager
             mEngineReceiverRegistered = true;
         }
         if (!mReduceReceiverRegistered) {
+            // Only system_server (which holds STATUS_BAR_SERVICE) may publish Reduce state.
             registerReceiver(
                     mReduceStateReceiver,
                     new IntentFilter(ReduceInterruptions.ACTION_STATE_CHANGED),
+                    ReduceInterruptions.STATE_SENDER_PERMISSION,
+                    null,
                     Context.RECEIVER_EXPORTED);
             mReduceReceiverRegistered = true;
         }

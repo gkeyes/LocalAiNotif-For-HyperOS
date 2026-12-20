@@ -36,7 +36,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.IntPredicate;
 import io.github.libxposed.api.XposedInterface.Invoker;
 
@@ -89,7 +89,8 @@ final class ReduceInterruptionsController {
     private final Handler handler;
     private final Executor syncExecutor = Executors.newSingleThreadExecutor();
     private final Runnable onNeedClassify;
-    private final Consumer<Boolean> onLocalStateMirrored;
+    /** Mirrors local state into the config snapshot; returns a callback releasing that mirror after sync. */
+    private final Function<Boolean, Runnable> onLocalStateMirrored;
 
     private final AtomicLong alertSeqGen = new AtomicLong(1L);
     private final AtomicBoolean internalZenMutation = new AtomicBoolean(false);
@@ -116,9 +117,13 @@ final class ReduceInterruptionsController {
     // Native Zen normally expires first. This also handles an unavailable native condition.
     private final Runnable deadlineExpiryRunnable = () -> {
         long deadline = reduceDeadline;
-        if (reduceActive && deadline > 0L && System.currentTimeMillis() >= deadline) {
+        if (!reduceActive || deadline <= 0L) return;
+        if (System.currentTimeMillis() >= deadline) {
             DiagnosticLog.i(TAG, "Timed Reduce Interruptions expired; turning off");
             applyMode(ReduceInterruptions.MODE_OFF, true, KEEP_DURATION);
+        } else {
+            // The wall clock moved back after arming; re-arm instead of dropping the fallback.
+            scheduleReduceDeadline(deadline);
         }
     };
 
@@ -157,7 +162,7 @@ final class ReduceInterruptionsController {
             Method notifyPosted,
             Handler handler,
             Runnable onNeedClassify,
-            Consumer<Boolean> onLocalStateMirrored) throws Exception {
+            Function<Boolean, Runnable> onLocalStateMirrored) throws Exception {
         this.context = context;
         this.service = service;
         this.lock = lock;
@@ -1089,15 +1094,17 @@ final class ReduceInterruptionsController {
     }
 
     private void syncProviderStateAsync(boolean active) {
-        if (onLocalStateMirrored != null) {
-            onLocalStateMirrored.accept(active);
-        }
+        Runnable releaseMirror = onLocalStateMirrored != null ? onLocalStateMirrored.apply(active) : null;
         syncExecutor.execute(() -> {
-            Bundle input = new Bundle();
-            input.putBoolean(Config.KEY_REDUCE_ENABLED, active);
-            Bundle reply = ModuleMain.callProvider(context, Config.METHOD_SYNC_REDUCE_STATE, input);
-            if (reply == null) {
-                DiagnosticLog.w(TAG, "Failed to sync ReduceInterruptions state back to provider");
+            try {
+                Bundle input = new Bundle();
+                input.putBoolean(Config.KEY_REDUCE_ENABLED, active);
+                Bundle reply = ModuleMain.callProvider(context, Config.METHOD_SYNC_REDUCE_STATE, input);
+                if (reply == null) {
+                    DiagnosticLog.w(TAG, "Failed to sync ReduceInterruptions state back to provider");
+                }
+            } finally {
+                if (releaseMirror != null) releaseMirror.run();
             }
         });
     }

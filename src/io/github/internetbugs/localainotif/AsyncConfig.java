@@ -4,6 +4,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.util.Log;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.function.Supplier;
 
@@ -20,6 +22,10 @@ final class AsyncConfig implements Supplier<Bundle> {
     private static final long[] RETRY_DELAYS_MS = {2_000L, 5_000L, 15_000L};
     private int retryIndex;
     private final Runnable retry = this::refresh;
+    /** Locally mirrored values that win over provider snapshots until their sync is acknowledged. */
+    private final Map<String, Boolean> localOverrides = new HashMap<>();
+    private final Map<String, Long> overrideTokens = new HashMap<>();
+    private long nextOverrideToken;
 
     AsyncConfig(Handler handler, Executor executor, Supplier<Bundle> query, Runnable updated) {
         this.handler = handler;
@@ -33,9 +39,24 @@ final class AsyncConfig implements Supplier<Bundle> {
         return cached;
     }
 
-    /** Updates an entry in the handler-owned snapshot when system_server mirrors state locally. */
-    void putBooleanLocal(String key, boolean value) {
+    /**
+     * Updates an entry in the handler-owned snapshot when system_server mirrors state locally.
+     * The value also overrides provider snapshots (including queries already in flight) until the
+     * returned callback runs; call it from any thread once the provider write has been attempted.
+     */
+    Runnable putBooleanLocal(String key, boolean value) {
+        long token = ++nextOverrideToken;
         cached.putBoolean(key, value);
+        localOverrides.put(key, value);
+        overrideTokens.put(key, token);
+        return () -> handler.post(() -> {
+            Long current = overrideTokens.get(key);
+            if (current == null || current != token) return;
+            overrideTokens.remove(key);
+            localOverrides.remove(key);
+            // Any query already in flight may have read the provider before our sync committed.
+            if (loading) dirty = true;
+        });
     }
 
     void refresh() {
@@ -66,7 +87,11 @@ final class AsyncConfig implements Supplier<Bundle> {
                     return;
                 }
                 retryIndex = 0;
-                cached = new Bundle(value);
+                Bundle next = new Bundle(value);
+                for (Map.Entry<String, Boolean> local : localOverrides.entrySet()) {
+                    next.putBoolean(local.getKey(), local.getValue());
+                }
+                cached = next;
                 updated.run();
             });
         });
