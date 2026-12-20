@@ -949,6 +949,7 @@ final class NotificationSummaries {
                 if (unsent(batch) == 0) continue;
                 attempted.put(batch.id, batch.fingerprint);
                 inFlight.put(batch.id, batch);
+                // Only items actually queued for classification count as submitted; older group children keep their fallback batches.
                 for (Entry entry : batch.toClassify) {
                     submittedItems.put(entry.sbn.getKey(), entry.classificationToken);
                     classificationInFlight.add(entry.classificationToken);

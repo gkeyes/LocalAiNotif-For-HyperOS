@@ -565,12 +565,12 @@ public final class InferenceProvider extends ContentProvider {
         out.putInt(Config.KEY_SYSTEM_HOOK_VERSION_CODE, mSystemHookVersionCode);
         out.putString(Config.KEY_SYSTEM_HOOK_FRAMEWORK, mSystemHookFramework);
         String activeBackend;
-        boolean autoTargetsHexagon = true;
+        boolean targetsHexagon = true;
         synchronized (mStateLock) {
             boolean loaded = mEngine != null && mEngine.isOpen();
             activeBackend = loaded ? mEngine.activeBackend() : "";
             if (loaded) {
-                autoTargetsHexagon = mEngine.autoTargetsHexagon();
+                targetsHexagon = mEngine.targetsHexagon();
             }
             out.putBoolean(Config.KEY_ENGINE_LOADED,
                     mimoBackend ? verified : mEngine != null && mEngine.isOpen());
@@ -578,7 +578,7 @@ public final class InferenceProvider extends ContentProvider {
         }
         out.putString(Config.KEY_ACTIVE_BACKEND, activeBackend);
         out.putString(Config.KEY_BACKEND_FALLBACK_REASON,
-                mimoBackend ? "" : LlmEngine.resolveFallbackReason(context, preferredBackend, activeBackend, autoTargetsHexagon));
+                mimoBackend ? "" : LlmEngine.resolveFallbackReason(context, preferredBackend, activeBackend, targetsHexagon));
         return out;
     }
 
@@ -726,15 +726,15 @@ public final class InferenceProvider extends ContentProvider {
             editor.putString(Config.KEY_MNN_BACKEND, hardwareBackend);
             changed = true;
             notifySystem = true;
-            boolean autoDegraded;
+            boolean npuDegraded;
             synchronized (mStateLock) {
-                autoDegraded = Config.BACKEND_AUTO.equals(hardwareBackend)
+                npuDegraded = LlmEngine.isHexagonPreference(hardwareBackend)
                         && mEngine != null && mEngine.isOpen()
                         && mEngine.needsAutoNpuUpgrade(context);
             }
             backendReloadNeeded = !hardwareBackend.equals(prevBackend)
                     || LlmEngine.isBackendTrippedForPreference(context, hardwareBackend)
-                    || autoDegraded;
+                    || npuDegraded;
         }
         if (input.containsKey(Config.KEY_SHOW_IN_SYSTEM_SETTINGS)) {
             editor.putBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS,
@@ -1757,7 +1757,7 @@ public final class InferenceProvider extends ContentProvider {
                             || !LlmEngine.canAttemptAutoHexagonNow(getContext())) {
                         return mEngine;
                     }
-                    DiagnosticLog.i(TAG, "Auto mode on-demand retry: upgrading from fallback backend="
+                    DiagnosticLog.i(TAG, "On-demand retry: upgrading from fallback backend="
                             + mEngine.activeBackend() + " to Hexagon NPU");
                 }
                 if (mEngine == null && loadCoolingDown(modelDir)) return null;
@@ -2001,7 +2001,7 @@ public final class InferenceProvider extends ContentProvider {
                 }
                 modelDir = readConfiguredModelPath();
                 backendPref = readConfiguredBackend();
-                if (!Config.BACKEND_AUTO.equals(backendPref)) {
+                if (!backendPref.equals(mLoadedBackendPref) || !modelDir.equals(mLoadedModelPath)) {
                     return;
                 }
                 File dir = new File(modelDir);
@@ -2009,7 +2009,7 @@ public final class InferenceProvider extends ContentProvider {
                 if (!ModelCatalog.isModelDirValid(dir) || !config.isFile()) {
                     return;
                 }
-                DiagnosticLog.i(TAG, "Auto mode background retry: upgrading from " + mEngine.activeBackend()
+                DiagnosticLog.i(TAG, "Background retry: upgrading from " + mEngine.activeBackend()
                         + " to Hexagon NPU (attempt " + (mNpuUpgradeAttempt + 1) + ")");
                 mNpuUpgradeAttempt++;
                 staleEngine = detachEngineLocked();
@@ -2041,7 +2041,7 @@ public final class InferenceProvider extends ContentProvider {
                     discard = created;
                 } else {
                     if (Config.BACKEND_HEXAGON.equals(created.activeBackend())) {
-                        DiagnosticLog.i(TAG, "Auto mode successfully upgraded inference backend to Hexagon NPU");
+                        DiagnosticLog.i(TAG, "Successfully upgraded inference backend to Hexagon NPU");
                     }
                     onEngineInstalledLocked(created, modelDir, backendPref);
                     if (!isAlwaysLoadEnabled() && mActiveInferences == 0) {

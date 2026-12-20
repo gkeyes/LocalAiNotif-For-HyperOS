@@ -11,6 +11,15 @@ public final class DownloadRecoveryTest {
                 || Recovery.matchesOffset(null, 12)) throw new AssertionError("resume offset");
 
         Path root = Path.of(args[0]);
+        var large = ModelCatalog.findById("qwen3-4b-instruct-2507");
+        if (ModelCatalog.PRESETS.get(0) != ModelCatalog.RECOMMENDED || large == null
+                || !large.preferCpu || large.npuMixedVerified || large.npuGraphBytes <= 0)
+            throw new AssertionError("4B must be opt-in with verified graph and CPU fallback");
+        Files.createDirectories(root);
+        Path graph = root.resolve("llm.mnn");
+        Files.write(graph, new byte[Math.toIntExact(large.npuGraphBytes)]);
+        if (ModelCatalog.isNpuBodyGraph(large, graph.toFile()))
+            throw new AssertionError("same-length unverified 4B graph");
         Path backup = Files.createDirectories(root.resolve(".model.replaced"));
         Files.writeString(backup.resolve("weights"), "old");
         Path trash = Files.createDirectories(root.resolve(".model.part.trash-123"));

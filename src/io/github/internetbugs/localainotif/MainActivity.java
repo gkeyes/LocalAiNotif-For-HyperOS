@@ -550,7 +550,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                     this,
                     mPalette,
                     "MNN 硬件后端",
-                    "自动按 Hexagon NPU、Vulkan GPU、CPU 顺序选择。",
+                    "优先使用已验证的 NPU，异常时回退 CPU。",
                     Config.backendShortLabel(mMnnBackend),
                     false,
                     false);
@@ -916,17 +916,17 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         String autoDesc = hexExperimental
                 ? String.format(java.util.Locale.ROOT,
                         "当前 Hexagon v%02x 默认跳过 NPU，优先使用 Vulkan GPU 和 CPU", hexArch)
-                : "在已验证平台优先使用 Hexagon NPU，否则依次使用 Vulkan GPU 和 CPU";
+                : "已验证的 NPU 异常时回退 CPU，其他平台优先尝试 Vulkan GPU";
         String hexTitle = hexSupported && hexArch > 0
                 ? String.format(java.util.Locale.ROOT, "Hexagon NPU (v%02x)", hexArch)
                 : "Hexagon NPU";
         String hexDesc;
         if (hexExperimental) {
-            hexDesc = "手动启用高通 NPU 加速（实验性支持，异常或超时自动回退）";
+            hexDesc = "实验性支持，异常或超时后回退 CPU";
         } else if (hexSupported) {
-            hexDesc = "优先使用高通 NPU 加速，异常或超时自动回退";
+            hexDesc = "优先使用高通 NPU，连续超时后暂用 CPU 并自动重试";
         } else {
-            hexDesc = "当前设备不支持，选择后将自动回退 Vulkan GPU 或 CPU";
+            hexDesc = "当前设备不支持，选择后将使用 CPU";
         }
         List<HyperSettingsUi.ChoiceItem> items = Arrays.asList(
                 new HyperSettingsUi.ChoiceItem("自动（推荐）", autoDesc),
@@ -1009,7 +1009,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                         : "优先尝试高通 Hexagon NPU，不可用或超时自动回退。";
                 case Config.BACKEND_VULKAN -> "使用 Vulkan GPU 加速，不可用时自动回退 CPU。";
                 case Config.BACKEND_CPU -> "仅使用 CPU 推理，兼容全部设备。";
-                default -> "自动按 Hexagon NPU、Vulkan GPU、CPU 顺序选择。";
+                default -> "优先使用已验证的 NPU，异常时回退 CPU。";
             };
         }
         mMnnBackendRow.summary.setText(subtitle);

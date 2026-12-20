@@ -663,20 +663,15 @@ public final class ModelDownloadActivity extends Activity implements ModelDownlo
         if (spec != null) {
             addSpecLine(specBox, "推理峰值内存", spec.peakRamLabel, true);
             addSpecLine(specBox, "响应速度", spec.speedLabel, true);
-            if (spec == ModelCatalog.RECOMMENDED) {
-                addSpecLine(specBox, "NPU 摘要后内存", "进程 RSS 279.3 MiB\n共享 DMA 缓冲区 1.07 GiB", true);
+            if (spec.npuSummaryRamLabel != null) {
+                addSpecLine(specBox, "NPU 摘要后内存", spec.npuSummaryRamLabel, true);
             }
         }
         if (source != null) addPathLine(specBox, "原文件夹", LocalModels.sourceLabel(source));
         addPathLine(specBox, "模块保存位置", "files/" + getFilesDir().toPath().relativize(dir.toPath()));
         sheet.addView(specBox, specBoxLp);
-        if (spec != null) {
-            String sampleNote = spec == ModelCatalog.RECOMMENDED
-                    ? "NPU 采样版测八次，CPU 和 GPU 后端各测三次。NPU 加载含首次探测约 1.65 秒，解码约 34.9 token/s。共享缓冲区与进程 RSS 可能重叠。"
-                    : "各后端测三次。";
-            TextView note = HyperSettingsUi.createFooter(this, mPalette,
-                    "小米 15 实测。峰值内存为进程 RSS，响应速度为模型就绪后生成一条短通知摘要的耗时，均取中位数。"
-                            + sampleNote);
+        if (spec != null && spec.measurementNote != null) {
+            TextView note = HyperSettingsUi.createFooter(this, mPalette, spec.measurementNote);
             LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             noteLp.topMargin = dp(8);
