@@ -220,6 +220,9 @@ public final class MiMoWorkerContractTest {
     }
 
     private static void checkDeliveryFacts() {
+        require("shipping title and delivery body retain distinct events",
+                InferenceProvider.finalizeRecap("明天发货", "包裹已发货", "预计明天送达", true).isEmpty()
+                        && !InferenceProvider.finalizeRecap("已发货，明天送达", "包裹已发货", "预计明天送达", true).isEmpty());
         String cn = "商品已发货，预计明天送达。如需修改收货地址，请在今天下午六点前联系配送公司。";
         String tw = "商品已寄出，預計明天送達。如需變更收件地址，請在今天下午六點前聯絡配送公司。";
         String ja = "ご注文の商品が発送されました。お届け予定日は明日です。配達先の変更は本日午後6時までです。";

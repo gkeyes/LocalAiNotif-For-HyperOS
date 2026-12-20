@@ -133,8 +133,8 @@ final class SystemUiGroupText {
         SUMMARY
     }
 
-    private record GroupState(Mode mode, String groupKey, String versionFp, String summaryText) {
-        static final GroupState NONE = new GroupState(Mode.NONE, null, null, null);
+    private record GroupState(Mode mode, String groupKey, String versionFp, String summaryText, String deviceName) {
+        static final GroupState NONE = new GroupState(Mode.NONE, null, null, null, null);
     }
 
     static void install(ModuleMain module, ClassLoader loader) {
@@ -472,7 +472,7 @@ final class SystemUiGroupText {
         if ((Boolean) showingAsLowPriority.invoke(container)) return GroupState.NONE;
         if (isBundle != null && (Boolean) isBundle.invoke(container)) return GroupState.NONE;
         StatusBarNotification summary = sbn(parent);
-        if (summary == null || GroupSummaryData.isMiLinkRelay(summary)) return GroupState.NONE;
+        if (summary == null) return GroupState.NONE;
 
         Bundle extras = summary.getNotification().extras;
         if (extras == null) return GroupState.NONE;
@@ -485,6 +485,7 @@ final class SystemUiGroupText {
         if (needsPublicView(parent)) return GroupState.NONE;
 
         boolean priorityGroup = PriorityNotification.isGroupSummary(summary);
+        GroupSummaryData.SummarySource source = new GroupSummaryData.SummarySource(summary);
         OverlayState overlay = overlayFor(container);
         ArrayList<StatusBarNotification> active = overlay == null
                 ? new ArrayList<>(children.size()) : overlay.versionChildren;
@@ -497,7 +498,7 @@ final class SystemUiGroupText {
             if (needsPublicView(child)) return GroupState.NONE;
             StatusBarNotification notification = sbn(child);
             if (notification == null || !summary.getGroupKey().equals(notification.getGroupKey())
-                    || GroupSummaryData.isMiLinkRelay(notification)) {
+                    || !source.accepts(notification)) {
                 return GroupState.NONE;
             }
             if (priorityGroup && !PriorityNotification.isMarked(notification)) return GroupState.NONE;
@@ -518,10 +519,10 @@ final class SystemUiGroupText {
             }
         }
         if (hasSummaryCandidate && currentFp.equals(summaryFp)) {
-            return new GroupState(Mode.SUMMARY, summary.getGroupKey(), currentFp, summaryText);
+            return new GroupState(Mode.SUMMARY, summary.getGroupKey(), currentFp, summaryText, source.deviceName());
         }
         if (hasThinkingCandidate && currentFp.equals(thinkingFp)) {
-            return new GroupState(Mode.THINKING, summary.getGroupKey(), currentFp, null);
+            return new GroupState(Mode.THINKING, summary.getGroupKey(), currentFp, null, null);
         }
         return GroupState.NONE;
     }
@@ -566,6 +567,7 @@ final class SystemUiGroupText {
                 if (text != null && text != title) state.view.inkRows.add(new WeakReference<>(text));
             }
             state.rawText = null;
+            state.deviceName = null;
             if (state.view.length() != 0) state.view.setText(null);
             if (state.view.getContentDescription() != null) state.view.setContentDescription(null);
             syncAdaptiveHeight(container, parent, state, 0, false);
@@ -596,7 +598,7 @@ final class SystemUiGroupText {
                 && ValueAnimator.areAnimatorsEnabled();
 
         // Bind the result before retiring the pending scan, in the same UI update.
-        syncStyleAndText(container, state, hybrid0, resolved.summaryText, MAX_ADAPTIVE_LINES);
+        syncStyleAndText(container, state, hybrid0, resolved, MAX_ADAPTIVE_LINES);
         state.view.inkRows.clear();
 
         if (canAnimateWash) {
@@ -720,6 +722,7 @@ final class SystemUiGroupText {
             cancelExpandAnimation(state);
             state.mode = Mode.NONE;
             state.rawText = null;
+            state.deviceName = null;
             state.activeSlots = 0;
             state.measuredWidth = 0;
             state.measuredTextHeight = 0;
@@ -828,7 +831,7 @@ final class SystemUiGroupText {
     }
 
     private void syncStyleAndText(ViewGroup container, OverlayState state, View hybrid0,
-            String summaryText, int maxLines) throws Exception {
+            GroupState resolved, int maxLines) throws Exception {
         TextView refText = (TextView) getHybridTextView.invoke(hybrid0);
         boolean darkSurface = NebulaSummaryVisuals.isDarkSurface(container, refText);
         boolean xiaoAi = GlowStyle.isXiaoAi();
@@ -873,9 +876,11 @@ final class SystemUiGroupText {
                 || state.nightMask != nightMask
                 || Math.abs(state.textSizePx - textSizePx) > 0.5f;
 
-        if (!summaryText.equals(state.rawText) || appearanceChanged) {
+        if (!resolved.summaryText.equals(state.rawText) || !Objects.equals(resolved.deviceName, state.deviceName)
+                || appearanceChanged) {
             boolean metricChanged = state.fontScale != fontScale || Math.abs(state.textSizePx - textSizePx) > 0.5f;
-            state.rawText = summaryText;
+            state.rawText = resolved.summaryText;
+            state.deviceName = resolved.deviceName;
             state.darkSurface = darkSurface;
             state.xiaoAiStyle = xiaoAi;
             state.fontScale = fontScale;
@@ -884,7 +889,8 @@ final class SystemUiGroupText {
             if (metricChanged) state.collapsedTop = 0;
             state.view.setDarkSurface(darkSurface);
             state.view.setGlowStyle(xiaoAi);
-            String displayText = formatForDisplay(summaryText, isMiuiStyle());
+            String displayText = formatForDisplay(resolved.summaryText, isMiuiStyle());
+            if (resolved.deviceName != null) displayText = "来自 " + resolved.deviceName + " · " + displayText;
             state.view.setText(state.view.buildSummarySpannable(displayText));
             state.view.setContentDescription(NebulaSummaryVisuals.LABEL + "：" + displayText);
             layoutSpecChanged = true;
@@ -1332,6 +1338,7 @@ final class SystemUiGroupText {
         boolean versionPriorityGroup;
         Mode mode = Mode.NONE;
         String rawText;
+        String deviceName;
         boolean darkSurface;
         boolean xiaoAiStyle = GlowStyle.isXiaoAi();
         float fontScale;

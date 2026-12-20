@@ -45,6 +45,10 @@ final class PriorityNotification {
         return override != null && override.equals(groupKey(sbn));
     }
 
+    static boolean canGroup(StatusBarNotification sbn) {
+        return !GroupSummaryData.isMiLinkPublisher(sbn) || GroupSummaryData.isMiLinkRelay(sbn);
+    }
+
     static String groupKey(StatusBarNotification sbn) {
         Notification notification = sbn.getNotification();
         if (GroupSummaryData.isMiLinkRelay(sbn)) {
@@ -57,8 +61,7 @@ final class PriorityNotification {
         if (sbn.getId() == SUMMARY_ID && (notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0
                 && notification.extras != null && notification.extras.getBoolean(EXTRA_GROUP_SUMMARY)
                 && tag != null && tag.equals(notification.getGroup()) && tag.startsWith(relayPrefix(sbn))
-                && (GroupSummaryData.MILINK_PACKAGE.equals(sbn.getOpPkg())
-                        || GroupSummaryData.MILINK_PACKAGE.equals(sbn.getPackageName()))) return tag;
+                && GroupSummaryData.isMiLinkPublisher(sbn)) return tag;
         return groupKey(sbn.getUserId(), sbn.getPackageName());
     }
 

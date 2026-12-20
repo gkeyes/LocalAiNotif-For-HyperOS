@@ -199,7 +199,7 @@ final class PriorityGroups {
             StatusBarNotification sbn = sbn(record);
             if (PriorityNotification.isGroupSummary(sbn)) {
                 summaries.put(App.of(sbn), record);
-            } else if (enabled && PriorityNotification.isMarked(sbn)) {
+            } else if (enabled && PriorityNotification.isMarked(sbn) && PriorityNotification.canGroup(sbn)) {
                 members.computeIfAbsent(App.of(sbn), app -> new ArrayList<>()).add(record);
             }
         }

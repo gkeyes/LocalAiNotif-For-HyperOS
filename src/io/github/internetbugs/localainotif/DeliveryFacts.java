@@ -55,6 +55,17 @@ final class DeliveryFacts {
         this.traditional = traditional;
     }
 
+    static DeliveryFacts from(List<String> titles, List<String> bodies) {
+        // A sender name alone must not turn an unrelated message into a shipping notification.
+        StringBuilder source = new StringBuilder(String.join("\n", bodies));
+        for (String title : titles) {
+            if (PARCEL.matcher(title).find() && EVENT.matcher(title).find()) {
+                source.append('\n').append(title);
+            }
+        }
+        return from(source);
+    }
+
     static DeliveryFacts from(CharSequence bodies) {
         if (!PARCEL.matcher(bodies).find()) return NONE;
         List<Claim> source = claims(bodies);

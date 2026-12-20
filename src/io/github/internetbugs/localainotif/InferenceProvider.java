@@ -1489,7 +1489,7 @@ public final class InferenceProvider extends ContentProvider {
         if (secondEnd != BreakIterator.DONE) recap = recap.substring(0, secondEnd).stripTrailing();
         if (displayUnits(recap) < 4 || recap.endsWith("…") || recap.endsWith("...")) return "";
         if (normalizeForComparison(recap).equals(normalizeForComparison(title))
-                || !DeliveryFacts.from(body).accepts(recap)
+                || !DeliveryFacts.from(List.of(title), List.of(body)).accepts(recap)
                 || dropsRequiredExplicitCode(recap, 1, false, List.of(body), List.of(title))) return "";
         if (!retry && (displayUnits(recap) > RECAP_FIRST_MAX_UNITS
                 || displayUnits(recap) >= displayUnits(body))) return "";
@@ -2239,11 +2239,13 @@ public final class InferenceProvider extends ContentProvider {
 
     static String generateSingle(TextGenerator generator, String app, String title, String text,
             LivePrompts.Snapshot prompts, Target target) {
+        String safeTitle = untag(safe(title));
+        String safeText = untag(safe(text));
         String prompt = target.message(prompts, TaskPromptDefaults.SINGLE_SHORT,
-                "app", String.valueOf(app), "title", untag(safe(title)), "body", untag(safe(text)));
+                "app", String.valueOf(app), "title", safeTitle, "body", safeText);
         String out = clean(generator.generate("", prompt, target == Target.ONLINE ? 512 : 48), SINGLE_MAX_CHARS);
-        if (out.isEmpty() || dropsRequiredExplicitCode(out, 1, false, List.of(safe(text)), List.of(safe(title)))
-                || !DeliveryFacts.from(safe(text)).accepts(out)) return null;
+        if (out.isEmpty() || dropsRequiredExplicitCode(out, 1, false, List.of(safeText), List.of(safeTitle))
+                || !DeliveryFacts.from(List.of(safeTitle), List.of(safeText)).accepts(out)) return null;
         return "✨" + out;
     }
 
@@ -2381,7 +2383,7 @@ public final class InferenceProvider extends ContentProvider {
             }
             bounded = widened;
         }
-        if (!DeliveryFacts.from(String.join("\n", fedMessages)).accepts(bounded)) return null;
+        if (!DeliveryFacts.from(fedTitles, fedMessages).accepts(bounded)) return null;
         return appendSuffix ? appendOverflowSuffix(bounded, effectiveTotal) : bounded;
     }
 

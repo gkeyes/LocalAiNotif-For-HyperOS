@@ -15,6 +15,7 @@ import java.util.function.ToIntFunction;
 
 final class GroupSummaryData {
     static final String MILINK_PACKAGE = "com.milink.service";
+    private static final String RELAY_TITLE_SEPARATOR = " | ";
     static final String ORIGINAL_TITLE = "localai.original_title";
     static final String ORIGINAL_TEXT = "localai.original_text";
     static final String SUMMARY = "localai.group_summary";
@@ -34,17 +35,63 @@ final class GroupSummaryData {
 
     private GroupSummaryData() {}
 
+    static boolean isMiLinkPublisher(StatusBarNotification sbn) {
+        return sbn != null && (MILINK_PACKAGE.equals(sbn.getOpPkg())
+                || MILINK_PACKAGE.equals(sbn.getPackageName()));
+    }
+
     static boolean isMiLinkRelay(StatusBarNotification sbn) {
-        if (sbn == null || !(MILINK_PACKAGE.equals(sbn.getOpPkg())
-                || MILINK_PACKAGE.equals(sbn.getPackageName()))) return false;
+        return relayApp(sbn) != null;
+    }
+
+    private static String relayApp(StatusBarNotification sbn) {
+        if (!isMiLinkPublisher(sbn)) return null;
         Notification notification = sbn.getNotification();
-        if (!"ancs_channel".equals(notification.getChannelId()) || notification.extras == null) return false;
+        if (!"ancs_channel".equals(notification.getChannelId()) || notification.extras == null) return null;
         // MiLink tags both summary and children with the device ID. Its permission
         // prompts share this channel, but do not belong to a device/application group.
         String device = sbn.getTag();
         String app = notification.extras.getString("hyperOs.packageName");
-        return device != null && !device.isEmpty() && app != null && !app.isEmpty()
-                && (device + "_" + app).equals(notification.getGroup());
+        if (device == null || device.isBlank() || app == null || app.isBlank()
+                || MILINK_PACKAGE.equals(app)) return null;
+        return (device + "_" + app).equals(notification.getGroup()) ? app : null;
+    }
+
+    static String summaryPackage(StatusBarNotification child) {
+        String app = relayApp(child);
+        return app != null ? app : child.getPackageName();
+    }
+
+    static String summaryTitle(StatusBarNotification child, String title) {
+        if (title == null) return "";
+        int separator = title.lastIndexOf(RELAY_TITLE_SEPARATOR);
+        return separator >= 0 && isMiLinkRelay(child) ? title.substring(0, separator).trim() : title;
+    }
+
+    static final class SummarySource {
+        private final String relayKey;
+        private String deviceName;
+
+        SummarySource(StatusBarNotification summary) {
+            relayKey = isMiLinkPublisher(summary) ? PriorityNotification.groupKey(summary) : null;
+        }
+
+        boolean accepts(StatusBarNotification child) {
+            if (relayKey == null) return !isMiLinkPublisher(child);
+            if (!isMiLinkRelay(child) || !relayKey.equals(PriorityNotification.groupKey(child))) return false;
+            String title = title(child.getNotification());
+            int separator = title.lastIndexOf(RELAY_TITLE_SEPARATOR);
+            if (separator < 0) return false;
+            String name = title.substring(separator + RELAY_TITLE_SEPARATOR.length()).trim();
+            if (name.isEmpty() || name.equals(child.getTag()) || name.equalsIgnoreCase("null")
+                    || name.indexOf('\n') >= 0 || name.indexOf('\r') >= 0) return false;
+            if (deviceName == null) deviceName = name;
+            return deviceName.equals(name);
+        }
+
+        String deviceName() {
+            return deviceName;
+        }
     }
 
     static String title(Notification notification) {
@@ -229,6 +276,11 @@ final class GroupSummaryData {
             items.add(groupVersionPart(child.getKey(), child.getPostTime(),
                     child.getNotification().flags, ordinaryGroup));
         }
+        return groupFingerprint(items, children.isEmpty() ? null : children.get(0));
+    }
+
+    static String groupFingerprint(List<String> items, StatusBarNotification first) {
+        if (items.size() >= 2 && isMiLinkRelay(first)) items.add(PriorityNotification.groupKey(first));
         return fingerprintParts(items);
     }
 

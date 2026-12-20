@@ -554,7 +554,7 @@ final class NotificationSummaries {
             }
             if (entry.visible && enabled && priorityEnabled && entry.priority
                     && scope.allowsPackage(entry.sbn.getPackageName())
-                    && !GroupSummaryData.isMiLinkRelay(entry.sbn)) {
+                    && PriorityNotification.canGroup(entry.sbn)) {
                 priorityMembers.computeIfAbsent(priorityBatchId(entry.sbn), unused -> new ArrayList<>()).add(entry);
             }
         }
@@ -586,12 +586,14 @@ final class NotificationSummaries {
                         : GroupSummaryData.ordinarySummaryChildren(displayChildren, child -> child.flags);
                 Set<String> awaiting = priorityGroup ? awaitingGroups : awaitingOrdinaryGroups;
                 boolean eligible = enabled && modelReady && summary != null && children.size() >= 2
-                        && !GroupSummaryData.isMiLinkRelay(summary.sbn)
                         && !awaiting.contains(group.getKey());
+                GroupSummaryData.SummarySource source = eligible
+                        ? new GroupSummaryData.SummarySource(summary.sbn) : null;
                 int total = 0;
                 for (Entry child : children) {
                     eligible &= scope.allowsPackage(child.sbn.getPackageName())
-                            && !GroupSummaryData.isMiLinkRelay(child.sbn)
+                            && source != null && source.accepts(child.sbn)
+                            && scope.allowsPackage(GroupSummaryData.summaryPackage(child.sbn))
                             && (priorityGroup ? child.priority : child.eligible && !child.text.isEmpty());
                     total += child.text.trim().length();
                 }
@@ -690,7 +692,8 @@ final class NotificationSummaries {
     private boolean allowsPendingRecap(NativeSummaryScope start, StatusBarNotification sbn) {
         NativeSummaryScope current = summaryScope;
         String pkg = sbn.getPackageName();
-        return current.allowsPending(start, pkg) && current.allowsRecap(pkg, sbn.getNotification().flags);
+        return current.allowsPending(start, pkg) && current.allowsRecap(pkg, sbn.getNotification().flags)
+                && current.allowsPending(start, GroupSummaryData.summaryPackage(sbn));
     }
 
     private void reconcileRecaps(List<Entry> snapshot, Bundle settings, NativeSummaryScope scope,
@@ -724,6 +727,7 @@ final class NotificationSummaries {
                 Notification notification = entry.sbn.getNotification();
                 boolean baseEligible = modelPath != null
                         && scope.allowsRecap(entry.sbn.getPackageName(), notification.flags)
+                        && scope.allowsPackage(GroupSummaryData.summaryPackage(entry.sbn))
                         && !(promotionEnabled && entry.promotion);
                 String entryBody = NotificationRecap.body(notification);
                 boolean qualifies = baseEligible && NotificationRecap.isLong(entryBody, recapMinLength);
@@ -783,7 +787,7 @@ final class NotificationSummaries {
             boolean transientFailure = false;
             try {
                 Bundle input = new Bundle();
-                input.putString(NotificationRecap.TITLE, LlmEngine.clip(target.title, 120));
+                input.putString(NotificationRecap.TITLE, LlmEngine.clip(GroupSummaryData.summaryTitle(target.sbn, target.title), 120));
                 input.putString(NotificationRecap.BODY, LlmEngine.clip(targetBody, NotificationRecap.MAX_INPUT_LENGTH));
                 input.putString("appLabel", appLabel(target.sbn.getPackageName()));
                 input.putInt(NotificationRecap.MIN_LENGTH, targetMinLength);
@@ -793,7 +797,8 @@ final class NotificationSummaries {
                     input.putLongArray(OnlineApi.POSTED, new long[] {posted});
                     // Check before truncation, including the channel. Send only a hint, never extra text.
                     input.putBoolean(OnlineApi.SENSITIVE_SOURCE, SensitiveNotification.matches(
-                            target.title, targetBody, target.text, target.channelId, target.sbn.getPackageName()));
+                            target.title, targetBody, target.text, target.channelId, target.sbn.getPackageName(),
+                            GroupSummaryData.summaryPackage(target.sbn)));
                 }
                 reply = ModuleMain.callProvider(context, NotificationRecap.METHOD, input,
                         () -> promptVersion == started && allowsPendingRecap(scope, target.sbn));
@@ -895,7 +900,7 @@ final class NotificationSummaries {
     private static String groupFingerprint(List<Entry> children) {
         ArrayList<String> items = new ArrayList<>(children.size());
         for (Entry child : children) items.add(child.classificationToken);
-        return GroupSummaryData.fingerprintParts(items);
+        return GroupSummaryData.groupFingerprint(items, children.get(0).sbn);
     }
 
     private static String groupVersionFingerprint(List<Entry> children, boolean ordinaryGroup) {
@@ -904,7 +909,7 @@ final class NotificationSummaries {
             items.add(GroupSummaryData.groupVersionPart(child.sbn.getKey(), child.sbn.getPostTime(),
                     child.flags, ordinaryGroup));
         }
-        return GroupSummaryData.fingerprintParts(items);
+        return GroupSummaryData.groupFingerprint(items, children.get(0).sbn);
     }
 
     private int unsent(Batch batch) {
@@ -1161,7 +1166,8 @@ final class NotificationSummaries {
         NativeSummaryScope current = summaryScope;
         if (!current.allowsPending(batch.scope, batch.summary.sbn.getPackageName())) return false;
         for (Entry child : batch.children) {
-            if (!current.allowsPending(batch.scope, child.sbn.getPackageName())) return false;
+            if (!current.allowsPending(batch.scope, child.sbn.getPackageName())
+                    || !current.allowsPending(batch.scope, GroupSummaryData.summaryPackage(child.sbn))) return false;
         }
         return true;
     }
@@ -1210,11 +1216,11 @@ final class NotificationSummaries {
                     ArrayList<String> titles = new ArrayList<>();
                     for (Entry entry : batch.requested) {
                         messages.add(entry.text);
-                        titles.add(entry.title);
+                        titles.add(GroupSummaryData.summaryTitle(entry.sbn, entry.title));
                     }
                     input.putStringArrayList("messageList", messages);
                     input.putStringArrayList("titles", titles);
-                    String packageName = batch.children.get(0).sbn.getPackageName();
+                    String packageName = GroupSummaryData.summaryPackage(batch.children.get(0).sbn);
                     input.putString("package", packageName);
                     input.putString("appLabel", appLabel(packageName));
                     input.putInt("totalCount", batch.children.size());
@@ -1227,7 +1233,8 @@ final class NotificationSummaries {
                         for (int i = 0; i < posted.length; i++) {
                             Entry child = batch.requested.get(i);
                             Delivery delivery = child.delivery;
-                            sensitiveSource |= SensitiveNotification.matches(child.channelId, child.sbn.getPackageName());
+                            sensitiveSource |= SensitiveNotification.matches(child.channelId, child.sbn.getPackageName(),
+                                    GroupSummaryData.summaryPackage(child.sbn), child.title, child.text);
                             if (delivery.prompts.onlineRevision == batch.started.onlineRevision) {
                                 posted[i] = delivery.postTime;
                             }
@@ -1258,7 +1265,8 @@ final class NotificationSummaries {
         if (children == null || children.isEmpty()) return 0;
         Set<String> seen = new HashSet<>();
         for (Entry child : children) {
-            String title = child.title == null ? "" : child.title.trim().toLowerCase(java.util.Locale.ROOT);
+            String title = GroupSummaryData.summaryTitle(child.sbn, child.title)
+                    .trim().toLowerCase(java.util.Locale.ROOT);
             if (!title.isEmpty()) seen.add(title);
         }
         return seen.size();
@@ -1354,8 +1362,8 @@ final class NotificationSummaries {
             ArrayList<String> channels = new ArrayList<>(items.size());
             for (Entry entry : items) {
                 messages.add(entry.text);
-                titles.add(entry.title);
-                packages.add(entry.sbn.getPackageName());
+                titles.add(GroupSummaryData.summaryTitle(entry.sbn, entry.title));
+                packages.add(GroupSummaryData.summaryPackage(entry.sbn));
                 channels.add(entry.channelId);
             }
             input.putStringArrayList("messageList", messages);
@@ -1491,7 +1499,7 @@ final class NotificationSummaries {
                 Object record = recordsByKey.get(summaryKey);
                 if (record != batch.summary.record || !allowsPendingGroupSummary(batch)) return;
                 StatusBarNotification sbn = (StatusBarNotification) getSbn.invoke(record);
-                if (sbn == null || GroupSummaryData.isMiLinkRelay(sbn)) return;
+                if (sbn == null) return;
                 Bundle extras = sbn.getNotification().extras;
                 // Do not show thinking indicator if this exact version already has a finished summary.
                 String existingSummary = extras.getString(GroupSummaryData.SUMMARY);
