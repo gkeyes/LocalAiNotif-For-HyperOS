@@ -64,7 +64,7 @@ public final class AboutActivity extends Activity {
     private static final int REQUEST_CODE_SAVE_LOG_AS = 1042;
     private static final String STATE_PENDING_LOG_PATH = "state_pending_log_path";
     private static final String DEFAULT_EXPORT_LOG_SUMMARY =
-            "汇总诊断信息与各进程运行日志，自动隐藏通知标题。";
+            "查看或复制运行状态，按需导出各进程日志。";
 
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
     private HyperSettingsUi.Palette mPalette;
@@ -207,14 +207,14 @@ public final class AboutActivity extends Activity {
                 LogExporter.copyToUri(getApplicationContext(), source, destination);
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
-                    setExportLogStatus("日志已保存到选定位置。", "导出", false);
+                    setExportLogStatus("日志已保存到选定位置。", "查看", false);
                     Toast.makeText(this, "已保存运行日志", Toast.LENGTH_SHORT).show();
                 });
             } catch (IOException | RuntimeException e) {
                 DiagnosticLog.w("LocalAiNotif", "Failed to save log via SAF", e);
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
-                    setExportLogStatus("保存失败，点按重试。", "导出", false);
+                    setExportLogStatus("保存失败，点按重试。", "查看", false);
                     Toast.makeText(this, "保存日志失败", Toast.LENGTH_SHORT).show();
                 });
             }
@@ -366,23 +366,12 @@ public final class AboutActivity extends Activity {
         envCard.addView(mModelStatusRow.row);
         envCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
 
-        HyperSettingsUi.NavRowParts copyDiagRow = HyperSettingsUi.createNavRow(
-                this, mPalette, "复制诊断信息", "汇总版本、模块状态、系统与模型信息，便于反馈问题。",
-                "复制", false, false, false);
-        copyDiagRow.value.setTextColor(mPalette.accent);
-        copyDiagRow.row.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            copyToClipboard("LocalAiNotif 诊断信息", buildDiagnosticsText(), "已复制诊断信息");
-        });
-        envCard.addView(copyDiagRow.row);
-        envCard.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
-
         mExportLogRow = HyperSettingsUi.createNavRow(
-                this, mPalette, "导出日志", DEFAULT_EXPORT_LOG_SUMMARY,
-                "导出", false, false, true);
+                this, mPalette, "诊断与日志", DEFAULT_EXPORT_LOG_SUMMARY,
+                "查看", false, false, true);
         mExportLogRow.value.setTextColor(mPalette.accent);
         mExportLogRow.summary.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        mExportLogRow.row.setOnClickListener(v -> onExportLogClicked());
+        mExportLogRow.row.setOnClickListener(this::showDiagnostics);
         envCard.addView(mExportLogRow.row);
         content.addView(envCard);
 
@@ -1255,11 +1244,56 @@ public final class AboutActivity extends Activity {
         }
     }
 
-    private void onExportLogClicked() {
-        if (mLogExportBusy || mExportLogRow == null) return;
-        mExportLogRow.row.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+    private void showDiagnostics(View origin) {
+        if (mLogExportBusy || (mExportDialog != null && mExportDialog.isShowing())) return;
+        origin.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        String snapshot = buildDiagnosticsText();
+        Dialog dialog = HyperSettingsUi.createBottomSheetDialog(this, mPalette);
+        LinearLayout sheet = HyperSettingsUi.createDialogCard(this, mPalette);
+        sheet.setPadding(dp(20), dp(22), dp(20), dp(20));
+        TextView title = new TextView(this);
+        title.setText("诊断与日志");
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f);
+        title.setTypeface(HyperSettingsUi.typeface(500));
+        title.setTextColor(mPalette.textPrimary);
+        sheet.addView(title);
+
+        TextView details = new TextView(this);
+        details.setText(snapshot);
+        details.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        details.setTextColor(mPalette.textPrimary);
+        details.setTextIsSelectable(true);
+        details.setLineSpacing(dp(3), 1f);
+        details.setPadding(0, dp(12), 0, dp(12));
+        sheet.addView(details);
+        sheet.addView(HyperSettingsUi.createFooter(this, mPalette,
+                "仅在点按「导出日志」后采集运行日志。分享前请检查设备和系统信息。"));
+
+        LinearLayout actions = new LinearLayout(this);
+        TextView copy = HyperSettingsUi.createSheetButton(this, mPalette,
+                "复制诊断信息", HyperSettingsUi.CapsuleStyle.SECONDARY_GRAY);
+        copy.setOnClickListener(v -> {
+            dialog.dismiss();
+            copyToClipboard("LocalAiNotif 诊断信息", snapshot, "已复制诊断信息");
+        });
+        LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        left.setMarginEnd(dp(10));
+        actions.addView(copy, left);
+        TextView export = HyperSettingsUi.createSheetButton(this, mPalette,
+                "导出日志", HyperSettingsUi.CapsuleStyle.PRIMARY_BLUE);
+        export.setOnClickListener(v -> {
+            dialog.dismiss();
+            exportLogs(snapshot);
+        });
+        actions.addView(export, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        actions.setPadding(0, dp(14), 0, 0);
+        sheet.addView(actions);
+        showDiagnosticsSheet(dialog, sheet);
+    }
+
+    private void exportLogs(String uiDiagnostics) {
+        if (mLogExportBusy) return;
         setExportLogStatus("正在汇总诊断信息与各进程运行日志…", "采集中…", true);
-        String uiDiagnostics = buildDiagnosticsText();
         new Thread(() -> {
             try {
                 LogExporter.ExportResult result =
@@ -1267,14 +1301,14 @@ public final class AboutActivity extends Activity {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     mPendingSaveLogPath = result.file.getAbsolutePath();
-                    setExportLogStatus(DEFAULT_EXPORT_LOG_SUMMARY, "导出", false);
+                    setExportLogStatus(DEFAULT_EXPORT_LOG_SUMMARY, "查看", false);
                     showExportLogDialog(result);
                 });
             } catch (IOException | RuntimeException e) {
                 DiagnosticLog.e("LocalAiNotif", "Failed to collect diagnostic logs", e);
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
-                    setExportLogStatus("采集失败，点按重试。", "导出", false);
+                    setExportLogStatus("采集失败，点按重试。", "查看", false);
                     Toast.makeText(this, "导出日志失败", Toast.LENGTH_SHORT).show();
                 });
             }
@@ -1466,13 +1500,21 @@ public final class AboutActivity extends Activity {
         rowLp.topMargin = dp(16);
         sheet.addView(btnRow, rowLp);
 
+        showDiagnosticsSheet(dialog, sheet);
+    }
+
+    private void showDiagnosticsSheet(Dialog dialog, LinearLayout sheet) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.addView(sheet, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         dialog.setOnDismissListener(d -> {
             if (mExportDialog == dialog) {
                 mExportDialog = null;
             }
         });
         mExportDialog = dialog;
-        HyperSettingsUi.attachBottomSheetContent(this, dialog, sheet);
+        HyperSettingsUi.attachBottomSheetContent(this, dialog, scroll);
         dialog.show();
     }
 
@@ -1524,7 +1566,7 @@ public final class AboutActivity extends Activity {
                 DiagnosticLog.e("LocalAiNotif", "Failed to save log to Downloads", e);
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
-                    setExportLogStatus("保存失败，点按重试。", "导出", false);
+                    setExportLogStatus("保存失败，点按重试。", "查看", false);
                     Toast.makeText(this, "保存到下载失败，可尝试「另存为」", Toast.LENGTH_SHORT).show();
                 });
             }
