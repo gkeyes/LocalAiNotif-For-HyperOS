@@ -1,6 +1,55 @@
 package io.github.internetbugs.localainotif;
 
+import java.util.Locale;
+
 public final class Config {
+
+    static boolean usesQualcommMimoClassifier(String manufacturer, String device, String... platformIds) {
+        return !isXringDevice(manufacturer, device, platformIds)
+                && isXiaomi18SeriesDevice(manufacturer, device, platformIds);
+    }
+
+    static boolean isXiaomi18SeriesDevice(String manufacturer, String device, String... platformIds) {
+        if (!"Xiaomi".equalsIgnoreCase(manufacturer)) return false;
+        for (String platformId : platformIds) {
+            if (platformId == null) continue;
+            String id = platformId.trim().toLowerCase(Locale.ROOT);
+            if (id.startsWith("sm8950") || id.startsWith("sm8975")
+                    || id.startsWith("qcom8950") || id.startsWith("qcom8975")
+                    || id.startsWith("qcom_qnn_8950") || id.startsWith("qcom_qnn_8975")
+                    || id.equals("8ee6") || id.contains("snapdragon 8 elite extreme gen 6")) {
+                return true;
+            }
+        }
+        // Xiaomi 18 series devices can report a generic board such as "art" or a shared SM8850
+        // identifier on some builds: hongkong is 18 Pro (SM8950), madrid is 18 Pro Max (8EE6/SM8975).
+        if (device == null) return false;
+        return switch (device) {
+            case "hongkong", "madrid" -> true;
+            default -> false;
+        };
+    }
+
+    static boolean isXringDevice(String manufacturer, String device, String... platformIds) {
+        if (!"Xiaomi".equalsIgnoreCase(manufacturer)) return false;
+        for (String platformId : platformIds) {
+            if (platformId == null) continue;
+            String id = platformId.trim().toLowerCase(Locale.ROOT);
+            if (id.equals("o1_asic") || id.equals("o3")
+                    || id.equals("xring") || id.startsWith("xring ")
+                    || id.startsWith("xring_") || id.startsWith("xring-")
+                    || id.startsWith("xiaomi xring ") || id.startsWith("玄戒")) {
+                return true;
+            }
+        }
+        // Known XRING devices can report generic platform IDs on some builds.
+        if (device == null) return false;
+        return switch (device) {
+            case "dijun", "jinghu", "violin", "lhasa", "yingtian" -> true;
+            default -> false;
+        };
+    }
+
     /** Rewritten to true only in an explicit MIMO_ONLY build variant. */
     public static final boolean MIMO_ONLY = false;
 

@@ -17,6 +17,17 @@ public final class ClassifierJsonContractTest {
     }
 
     public static void main(String[] args) {
+        if (!Config.usesQualcommMimoClassifier("Xiaomi", "hongkong", "art")
+                || !Config.usesQualcommMimoClassifier("Xiaomi", "unknown", "SM8975")
+                || Config.usesQualcommMimoClassifier("Xiaomi", "lhasa", "SM8975")
+                || Config.usesQualcommMimoClassifier("Xiaomi", "dada", "SM8750")
+                || Config.usesQualcommMimoClassifier("other", "madrid", "SM8975"))
+            throw new AssertionError("QNN device gate");
+        if (!Classifier.isNoiseVipFlagAcceptable(null, true)
+                || Classifier.isNoiseVipFlagAcceptable(null, false)
+                || Classifier.isNoiseVipFlagAcceptable(org.json.JSONObject.NULL, true)
+                || Classifier.isNoiseVipFlagAcceptable(true, true))
+            throw new AssertionError("only compact QNN output may omit vip");
         String noise = item("noise", ",\"vip\":false");
         String normal = item("normal", "");
         check("<think>" + envelope(noise) + "</think>" + envelope(normal), "normal");

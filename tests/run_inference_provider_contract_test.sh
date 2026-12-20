@@ -23,6 +23,7 @@ sources.extend([
     str(root / "tests" / "PromptDeliveryLiveContractTest.java"),
     str(root / "tests" / "OnlineEditorContractTest.java"),
     str(root / "tests" / "OnlinePolicyContractTest.java"),
+    str(root / "tests" / "ClassifierJsonContractTest.java"),
     str(root / "tests" / "OnlineClientContractTest.java"),
     str(root / "tests" / "OnlineRouterContractTest.java"),
     str(root / "tests" / "MiMoWorkerContractTest.java"),
@@ -78,7 +79,7 @@ java -Xverify:all -cp "$OUT/classes:$ANDROID_JAR:$LIBXPOSED" \
 # (org.json:json:20250517). Never download anything or contact an API from this script.
 if [[ -n "${JSON_JAR:-}" ]]; then
   test -f "$JSON_JAR"
-  for suite in OnlineClientContractTest OnlineRouterContractTest; do
+  for suite in ClassifierJsonContractTest OnlineClientContractTest OnlineRouterContractTest; do
     java -Xverify:all -cp "$OUT/classes:$JSON_JAR:$ANDROID_JAR:$LIBXPOSED" \
       "io.github.internetbugs.localainotif.$suite"
   done

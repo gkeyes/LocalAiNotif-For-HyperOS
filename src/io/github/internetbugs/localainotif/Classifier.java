@@ -1,5 +1,6 @@
 package io.github.internetbugs.localainotif;
 
+import android.os.Build;
 import org.json.JSONException;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -59,7 +60,7 @@ final class Classifier {
                     Math.min(ONLINE_BASE_OUTPUT_TOKENS + ONLINE_TOKENS_PER_ITEM * remote.size(),
                             ONLINE_MAX_OUTPUT_TOKENS));
             String[][] predictions = new String[remote.size()][2];
-            parseJson(raw, predictions, true);
+            parseJson(raw, predictions, true, false);
             boolean complete = true;
             for (String[] prediction : predictions) if (prediction[0] == null) complete = false;
             route.accepted(complete);
@@ -105,18 +106,22 @@ final class Classifier {
         int n = messages.size();
         String[][] result = new String[n][2];
         if (n == 0) return result;
+        boolean qnn = mimo && Target.MIMO.usesBuiltin(prompts, TaskPromptDefaults.CLASSIFY_BATCH)
+                && Config.usesQualcommMimoClassifier(Build.MANUFACTURER, Build.DEVICE,
+                        Build.SOC_MODEL, Build.HARDWARE, Build.BOARD);
         String raw;
         try {
             int maxTokens = Math.min(BASE_OUTPUT_TOKENS + TOKENS_PER_ITEM * n, MAX_OUTPUT_TOKENS);
-            raw = engine.generateJsonItems("",
-                    buildUserPrompt(titles, messages, packages, channels, prompts, Target.local(mimo)),
-                    maxTokens,
-                    n);
+            String prompt = buildUserPrompt(titles, messages, packages, channels, prompts, Target.local(mimo));
+            if (qnn) prompt = "分类示例（无需输出这些示例）：话费不足将停机、取件码附广告归 normal 且 vip=false；"
+                    + "包裹派送延误归 important 且 vip=false；会议确认改期归 important 且 vip=true；"
+                    + "优惠券到期催用归 noise 且 vip=false。\n" + prompt;
+            raw = engine.generateJsonItems("", prompt, maxTokens, n);
         } catch (Throwable t) {
             DiagnosticLog.e(TAG, "Classification generation failed");
             return result;
         }
-        parseJson(raw, result);
+        parseJson(raw, result, false, qnn);
         return result;
     }
 
@@ -137,10 +142,15 @@ final class Classifier {
     }
 
     static void parseJson(String raw, String[][] result) {
-        parseJson(raw, result, false);
+        parseJson(raw, result, false, false);
     }
 
-    private static void parseJson(String raw, String[][] result, boolean online) {
+    static boolean isNoiseVipFlagAcceptable(Object vip, boolean qualcommMimo) {
+        if (!qualcommMimo) return "false".equals(String.valueOf(vip));
+        return vip == null || "false".equalsIgnoreCase(String.valueOf(vip).trim());
+    }
+
+    private static void parseJson(String raw, String[][] result, boolean online, boolean qnn) {
         if (raw == null) return;
         if (online) raw = onlineJson(raw);
         if (online && (!raw.startsWith("{") || !OnlineClient.validJson(raw))) return;
@@ -178,7 +188,7 @@ final class Classifier {
                     && !CLASS_NOISE.equals(cls)) continue;
             if (online && (!(item.opt("vip") instanceof Boolean)
                     || (!CLASS_IMPORTANT.equals(cls) && item.optBoolean("vip", false)))) continue;
-            if (CLASS_NOISE.equals(cls) && !"false".equals(String.valueOf(item.opt("vip")))) continue;
+            if (CLASS_NOISE.equals(cls) && !isNoiseVipFlagAcceptable(item.opt("vip"), qnn)) continue;
             // vip 只在 important 时允许 true
             boolean vip = CLASS_IMPORTANT.equals(cls) && item.optBoolean("vip", false);
             result[idx][0] = cls;
