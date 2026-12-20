@@ -32,7 +32,7 @@
 
 需要 **Root、支持 libxposed API 102 的 LSPosed 和 ARM64 设备**。主要适配环境为小米 15 的 HyperOS 4 / Android 17。APK 最低安装版本是 Android 14，其他系统能安装也可能缺少对应的通知栏或锁屏功能。
 
-1. 到[个人版最新发布页](https://github.com/gkeyes/LocalAiNotif-For-HyperOS/releases/latest)，在 Assets 下载 `LocalAiNotif-v<版本号>.apk`。个人包名为 `io.github.gkeyes.localainotif`，同签名个人版可覆盖升级。原版和个人版可共存，**请只启用其中一个模块**。
+1. 到[个人版最新发布页](https://github.com/gkeyes/LocalAiNotif-For-HyperOS/releases/latest)，在 Assets 下载 `LocalAiNotif-v<版本号>.apk`。个人包名为 `io.github.gkeyes.localainotif`，同签名个人版可覆盖升级。安装前可[核对 APK 和签名](docs/个人发布签名.md)。原版和个人版可共存，**请只启用其中一个模块**。
 2. 在 LSPosed 启用个人版，确认下方作用域，重启设备让系统进程加载模块。升级后可在「关于」查看激活状态和版本。
 3. 打开首页「本地模型 → 本地推理后端」，按下面的情况选择。**MiMo 和 MNN 之间不会自动切换。**
 4. 用新通知验证。想汇总同一应用的多条消息，检查「AI 摘要」是否开启。想缩短单条长消息，需要另开「AI 概括」，默认长度门槛为 80 字。
@@ -208,7 +208,7 @@ ANDROID_JAR="$ANDROID_SDK_ROOT/platforms/android-36/android.jar" \
   JSON_JAR=/path/to/json-20250517.jar bash tests/run_inference_provider_contract_test.sh
 ```
 
-在线客户端和路由测试使用模拟连接，无需真实密钥。未指定 JVM 版 `org.json` 时会跳过这两组测试。自行签名的 APK 无法覆盖个人正式版。详见[个人发布签名](docs/个人发布签名.md)与[架构说明](docs/设计.md)。
+在线客户端和路由测试使用模拟连接，无需真实密钥。未指定 JVM 版 `org.json` 时会跳过这两组测试。自行签名的 APK 无法覆盖个人正式版。构建和签名流程见[个人发布签名](docs/个人发布签名.md)。[首版架构设计](docs/设计.md)保留了早期方案，当前功能和默认值以本页及对应版本的源码为准。
 
 </details>
 
