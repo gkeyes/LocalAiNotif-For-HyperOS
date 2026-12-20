@@ -11,12 +11,6 @@ import java.util.regex.Pattern;
 
 /** Keep shipping, arrival and address-change times attached to their respective events. */
 final class DeliveryFacts {
-    private static final String AM_PM = "[ap]\\.? *m(?![a-z])";
-    private static final Pattern CLOCK = Pattern.compile(
-            "(?i)(?<![0-9])(?:(午前|午後|上午|下午|오전|오후) *)?"
-            + "([0-9]{1,2}|十[一二]?|[一二三四五六七八九兩两]|열한|열두|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열) *"
-            + "(?:: *([0-9]{2})(?![0-9])|(?:時(?!間)|点|點|시(?!간))(?: *([0-9]{1,2}) *(?:分|분)| *(半|반))?"
-            + "|(?=" + AM_PM + "))(?: *(" + AM_PM + "))?");
     private static final Pattern PARCEL = Pattern.compile(
             "(?i)包裹|快[递遞]|[发發]货|發貨|出貨|寄出|発送|お届け|발송|택배|배송|\\b(?:parcel|package|shipment|courier|order)\\b");
     private static final Pattern CLAUSE = Pattern.compile(
@@ -117,8 +111,8 @@ final class DeliveryFacts {
                 default -> day.group();
             });
         }
-        Matcher clock = CLOCK.matcher(text);
-        while (clock.find()) times.add(canonicalTime(clock));
+        Matcher clock = JapaneseKoreanFacts.CLOCK.matcher(text);
+        while (clock.find()) times.add(JapaneseKoreanFacts.canonicalTime(clock));
         Matcher period = PERIOD.matcher(clock.replaceAll(" "));
         while (period.find()) {
             times.add(switch (period.group()) {
@@ -130,33 +124,5 @@ final class DeliveryFacts {
         }
         boolean planned = times.contains("tomorrow") || times.contains("day-after-tomorrow") || FUTURE.matcher(text).find();
         return new Claim(event, times, planned, !planned && DONE.matcher(text).find());
-    }
-
-    private static String canonicalTime(Matcher clock) {
-        int hour = switch (clock.group(2)) {
-            case "一", "한" -> 1;
-            case "二", "兩", "两", "두" -> 2;
-            case "三", "세" -> 3;
-            case "四", "네" -> 4;
-            case "五", "다섯" -> 5;
-            case "六", "여섯" -> 6;
-            case "七", "일곱" -> 7;
-            case "八", "여덟" -> 8;
-            case "九", "아홉" -> 9;
-            case "十", "열" -> 10;
-            case "十一", "열한" -> 11;
-            case "十二", "열두" -> 12;
-            default -> Integer.parseInt(clock.group(2));
-        };
-        String marker = clock.group(1) != null ? clock.group(1) : clock.group(6);
-        if (marker != null) {
-            boolean pm = marker.equals("午後") || marker.equals("下午") || marker.equals("오후")
-                    || marker.startsWith("P") || marker.startsWith("p");
-            if (hour == 12) hour = 0;
-            if (pm && hour < 12) hour += 12;
-        }
-        int minute = clock.group(3) != null ? Integer.parseInt(clock.group(3))
-                : clock.group(4) != null ? Integer.parseInt(clock.group(4)) : clock.group(5) != null ? 30 : 0;
-        return String.format(Locale.ROOT, "%02d:%02d", hour, minute);
     }
 }

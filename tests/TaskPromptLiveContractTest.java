@@ -15,6 +15,19 @@ public final class TaskPromptLiveContractTest {
 
     public static void main(String[] args) {
         LivePrompts.Snapshot snapshot = LivePrompts.defaults();
+        NotificationLanguage ja = NotificationLanguage.of("明日の会議は午後二時から午後四時に変更になりました。", "日历");
+        NotificationLanguage ko = NotificationLanguage.of("내일 회의는 오후 두 시에서 오후 네 시로 변경되었습니다.", "");
+        require(ja.accepts("明日の会議が16時に変更") && !ja.accepts("午後2時〜4時に変更"), "Japanese reschedule");
+        require(ko.accepts("내일 오후 4시로 변경") && !ko.accepts("내일 팀 회의 14:00~16:00"), "Korean reschedule");
+        TextGenerator translated = (sys, user, n) -> "会议时间已调整";
+        String source = "The meeting moved to Friday.";
+        require(InferenceProvider.generateSingle(translated, "Calendar", "Team", source, snapshot,
+                TextGenerator.Target.ONLINE) == null, "builtin preserves source script");
+        LivePrompts.Snapshot translation = new LivePrompts.Snapshot(snapshot.local,
+                new LivePrompts.Templates(LivePrompts.Profile.ONLINE, 1,
+                        Map.of(TaskPromptDefaults.SINGLE_SHORT, "翻译成中文 {{app}} {{title}} {{body}}")));
+        require("✨会议时间已调整".equals(InferenceProvider.generateSingle(translated, "Calendar", "Team",
+                source, translation, TextGenerator.Target.ONLINE)), "custom translation still works");
         LivePrompts.Templates defaults = snapshot.local;
         List<String> ids = new ArrayList<>();
         for (LivePrompts.Entry entry : LivePrompts.entries()) ids.add(entry.id);

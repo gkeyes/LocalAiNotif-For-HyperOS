@@ -1419,7 +1419,7 @@ public final class InferenceProvider extends ContentProvider {
             if (restarting != null) return restarting;
             if (firstGenerator == null) return budget.retryNeeded ? retryReply() : error("model unavailable");
             String recap = finalizeRecap(generateRecap(firstGenerator, false, prompts, local, app, title, body),
-                    title, body, false);
+                    title, body, false, local.usesBuiltin(prompts, TaskPromptDefaults.RECAP_FIRST));
             if (budget.retryNeeded) return retryReply();
             restarting = restartingIfWedged("recap_gen");
             if (restarting != null) return restarting;
@@ -1431,14 +1431,17 @@ public final class InferenceProvider extends ContentProvider {
                 restarting = restartingIfWedged("recap_retry_load");
                 if (restarting != null) return restarting;
                 String shorter = retryGenerator == null ? "" : finalizeRecap(
-                        generateRecap(retryGenerator, true, prompts, local, app, title, body), title, body, true);
+                        generateRecap(retryGenerator, true, prompts, local, app, title, body), title, body, true,
+                        local.usesBuiltin(prompts, TaskPromptDefaults.RECAP_RETRY));
                 if (budget.retryNeeded) return retryReply();
                 restarting = restartingIfWedged("recap_retry");
                 if (restarting != null) return restarting;
                 if (!shorter.isEmpty() && displayUnits(shorter) <= RECAP_RETRY_MAX_UNITS) {
                     recap = shorter;
                 } else {
-                    recap = fitRecap(!shorter.isEmpty() ? shorter : recap, title, body);
+                    recap = fitRecap(!shorter.isEmpty() ? shorter : recap, title, body,
+                            local.usesBuiltin(prompts, shorter.isEmpty() ? TaskPromptDefaults.RECAP_FIRST
+                                    : TaskPromptDefaults.RECAP_RETRY));
                 }
             }
             if (recap.isEmpty()) return error("invalid recap");
@@ -1462,12 +1465,12 @@ public final class InferenceProvider extends ContentProvider {
         try {
             String raw = generateRecap(route.generator(MIMO_RECAP_TEMPERATURE), false, prompts,
                     Target.ONLINE, app, title, body);
-            candidate = finalizeRecap(raw, title, body, true);
+            candidate = finalizeRecap(raw, title, body, true, Target.ONLINE.usesBuiltin(prompts, TaskPromptDefaults.RECAP_FIRST));
             if (!candidate.isEmpty() && (displayUnits(candidate) > RECAP_FIRST_MAX_UNITS
                     || displayUnits(candidate) >= displayUnits(body))) {
                 String shorter = generateRecap(route.generator(MIMO_RECAP_RETRY_TEMPERATURE), true, prompts,
                         Target.ONLINE, app, title, body);
-                candidate = finalizeRecap(shorter, title, body, true);
+                candidate = finalizeRecap(shorter, title, body, true, Target.ONLINE.usesBuiltin(prompts, TaskPromptDefaults.RECAP_RETRY));
                 if (displayUnits(candidate) > RECAP_RETRY_MAX_UNITS || displayUnits(candidate) >= displayUnits(body))
                     candidate = "";
             }
@@ -1487,6 +1490,10 @@ public final class InferenceProvider extends ContentProvider {
     }
 
     static String finalizeRecap(String raw, String title, String body, boolean retry) {
+        return finalizeRecap(raw, title, body, retry, true);
+    }
+
+    private static String finalizeRecap(String raw, String title, String body, boolean retry, boolean originalLanguage) {
         String recap = clean(raw, Integer.MAX_VALUE);
         if (recap.isEmpty() || displayUnits(recap) < 4 || containsControlOrReplacement(recap)
                 || PROMPT_LEAK_PATTERN.matcher(recap).find()
@@ -1497,6 +1504,7 @@ public final class InferenceProvider extends ContentProvider {
         if (secondEnd != BreakIterator.DONE) recap = recap.substring(0, secondEnd).stripTrailing();
         if (displayUnits(recap) < 4 || recap.endsWith("…") || recap.endsWith("...")) return "";
         if (normalizeForComparison(recap).equals(normalizeForComparison(title))
+                || (originalLanguage && !NotificationLanguage.of(body, title).accepts(recap))
                 || !DeliveryFacts.from(List.of(title), List.of(body)).accepts(recap)
                 || dropsRequiredExplicitCode(recap, 1, false, List.of(body), List.of(title))) return "";
         if (!retry && (displayUnits(recap) > RECAP_FIRST_MAX_UNITS
@@ -1504,7 +1512,7 @@ public final class InferenceProvider extends ContentProvider {
         return recap;
     }
 
-    private static String fitRecap(String recap, String title, String body) {
+    private static String fitRecap(String recap, String title, String body, boolean originalLanguage) {
         if (recap.isEmpty()) return "";
         BreakIterator sentences = BreakIterator.getSentenceInstance(Locale.ROOT);
         sentences.setText(recap);
@@ -1513,7 +1521,7 @@ public final class InferenceProvider extends ContentProvider {
         if (displayUnits(candidate) > RECAP_RETRY_MAX_UNITS) {
             candidate = clipNatural(candidate, RECAP_RETRY_MAX_UNITS);
         }
-        return finalizeRecap(candidate, title, body, true);
+        return finalizeRecap(candidate, title, body, true, originalLanguage);
     }
 
     /** The function includes final task validation. Never even load the local generator on remote success. */
@@ -2253,6 +2261,8 @@ public final class InferenceProvider extends ContentProvider {
                 "app", String.valueOf(app), "title", safeTitle, "body", safeText);
         String out = clean(generator.generate("", prompt, target == Target.ONLINE ? 512 : 48), SINGLE_MAX_CHARS);
         if (out.isEmpty() || dropsRequiredExplicitCode(out, 1, false, List.of(safeText), List.of(safeTitle))
+                || (target.usesBuiltin(prompts, TaskPromptDefaults.SINGLE_SHORT)
+                    && !NotificationLanguage.of(safeText, safeTitle).accepts(out))
                 || !DeliveryFacts.from(List.of(safeTitle), List.of(safeText)).accepts(out)) return null;
         return "✨" + out;
     }
@@ -2308,7 +2318,8 @@ public final class InferenceProvider extends ContentProvider {
         String prompt = buildGroupUserPrompt(app, total, messages, titles, repeats, prompts, target);
         int tokens = target == Target.ONLINE ? 768 : total <= 3 ? 100 : 120;
         String raw = generator.generate("", prompt, tokens);
-        return finalizeGroupSummary(raw, app, total, distinctTitles, messages, titles);
+        String task = total <= 3 ? TaskPromptDefaults.GROUP_SHORT : TaskPromptDefaults.GROUP_LONG;
+        return finalizeGroupSummary(raw, app, total, distinctTitles, messages, titles, target.usesBuiltin(prompts, task));
     }
 
     static String buildGroupUserPrompt(String app, int total, List<String> messages, List<String> titles,
@@ -2347,6 +2358,11 @@ public final class InferenceProvider extends ContentProvider {
      */
     static String finalizeGroupSummary(String rawModelOutput, String app, int total, int distinctTitles,
             List<String> messages, List<String> titles) {
+        return finalizeGroupSummary(rawModelOutput, app, total, distinctTitles, messages, titles, true);
+    }
+
+    private static String finalizeGroupSummary(String rawModelOutput, String app, int total, int distinctTitles,
+            List<String> messages, List<String> titles, boolean originalLanguage) {
         if (rawModelOutput == null || messages == null || messages.isEmpty()) return null;
         int count = messages.size();
         int shown = Math.min(count, GROUP_PROMPT_ITEMS);
@@ -2392,7 +2408,15 @@ public final class InferenceProvider extends ContentProvider {
             bounded = widened;
         }
         if (!DeliveryFacts.from(fedTitles, fedMessages).accepts(bounded)) return null;
-        return appendSuffix ? appendOverflowSuffix(bounded, effectiveTotal) : bounded;
+        NotificationLanguage language = new NotificationLanguage();
+        if (originalLanguage) {
+            for (int i = 0; i < shown; i++) language.add(fedMessages.get(i), fedTitles.get(i));
+            if (!language.accepts(bounded)) return null;
+        } else if (appendSuffix) {
+            // A custom template may intentionally request a translation.
+            language.add(bounded, "");
+        }
+        return appendSuffix ? appendOverflowSuffix(bounded, effectiveTotal, language) : bounded;
     }
 
     /** Earliest sentence prefix that keeps every required code, allowing a small bounded overflow. */
@@ -2482,17 +2506,11 @@ public final class InferenceProvider extends ContentProvider {
         return false;
     }
 
-    static String appendOverflowSuffix(String summary, int total) {
-        if (summary == null || summary.isEmpty() || total <= 0) return summary == null ? "" : summary;
+    private static String appendOverflowSuffix(String summary, int total, NotificationLanguage language) {
         String base = TRAILING_ANY_PUNCT.matcher(summary.trim()).replaceAll("").trim();
         if (base.isEmpty()) return summary.trim();
-        if (GroupSummaryData.isCjkPrimary(base)) {
-            if (base.endsWith("等")) {
-                return base + "共 " + total + " 条通知";
-            }
-            return base + "等共 " + total + " 条通知";
-        }
-        return base + " (" + total + " notifications total)";
+        if (language.useChinesePrompt() && !base.endsWith("等")) base += "等";
+        return base + language.groupCountSuffix(total);
     }
 
     /**

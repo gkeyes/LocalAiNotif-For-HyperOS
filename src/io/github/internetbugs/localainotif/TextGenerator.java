@@ -11,6 +11,10 @@ interface TextGenerator {
         Target(LivePrompts.Profile profile) { this.profile = profile; }
         static Target local(boolean mimo) { return mimo ? MIMO : MNN; }
 
+        boolean usesBuiltin(LivePrompts.Snapshot prompts, String task) {
+            return !prompts.forProfile(profile).custom(task);
+        }
+
         String message(LivePrompts.Snapshot prompts, String task, String... args) {
             String text = prompts.forProfile(profile).render(task, args);
             return this == MNN ? text + "\n" + TaskPromptDefaults.BUILTIN_MNN_SUFFIX : text;

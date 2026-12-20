@@ -1559,7 +1559,7 @@ public final class AboutActivity extends Activity {
                         getApplicationContext(), result.file, result.fileName);
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
-                    setExportLogStatus("已保存到 " + savedPath, "导出", false);
+                    setExportLogStatus("已保存到 " + savedPath, "查看", false);
                     Toast.makeText(this, "已保存到「下载/LocalAiNotif」文件夹", Toast.LENGTH_LONG).show();
                 });
             } catch (IOException | RuntimeException e) {
