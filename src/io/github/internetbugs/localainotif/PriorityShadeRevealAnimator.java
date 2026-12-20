@@ -1,6 +1,8 @@
 package io.github.internetbugs.localainotif;
 
 import android.animation.ValueAnimator;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.util.SparseArray;
@@ -51,6 +53,8 @@ final class PriorityShadeRevealAnimator {
     static final long ROW_DURATION_MS = 210L;
     static final float START_OFFSET_DP = -10f;
     static final float COMMIT_THRESH_MULTIPLIER = 1.9f;
+    // Longer than the whole normal reveal (80 + 75 + 210 ms). Only runs before it starts.
+    private static final long HIDDEN_TIMEOUT_MS = 800L;
 
     private static final String SHADE_PKG = "com.android.systemui.shade.";
     private static final String NOTIF_PKG = "com.android.systemui.statusbar.notification.";
@@ -101,6 +105,9 @@ final class PriorityShadeRevealAnimator {
 
     // Live runtime state (main thread only)
     private final RevealStateMachine stateMachine = new RevealStateMachine();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable hiddenTimeout = this::recoverHiddenRows;
+    private boolean hiddenTimeoutPending;
     private final Set<View> latestPriorityViews = Collections.newSetFromMap(new WeakHashMap<>());
     private final List<View> latestOrdinaryViews = new ArrayList<>();
     private final List<View> sessionOrdinaryRows = new ArrayList<>();
@@ -114,7 +121,6 @@ final class PriorityShadeRevealAnimator {
     private Object currentAmbientState;
     private boolean hasPriorityRows;
     private boolean panelVisibleNow;
-    private boolean panelAppearedNow;
     private long lastPanelAppearMs;
     private boolean repairingFolme;
     private boolean frameCallbackScheduled;
@@ -363,8 +369,18 @@ final class PriorityShadeRevealAnimator {
         if (self == null) return false;
         if (self.stateMachine.isShieldingOrRevealing()) return true;
         if (!self.panelVisibleNow) return false;
-        return !self.panelAppearedNow
+        return !self.stateMachine.hasAppeared()
                 || (SystemClock.uptimeMillis() - self.lastPanelAppearMs) < 380L;
+    }
+
+    void shutdown() {
+        if (sInstance == this) sInstance = null;
+        stopChoreographer();
+        clearAllLayeredEntries(true);
+        for (View view : new ArrayList<>(detachListenerViews)) {
+            view.removeOnAttachStateChangeListener(rowDetachCleaner);
+        }
+        detachListenerViews.clear();
     }
 
     /** Updates priority / ordinary row membership after every {@code NodeSpecBuilder.buildNodeSpec}. */
@@ -474,9 +490,6 @@ final class PriorityShadeRevealAnimator {
 
     private void handleVisibleChanged(boolean visible) {
         panelVisibleNow = visible;
-        if (!visible) {
-            panelAppearedNow = false;
-        }
         syncEnvironment();
         long nowMs = SystemClock.uptimeMillis();
         if (!visible) {
@@ -488,6 +501,7 @@ final class PriorityShadeRevealAnimator {
         if (stateMachine.phase() == RevealStateMachine.Phase.IDLE_CLOSED) {
             captureSessionOrdinaryRows();
             stateMachine.onVisibleChanged(true, nowMs);
+            updateHiddenTimeout();
             if (stateMachine.shouldApplyLayeredEntry()) {
                 applyCurrentFrame(nowMs);
             } else {
@@ -497,7 +511,8 @@ final class PriorityShadeRevealAnimator {
     }
 
     private void handleAppearanceChanged(boolean appear, boolean animate) {
-        panelAppearedNow = appear;
+        // A late appearance is real progress. Give its own height/finish callbacks a full window.
+        if (appear && !stateMachine.hasAppeared()) cancelHiddenTimeout();
         long nowMs = SystemClock.uptimeMillis();
         if (appear) {
             panelVisibleNow = true;
@@ -510,6 +525,7 @@ final class PriorityShadeRevealAnimator {
             captureSessionOrdinaryRows();
         }
         stateMachine.onAppearanceChanged(appear, animate, nowMs);
+        updateHiddenTimeout();
         if (stateMachine.shouldApplyLayeredEntry()) {
             applyCurrentFrame(nowMs);
             if (stateMachine.needsChoreographerFrame()) {
@@ -532,6 +548,7 @@ final class PriorityShadeRevealAnimator {
             captureSessionOrdinaryRows();
         }
         stateMachine.onExpandHeightChanged(expandHeight, expandThresh, tracking, animate, nowMs);
+        updateHiddenTimeout();
         if (stateMachine.shouldApplyLayeredEntry()) {
             if (stateMachine.needsChoreographerFrame()) {
                 applyCurrentFrame(nowMs);
@@ -552,6 +569,7 @@ final class PriorityShadeRevealAnimator {
         syncEnvironment();
         long nowMs = SystemClock.uptimeMillis();
         stateMachine.onExpandFinish(nowMs);
+        updateHiddenTimeout();
         if (stateMachine.shouldApplyLayeredEntry()) {
             applyCurrentFrame(nowMs);
             if (stateMachine.needsChoreographerFrame()) {
@@ -561,6 +579,49 @@ final class PriorityShadeRevealAnimator {
                 || stateMachine.phase() == RevealStateMachine.Phase.IDLE_CLOSED) {
             clearAllLayeredEntries(true);
             stopChoreographer();
+        }
+    }
+
+    void onStackTouchDown(View stack) {
+        // A new gesture on the list means the previous panel drag ended, even if its UP was lost.
+        if (stack == currentStack && stateMachine.phase() == RevealStateMachine.Phase.DRAGGING_HIDDEN) {
+            stateMachine.onStackTouchDown();
+            updateHiddenTimeout();
+        }
+    }
+
+    // A Control Center handoff can leave visible=true without an appearance or finish callback.
+    // Membership changes and duplicate height events must not keep extending this timeout.
+    private void updateHiddenTimeout() {
+        if (!stateMachine.needsHiddenTimeout()) {
+            cancelHiddenTimeout();
+        } else if (!hiddenTimeoutPending) {
+            hiddenTimeoutPending = mainHandler.postDelayed(hiddenTimeout, HIDDEN_TIMEOUT_MS);
+        }
+    }
+
+    private void cancelHiddenTimeout() {
+        if (!hiddenTimeoutPending) return;
+        mainHandler.removeCallbacks(hiddenTimeout);
+        hiddenTimeoutPending = false;
+    }
+
+    private void recoverHiddenRows() {
+        hiddenTimeoutPending = false;
+        if (sInstance != this || !panelVisibleNow) return;
+        try {
+            syncEnvironment();
+            if (!stateMachine.needsHiddenTimeout()) return;
+            if (currentExpandController != null && !expandCtrlVisible.getBoolean(currentExpandController)) {
+                handleVisibleChanged(false);
+                return;
+            }
+            int rows = layeredEntryAttachedViews.size();
+            // Follow the same path as a non-animated appearance. Only remove our own layer.
+            handleAppearanceChanged(true, false);
+            DiagnosticLog.w(TAG, "[reveal] Recovered stalled shade opening, rows=" + rows);
+        } catch (Throwable t) {
+            logOnce("Failed to recover stalled shade opening", t);
         }
     }
 
@@ -843,6 +904,7 @@ final class PriorityShadeRevealAnimator {
     }
 
     private void clearAllLayeredEntries(boolean scheduleUpdate) {
+        cancelHiddenTimeout();
         if (layeredEntryAttachedViews.isEmpty()) return;
         List<View> views = new ArrayList<>(layeredEntryAttachedViews);
         layeredEntryAttachedViews.clear();
@@ -910,6 +972,7 @@ final class PriorityShadeRevealAnimator {
         private Phase phase = Phase.IDLE_CLOSED;
         private boolean panelAppeared;
         private boolean tracking;
+        private boolean abortingDrag;
         private boolean unlockedShade = true;
         private boolean hasPriority;
         private boolean animatorsEnabled = true;
@@ -933,6 +996,18 @@ final class PriorityShadeRevealAnimator {
 
         boolean needsChoreographerFrame() {
             return phase == Phase.WAITING_LEAD || phase == Phase.REVEALING;
+        }
+
+        boolean hasAppeared() {
+            return panelAppeared;
+        }
+
+        boolean needsHiddenTimeout() {
+            return phase == Phase.DRAGGING_HIDDEN && !tracking && !abortingDrag;
+        }
+
+        void onStackTouchDown() {
+            tracking = false;
         }
 
         boolean shouldApplyLayeredEntry() {
@@ -980,6 +1055,7 @@ final class PriorityShadeRevealAnimator {
             if (!visible) {
                 panelAppeared = false;
                 tracking = false;
+                abortingDrag = false;
                 settledFromLayeredReveal = false;
                 closedFromMidReveal = false;
                 appearStartMs = 0L;
@@ -991,6 +1067,7 @@ final class PriorityShadeRevealAnimator {
             }
             if (phase == Phase.IDLE_CLOSED && isEligible()) {
                 phase = Phase.DRAGGING_HIDDEN;
+                abortingDrag = false;
                 appearStartMs = 0L;
                 revealStartMs = 0L;
             }
@@ -998,6 +1075,7 @@ final class PriorityShadeRevealAnimator {
 
         void onAppearanceChanged(boolean appear, boolean animate, long nowMs) {
             panelAppeared = appear;
+            abortingDrag = !appear;
             if (appear) {
                 if (!isEligible() || !animate) {
                     settledFromLayeredReveal = false;
@@ -1060,6 +1138,12 @@ final class PriorityShadeRevealAnimator {
             tracking = isTracking;
             if (!isEligible()) return;
             if (!animate) {
+                // HyperOS 4.0.6 can switch from Control Center straight to the final height
+                // without notifyAppearanceChanged(true, false). Never infer this on a drag or abort.
+                if (!panelAppeared && needsHiddenTimeout()
+                        && expandThresh > 0f && expandHeight >= expandThresh) {
+                    panelAppeared = true;
+                }
                 if (panelAppeared) {
                     settledFromLayeredReveal = false;
                     closedFromMidReveal = false;

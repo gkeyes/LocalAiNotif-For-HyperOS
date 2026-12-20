@@ -35,6 +35,9 @@ public final class Config {
     public static final boolean DEFAULT_REDUCE_ENABLED = false;
     public static final String KEY_REDUCE_LOCK_SCREEN_ONLY = "reduce_lock_screen_only";
     public static final boolean DEFAULT_REDUCE_LOCK_SCREEN_ONLY = false;
+    static final String KEY_DISABLE_REDUCE_LOCKSCREEN = "disable_reduce_lockscreen";
+    static final boolean DEFAULT_DISABLE_REDUCE_LOCKSCREEN = false;
+    static final String ACTION_RESTART_SYSTEM_UI = "io.github.internetbugs.localainotif.RESTART_SYSTEM_UI";
     public static final String KEY_REDUCE_FILTER_ICONS = "reduce_filter_icons";
     public static final boolean DEFAULT_REDUCE_FILTER_ICONS = false;
     public static final String KEY_REDUCE_NORMAL_SOUNDS = "reduce_normal_sounds";

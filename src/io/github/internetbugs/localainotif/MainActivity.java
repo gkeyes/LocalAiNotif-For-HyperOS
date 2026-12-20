@@ -58,6 +58,8 @@ public final class MainActivity extends Activity implements ModelDownloadManager
     private HyperSettingsUi.SwitchRowParts mReduceVolumeRow;
     private HyperSettingsUi.NavRowParts mReduceTileRow;
     private HyperSettingsUi.NavRowParts mOnlineApiRow;
+    private HyperSettingsUi.SwitchRowParts mDisableReduceLockscreenRow;
+    private boolean mDisableReduceLockscreenBusy;
     private HyperSettingsUi.NavRowParts mMnnBackendRow;
     private HyperSettingsUi.NavRowParts mModelRow;
     private HyperSettingsUi.NavRowParts mBackendRow;
@@ -305,6 +307,9 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         outState.putBoolean(Config.KEY_REDUCE_FILTER_ICONS, mReduceIconsRow.toggle.isChecked());
         outState.putBoolean(Config.KEY_REDUCE_NORMAL_SOUNDS, mReduceSoundsRow.toggle.isChecked());
         outState.putBoolean(Config.KEY_REDUCE_VOLUME_SHORTCUT, mReduceVolumeRow.toggle.isChecked());
+        if (mDisableReduceLockscreenRow != null) {
+            outState.putBoolean(Config.KEY_DISABLE_REDUCE_LOCKSCREEN, mDisableReduceLockscreenRow.toggle.isChecked());
+        }
         outState.putString(STATE_GLOW_STYLE, mGlowStyle);
     }
 
@@ -417,7 +422,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         // 3. Section: 减少干扰 (preview + master toggle + lock-screen-only + QS tile shortcut)
         content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "减少干扰", 20));
 
-        LinearLayout reduceCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
+        LinearLayout reduceCard = HyperSettingsUi.createGroupCard(this, mPalette, 12);
 
         mReducePreview = new HyperSettingsUi.ReducePreviewView(this, mPalette);
         mReducePreview.setReduceEnabled(initialReduce, false);
@@ -505,6 +510,22 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         mReduceTileRow.row.setOnClickListener(v -> requestAddReduceTile());
         reduceCard.addView(mReduceTileRow.row);
         content.addView(reduceCard);
+
+        LinearLayout lockscreenCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
+        mDisableReduceLockscreenRow = HyperSettingsUi.createSwitchRow(this, mPalette,
+                "关闭锁屏修改",
+                "保留系统原有的锁屏通知和手势，避免与其他锁屏模块冲突。重启系统界面后生效。",
+                Config.DEFAULT_DISABLE_REDUCE_LOCKSCREEN,
+                true, true);
+        mDisableReduceLockscreenRow.row.setOnClickListener(v -> {
+            if (mDisableReduceLockscreenBusy) return;
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            boolean target = !mDisableReduceLockscreenRow.toggle.isChecked();
+            mDisableReduceLockscreenRow.toggle.setChecked(target, true);
+            saveDisableReduceLockscreen(target);
+        });
+        lockscreenCard.addView(mDisableReduceLockscreenRow.row);
+        content.addView(lockscreenCard);
 
         content.addView(HyperSettingsUi.createSmallTitle(this, mPalette, "在线推理", 20));
         LinearLayout onlineCard = HyperSettingsUi.createGroupCard(this, mPalette, 0);
@@ -1170,6 +1191,58 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                 () -> mRecapBusy = false, () -> setRecapVisual(!target, true), "无法保存 AI 概括设置");
     }
 
+    private void saveDisableReduceLockscreen(boolean target) {
+        mDisableReduceLockscreenBusy = true;
+        if (mDisableReduceLockscreenRow != null) mDisableReduceLockscreenRow.row.setClickable(false);
+        Bundle input = new Bundle();
+        input.putBoolean(Config.KEY_DISABLE_REDUCE_LOCKSCREEN, target);
+        HyperSettingsUi.saveConfigAsync(this, OPTION_IO, null, input,
+                result -> {
+                    mDisableReduceLockscreenBusy = false;
+                    if (mDisableReduceLockscreenRow != null) mDisableReduceLockscreenRow.row.setClickable(true);
+                    applyConfigBundle(result, true);
+                    if (result.getBoolean(Config.KEY_DISABLE_REDUCE_LOCKSCREEN, !target) == target) {
+                        showSystemUiRestartDialog();
+                    }
+                },
+                () -> {
+                    mDisableReduceLockscreenBusy = false;
+                    if (mDisableReduceLockscreenRow != null) {
+                        mDisableReduceLockscreenRow.row.setClickable(true);
+                        mDisableReduceLockscreenRow.toggle.setChecked(!target, true);
+                    }
+                },
+                "无法保存锁屏修改设置");
+    }
+
+    private void showSystemUiRestartDialog() {
+        HyperSettingsUi.showConfirmDialog(this, mPalette, "重启系统界面？",
+                "设置已保存，重启系统界面后生效。重启时状态栏和导航栏会短暂消失。",
+                "立即重启系统界面", false,
+                this::requestSystemUiRestart);
+    }
+
+    private void requestSystemUiRestart() {
+        Intent restart = new Intent(Config.ACTION_RESTART_SYSTEM_UI)
+                .setPackage("com.android.systemui")
+                .addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY | Intent.FLAG_RECEIVER_FOREGROUND);
+        Bundle options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle();
+        try {
+            sendOrderedBroadcast(restart, null, options, new BroadcastReceiver() {
+                @Override public void onReceive(Context context, Intent intent) {
+                    if (getResultCode() != RESULT_OK) showRestartFailure();
+                }
+            }, mMainHandler, RESULT_CANCELED, null, null);
+        } catch (RuntimeException error) {
+            showRestartFailure();
+        }
+    }
+
+    private void showRestartFailure() {
+        if (isFinishing() || isDestroyed()) return;
+        Toast.makeText(this, "设置已保存，请手动重启系统界面或手机", Toast.LENGTH_LONG).show();
+    }
+
     private void saveRecapMinLength(int target, int previous) {
         mRecapMinLengthBusy = true;
         if (mRecapMinLengthRow != null) mRecapMinLengthRow.row.setClickable(false);
@@ -1343,6 +1416,10 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         if (!mReduceVolumeBusy) {
             mReduceVolumeRow.toggle.setChecked(config.getBoolean(
                     Config.KEY_REDUCE_VOLUME_SHORTCUT, Config.DEFAULT_REDUCE_VOLUME_SHORTCUT), animate);
+        }
+        if (!mDisableReduceLockscreenBusy && mDisableReduceLockscreenRow != null) {
+            mDisableReduceLockscreenRow.toggle.setChecked(config.getBoolean(
+                    Config.KEY_DISABLE_REDUCE_LOCKSCREEN, Config.DEFAULT_DISABLE_REDUCE_LOCKSCREEN), animate);
         }
         if (!mAlwaysLoadBusy) {
             setAlwaysLoadVisual(alwaysLoad, animate);

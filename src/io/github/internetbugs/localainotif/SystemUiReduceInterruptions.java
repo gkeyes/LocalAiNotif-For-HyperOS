@@ -1,19 +1,25 @@
 package io.github.internetbugs.localainotif;
+import android.app.Activity;
+import android.app.Application;
 import android.app.KeyguardManager;
 import android.app.Notification;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.media.session.MediaSession;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.Process;
+import android.os.UserManager;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewParent;
 import android.view.ViewTreeObserver;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -51,6 +57,8 @@ final class SystemUiReduceInterruptions {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Executor ioExecutor = Executors.newSingleThreadExecutor();
+    private final ModuleMain module;
+    private final ClassLoader loader;
     private final AtomicBoolean receiverRegistered = new AtomicBoolean(false);
     private final ThreadLocal<Boolean> bypassZenCheck = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
@@ -67,11 +75,14 @@ final class SystemUiReduceInterruptions {
     /** True after the user swipes up on the lockscreen to reveal reduce-muted notifications
      *  for the current lock session; reset on fresh lock, screen off, or mode toggling. */
     private volatile boolean lockRevealed;
+    /** True while HyperMusicCover owns an island touch stream on the lockscreen. */
+    private volatile boolean lockIslandTouchActive;
     /** Count of notifications hidden by the lockscreen quiet filter in the latest render pass. */
     private volatile int lockQuietCount;
 
     private volatile Context appContext;
     private volatile boolean reduceActive;
+    private volatile boolean lockscreenEnabled;
     private boolean filterIcons;
     private boolean keyguardShowing = true;
     private volatile boolean lockScreenOnly;
@@ -89,6 +100,9 @@ final class SystemUiReduceInterruptions {
 
     private Field iconViewSlot;
     private Method iconViewUpdateDrawable;
+    private Class<?> keyguardBarClass;
+    private Field keyguardIcons;
+    private Field keyguardIgnoredSlots;
 
     private Field entrySbnField;
     private Field entryInterruptionField;
@@ -105,7 +119,10 @@ final class SystemUiReduceInterruptions {
     }
 
     private SystemUiReduceInterruptions(ModuleMain module, ClassLoader loader) {
+        this.module = module;
+        this.loader = loader;
         sInstance = this;
+        if ("com.android.systemui".equals(Application.getProcessName())) startDateCapture();
         try {
             notificationIcons = new SystemUiNotificationIcons(module, loader, this::ensureInitialized);
         } catch (Throwable error) {
@@ -114,6 +131,47 @@ final class SystemUiReduceInterruptions {
         hookQuietModeTile(module, loader);
         hookStatusBarZenIcon(module, loader);
         hookPhoneStatusBar(module, loader);
+        hookVisualInterruptionAndAlerts(module, loader);
+        SystemUiVolumeReduce.install(module, loader, this::ensureInitialized);
+        // Start the configuration read as soon as the application has a Context.
+        // The existing view callbacks also initialize us if this entry point is unavailable.
+        try {
+            Method attach = Application.class.getDeclaredMethod("attach", Context.class);
+            module.hook(attach).intercept(chain -> {
+                Object result = chain.proceed();
+                Application app = (Application) chain.getThisObject();
+                if ("com.android.systemui".equals(Application.getProcessName())) {
+                    try {
+                        ensureInitialized(app);
+                    } catch (RuntimeException error) {
+                        DiagnosticLog.w(TAG, "Could not initialize SystemUI at application attach", error);
+                    }
+                }
+                return result;
+            });
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+            DiagnosticLog.w(TAG, "Deferring SystemUI initialization to the first view", error);
+        }
+    }
+
+    private void startDateCapture() {
+        if (hyperMusicCoverDate != null) return;
+        try {
+            hyperMusicCoverDate = new HyperMusicCoverDate(module);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+            DiagnosticLog.xposed(module, Log.WARN, TAG, "Could not track the lockscreen date observer", error);
+        }
+    }
+
+    private void stopDateCapture() {
+        if (hyperMusicCoverDate == null || lockscreenEnabled) return;
+        hyperMusicCoverDate.stopCapture();
+        hyperMusicCoverDate = null;
+    }
+
+    private void installLockscreenHooks(Context app) {
+        if (lockscreenEnabled) return;
+        lockscreenEnabled = true;
         hookKeyguardStatusBar(module, loader);
         try {
             keyguardZenRow = new KeyguardZenRow(module, loader);
@@ -121,12 +179,24 @@ final class SystemUiReduceInterruptions {
             DiagnosticLog.xposed(module, Log.WARN, TAG, "Could not hook keyguard notification-count DND row", error);
         }
         try {
-            hyperMusicCoverDate = new HyperMusicCoverDate(module);
-        } catch (ReflectiveOperationException | RuntimeException error) {
+            if (hyperMusicCoverDate != null) hyperMusicCoverDate.enable();
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
             DiagnosticLog.xposed(module, Log.WARN, TAG, "Could not observe the optional lockscreen date extension", error);
         }
-        hookVisualInterruptionAndAlerts(module, loader);
-        SystemUiVolumeReduce.install(module, loader, this::ensureInitialized);
+        SystemUiPrioritySection.installReduceLockscreen(module, loader);
+        try {
+            app.registerReceiver(new BroadcastReceiver() {
+                @Override public void onReceive(Context context, Intent intent) {
+                    if (reduceActive && lockRevealed) {
+                        lockRevealed = false;
+                        SystemUiPrioritySection.requestListInvalidation();
+                    }
+                    lockIslandTouchActive = false;
+                }
+            }, new IntentFilter(Intent.ACTION_SCREEN_OFF), null, mainHandler, Context.RECEIVER_NOT_EXPORTED);
+        } catch (RuntimeException error) {
+            DiagnosticLog.w(TAG, "Failed to register screen-off reveal reset", error);
+        }
     }
 
     private void hookQuietModeTile(ModuleMain module, ClassLoader loader) {
@@ -248,21 +318,16 @@ final class SystemUiReduceInterruptions {
     private void hookKeyguardStatusBar(ModuleMain module, ClassLoader loader) {
         try {
             Class<?> barClass = loader.loadClass("com.android.systemui.statusbar.phone.MiuiKeyguardStatusBarView");
-            Field icons = ModuleMain.findField(barClass, "mStatusIconContainer");
-            if (icons == null) return;
-            Field ignored = ModuleMain.findField(icons.getType(), "ignoredSlots");
+            keyguardIcons = ModuleMain.findField(barClass, "mStatusIconContainer");
+            if (keyguardIcons == null) return;
+            keyguardIgnoredSlots = ModuleMain.findField(keyguardIcons.getType(), "ignoredSlots");
+            if (keyguardIgnoredSlots == null) return;
+            keyguardBarClass = barClass;
             Method inflate = ModuleMain.findMethod(barClass, "onFinishInflate");
-            if (ignored == null || inflate == null) return;
+            if (inflate == null) return;
             module.hook(inflate).intercept(chain -> {
                 Object result = chain.proceed();
-                if (icons.get(chain.getThisObject()) instanceof View group) {
-                    @SuppressWarnings("unchecked")
-                    List<String> ignoredSlots = (List<String>) ignored.get(group);
-                    ZenSlot slot = new ZenSlot(ignoredSlots, true);
-                    zenSlots.put(group, slot);
-                    slot.update(group, reduceActive);
-                    ensureInitialized(group.getContext());
-                }
+                bindKeyguardIcons(chain.getThisObject());
                 return result;
             });
         } catch (Throwable error) {
@@ -270,10 +335,53 @@ final class SystemUiReduceInterruptions {
         }
     }
 
-    /** Live keyguard DND row instance for label anchoring; null when the hook never fired. */
-    static View keyguardZenRowInstance() {
+    private void bindKeyguardIcons(Object bar) {
+        try {
+            if (!(keyguardIcons.get(bar) instanceof View group) || zenSlots.containsKey(group)) return;
+            @SuppressWarnings("unchecked")
+            List<String> ignoredSlots = (List<String>) keyguardIgnoredSlots.get(group);
+            if (ignoredSlots == null) return;
+            ZenSlot slot = new ZenSlot(ignoredSlots, true);
+            zenSlots.put(group, slot);
+            slot.update(group, reduceActive);
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            DiagnosticLog.w(TAG, "Could not bind the keyguard status icons", error);
+        }
+    }
+
+    // The keyguard bar may already have inflated before the first user unlock.
+    private void findKeyguardBar(View icon) {
+        if (keyguardBarClass == null) return;
+        for (ViewParent parent = icon.getParent(); parent != null; parent = parent.getParent()) {
+            if (keyguardBarClass.isInstance(parent)) {
+                bindKeyguardIcons(parent);
+                return;
+            }
+        }
+    }
+
+    static KeyguardZenRow keyguardZenRow() {
         SystemUiReduceInterruptions host = sInstance;
-        return host == null || host.keyguardZenRow == null ? null : host.keyguardZenRow.getRow();
+        return host == null ? null : host.keyguardZenRow;
+    }
+
+    static boolean lockIslandTouchActive() {
+        SystemUiReduceInterruptions host = sInstance;
+        return host != null && host.lockIslandTouchActive;
+    }
+
+    static void setLockIslandTouchActive(boolean active) {
+        SystemUiReduceInterruptions host = sInstance;
+        if (host == null || host.lockIslandTouchActive == active) return;
+        host.lockIslandTouchActive = active;
+        if (host.keyguardZenRow == null) return;
+        if (active) host.keyguardZenRow.releaseCount();
+        View row = host.keyguardZenRow.getRow();
+        if (row != null) {
+            // This must be synchronous: root hit-testing happens later in the same DOWN dispatch.
+            ReduceLockPillView.setIslandTouchSuspended(row.getRootView(), active);
+            row.postInvalidateOnAnimation();
+        }
     }
 
     private static final class ZenSlot {
@@ -354,10 +462,12 @@ final class SystemUiReduceInterruptions {
                     String slot = (String) iconViewSlot.get(view);
                     if ("zen".equals(slot)) {
                         ensureInitialized(view.getContext());
+                        boolean added;
                         synchronized (zenIconViews) {
-                            zenIconViews.add(view);
+                            added = zenIconViews.add(view);
                         }
-                        if (reduceActive) {
+                        if (added && lockscreenEnabled) view.post(() -> findKeyguardBar(view));
+                        if (reduceActive && (lockscreenEnabled || !keyguardShowing)) {
                             return ReduceInterruptions.createStatusBarDrawable(view.getContext());
                         }
                     }
@@ -611,19 +721,6 @@ final class SystemUiReduceInterruptions {
             }
             onKeyguardChanged(keyguard.isKeyguardLocked());
         });
-        try {
-            // Screen off ends the reveal session: notifications hide again on the next lockscreen.
-            app.registerReceiver(new BroadcastReceiver() {
-                @Override public void onReceive(Context context, Intent intent) {
-                    if (reduceActive && lockRevealed) {
-                        lockRevealed = false;
-                        SystemUiPrioritySection.requestListInvalidation();
-                    }
-                }
-            }, new IntentFilter(Intent.ACTION_SCREEN_OFF), null, mainHandler, Context.RECEIVER_NOT_EXPORTED);
-        } catch (Throwable t) {
-            DiagnosticLog.w(TAG, "Failed to register screen-off reveal reset", t);
-        }
 
         try {
             IntentFilter stateActions = new IntentFilter(ReduceInterruptions.ACTION_STATE_CHANGED);
@@ -665,7 +762,8 @@ final class SystemUiReduceInterruptions {
                     if (changed) {
                         if (keyguardZenRow != null) keyguardZenRow.setReduceActive(reduceActive);
                         lockRevealed = false;
-                        if (keyguardShowing) {
+                        lockIslandTouchActive = false;
+                        if (lockscreenEnabled && keyguardShowing) {
                             SystemUiPrioritySection.requestListInvalidation();
                         }
                         refreshUiAfterStateChange();
@@ -677,32 +775,15 @@ final class SystemUiReduceInterruptions {
             DiagnosticLog.w(TAG, "Failed to register SystemUI ReduceInterruptions receiver", t);
         }
 
-        // Seed initial state in case SystemUI restarted while Reduce Interruptions was active.
-        ioExecutor.execute(() -> {
-            try {
-                Bundle cfg = ModuleMain.callProvider(app, "get_config", null);
-                if (cfg != null) {
-                    boolean cfgReduce = cfg.getBoolean(Config.KEY_REDUCE_ENABLED, false);
-                    boolean cfgLockOnly = cfg.getBoolean(
-                            Config.KEY_REDUCE_LOCK_SCREEN_ONLY, Config.DEFAULT_REDUCE_LOCK_SCREEN_ONLY);
-                    int zen = android.provider.Settings.Global.getInt(
-                            app.getContentResolver(), "zen_mode", 0);
-                    mainHandler.post(() -> {
-                        if (receivedControllerState) return;
-                        reduceActive = cfgReduce && zen == 1;
-                        filterIcons = cfg.getBoolean(Config.KEY_REDUCE_FILTER_ICONS, Config.DEFAULT_REDUCE_FILTER_ICONS);
-                        lockScreenOnly = cfgLockOnly;
-                        SystemUiVolumeReduce.setShortcutVisible(cfg.getBoolean(
-                                Config.KEY_REDUCE_VOLUME_SHORTCUT, Config.DEFAULT_REDUCE_VOLUME_SHORTCUT));
-                        SystemUiVolumeReduce.applyReduceState(reduceActive, 0L, false);
-                        if (reduceActive && keyguardShowing) SystemUiPrioritySection.requestListInvalidation();
-                        if (keyguardZenRow != null) keyguardZenRow.setReduceActive(reduceActive);
-                        refreshUiAfterStateChange();
-                    });
-                }
-            } catch (Throwable ignored) {
+        if ("com.android.systemui".equals(Application.getProcessName())) {
+            startDateCapture();
+            registerRestartReceiver(app);
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                loadStartupConfigWhenUnlocked(app);
+            } else {
+                mainHandler.post(() -> loadStartupConfigWhenUnlocked(app));
             }
-        });
+        }
 
         // Ask the controller for full live state (incl. timed deadline); the provider seed
         // above is only a fallback for the case the broadcast path is unavailable.
@@ -718,6 +799,114 @@ final class SystemUiReduceInterruptions {
         });
     }
 
+    private void registerRestartReceiver(Context app) {
+        try {
+            app.registerReceiver(new BroadcastReceiver() {
+                @Override public void onReceive(Context context, Intent intent) {
+                    if (!isOrderedBroadcast() || !Config.ACTION_RESTART_SYSTEM_UI.equals(intent.getAction())) return;
+                    String sender = getSentFromPackage();
+                    if (!"io.github.internetbugs.localainotif".equals(sender)) return;
+                    try {
+                        if (getSentFromUid() != context.getPackageManager().getPackageUid(sender, 0)) return;
+                    } catch (PackageManager.NameNotFoundException | RuntimeException unavailable) {
+                        return;
+                    }
+                    setResultCode(Activity.RESULT_OK);
+                    // Finish the ordered broadcast before the system relaunches its persistent UI.
+                    mainHandler.postDelayed(() -> Process.killProcess(Process.myPid()), 250L);
+                }
+            }, new IntentFilter(Config.ACTION_RESTART_SYSTEM_UI), null, mainHandler, Context.RECEIVER_EXPORTED);
+        } catch (RuntimeException error) {
+            DiagnosticLog.w(TAG, "Could not register the SystemUI restart action", error);
+        }
+    }
+
+    private void loadStartupConfigWhenUnlocked(Context app) {
+        // SystemUI starts before the provider's credential-protected settings are
+        // available. A stale copy could enable conflicting hooks for the entire boot.
+        try {
+            UserManager users = app.getSystemService(UserManager.class);
+            if (users == null || users.isUserUnlocked()) {
+                loadStartupConfig(app, 0);
+                return;
+            }
+            class UnlockReceiver extends BroadcastReceiver {
+                private boolean handled;
+
+                @Override public void onReceive(Context context, Intent intent) {
+                    onUnlocked();
+                }
+
+                void onUnlocked() {
+                    if (handled) return;
+                    handled = true;
+                    try {
+                        app.unregisterReceiver(this);
+                    } catch (RuntimeException error) {
+                        DiagnosticLog.w(TAG, "Could not remove the unlock listener", error);
+                    }
+                    loadStartupConfig(app, 0);
+                }
+            }
+            UnlockReceiver unlocked = new UnlockReceiver();
+            app.registerReceiver(unlocked, new IntentFilter(Intent.ACTION_USER_UNLOCKED),
+                    null, mainHandler, Context.RECEIVER_NOT_EXPORTED);
+            // Cover an unlock between the check and registration.
+            if (users.isUserUnlocked()) unlocked.onUnlocked();
+        } catch (RuntimeException error) {
+            DiagnosticLog.w(TAG, "Could not observe user unlock, trying the provider directly", error);
+            loadStartupConfig(app, 0);
+        }
+    }
+
+    private void loadStartupConfig(Context app, int attempt) {
+        ioExecutor.execute(() -> {
+            Bundle config = ModuleMain.callProvider(app, "get_config", null);
+            if (config == null) {
+                if (attempt < 2) {
+                    mainHandler.postDelayed(() -> loadStartupConfig(app, attempt + 1), 10_000L);
+                } else {
+                    DiagnosticLog.w(TAG, "SystemUI startup configuration is unavailable");
+                    mainHandler.post(this::stopDateCapture);
+                }
+                return;
+            }
+            boolean disabled = config.getBoolean(Config.KEY_DISABLE_REDUCE_LOCKSCREEN,
+                    Config.DEFAULT_DISABLE_REDUCE_LOCKSCREEN);
+            boolean initialActive = config.getBoolean(Config.KEY_REDUCE_ENABLED, false) && isPriorityMode(app);
+            mainHandler.post(() -> {
+                // A controller broadcast may already have delivered a newer mode. It never
+                // decides whether the dedicated lockscreen hooks are installed.
+                if (!receivedControllerState) {
+                    reduceActive = initialActive;
+                    filterIcons = config.getBoolean(Config.KEY_REDUCE_FILTER_ICONS, Config.DEFAULT_REDUCE_FILTER_ICONS);
+                    lockScreenOnly = config.getBoolean(
+                            Config.KEY_REDUCE_LOCK_SCREEN_ONLY, Config.DEFAULT_REDUCE_LOCK_SCREEN_ONLY);
+                    SystemUiVolumeReduce.setShortcutVisible(config.getBoolean(
+                            Config.KEY_REDUCE_VOLUME_SHORTCUT, Config.DEFAULT_REDUCE_VOLUME_SHORTCUT));
+                    SystemUiVolumeReduce.applyReduceState(reduceActive, 0L, false);
+                }
+                if (disabled) {
+                    stopDateCapture();
+                } else {
+                    installLockscreenHooks(app);
+                    if (keyguardZenRow != null) keyguardZenRow.setReduceActive(reduceActive);
+                    if (reduceActive && keyguardShowing) SystemUiPrioritySection.requestListInvalidation();
+                }
+                refreshUiAfterStateChange();
+            });
+        });
+    }
+
+    private static boolean isPriorityMode(Context app) {
+        try {
+            return android.provider.Settings.Global.getInt(app.getContentResolver(), "zen_mode", 0) == 1;
+        } catch (RuntimeException error) {
+            DiagnosticLog.w(TAG, "Waiting for the controller to report Zen mode", error);
+            return false;
+        }
+    }
+
     private boolean showModeIconOnLeft() {
         return reduceActive && filterIcons && !keyguardShowing;
     }
@@ -726,9 +915,12 @@ final class SystemUiReduceInterruptions {
         boolean was = keyguardShowing;
         if (was == showing) return;
         keyguardShowing = showing;
+        if (!showing && keyguardZenRow != null) keyguardZenRow.releaseCount();
+        lockIslandTouchActive = false;
         updateStatusIndicators();
+        if (reduceActive && !lockscreenEnabled) refreshZenIcons();
         if (hyperMusicCoverDate != null) hyperMusicCoverDate.refresh();
-        if (reduceActive) {
+        if (reduceActive && lockscreenEnabled) {
             // Fresh lock session: reduce-muted notifications hidden again until the next swipe-up.
             lockRevealed = false;
             SystemUiPrioritySection.requestListInvalidation();
@@ -752,20 +944,24 @@ final class SystemUiReduceInterruptions {
                 }
             }
 
-            ArrayList<View> iconsCopy;
-            synchronized (zenIconViews) {
-                iconsCopy = new ArrayList<>(zenIconViews);
-            }
-            for (View iconView : iconsCopy) {
-                if (iconView != null && iconViewUpdateDrawable != null) {
-                    try {
-                        iconViewUpdateDrawable.invoke(iconView, Boolean.TRUE);
-                        iconView.invalidate();
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
+            refreshZenIcons();
         });
+    }
+
+    private void refreshZenIcons() {
+        if (iconViewUpdateDrawable == null) return;
+        ArrayList<View> iconsCopy;
+        synchronized (zenIconViews) {
+            iconsCopy = new ArrayList<>(zenIconViews);
+        }
+        for (View iconView : iconsCopy) {
+            try {
+                findKeyguardBar(iconView);
+                iconViewUpdateDrawable.invoke(iconView, Boolean.TRUE);
+                iconView.invalidate();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     // ---------------------------------------------------------------------------------
@@ -778,13 +974,13 @@ final class SystemUiReduceInterruptions {
     /** True when the lockscreen quiet filter should drop non-important entries right now. */
     static boolean lockQuietHiddenActive() {
         SystemUiReduceInterruptions self = sInstance;
-        return self != null && self.reduceActive && self.keyguardShowing && !self.lockRevealed;
+        return self != null && self.lockscreenEnabled && self.reduceActive && self.keyguardShowing && !self.lockRevealed;
     }
 
     /** True when the "减少干扰" pill line should sit below the clock (mode shown on keyguard). */
     static boolean lockPillShowing() {
         SystemUiReduceInterruptions self = sInstance;
-        return self != null && self.reduceActive && self.keyguardShowing;
+        return self != null && self.lockscreenEnabled && self.reduceActive && self.keyguardShowing;
     }
 
     /** Notifications hidden from the lockscreen by the latest quiet-filtered render pass. */
@@ -795,15 +991,17 @@ final class SystemUiReduceInterruptions {
 
     static void setLockQuietCount(int count) {
         SystemUiReduceInterruptions self = sInstance;
-        if (self != null) self.lockQuietCount = count;
+        if (self == null) return;
+        self.lockQuietCount = count;
+        if (count <= 0 && self.keyguardZenRow != null) self.keyguardZenRow.releaseCount();
     }
 
     /** Swipe-up on keyguard: reveal the muted notifications for this lock session. */
     static void requestLockReveal() {
         SystemUiReduceInterruptions self = sInstance;
-        if (self == null || !self.reduceActive || !self.keyguardShowing || self.lockRevealed) return;
+        if (self == null || !self.lockscreenEnabled || !self.reduceActive || !self.keyguardShowing || self.lockRevealed) return;
         self.lockRevealed = true;
-        DiagnosticLog.i(TAG, "Lockscreen reveal: showing reduce-muted notifications");
+        if (self.keyguardZenRow != null) self.keyguardZenRow.releaseCount();
         SystemUiPrioritySection.requestListInvalidation();
     }
 

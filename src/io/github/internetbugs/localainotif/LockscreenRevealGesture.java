@@ -14,6 +14,7 @@ import java.util.WeakHashMap;
 
 import static io.github.internetbugs.localainotif.SystemUiPrioritySection.requireField;
 import static io.github.internetbugs.localainotif.SystemUiPrioritySection.requireMethod;
+import static io.github.libxposed.api.XposedInterface.PRIORITY_HIGHEST;
 import static io.github.libxposed.api.XposedInterface.PRIORITY_LOWEST;
 
 /** Owns the first upward touch on the keyguard while Reduce Interruptions has hidden rows. */
@@ -33,7 +34,9 @@ final class LockscreenRevealGesture {
     private final Method bouncerShowingOrPending;
     private final Field[] excludedStates;
     private final WeakHashMap<View, Swipe> swipes = new WeakHashMap<>();
+    private final WeakHashMap<View, Boolean> islandTouches = new WeakHashMap<>();
     private final Rect cardBounds = new Rect();
+    private final LockIslandPlacement islands = new LockIslandPlacement();
     private int stackId = View.NO_ID;
 
     LockscreenRevealGesture(ModuleMain module, ClassLoader loader) throws ReflectiveOperationException {
@@ -57,20 +60,37 @@ final class LockscreenRevealGesture {
         for (int i = 0; i < exclusions.length; i++) excludedStates[i] = requireField(state, exclusions[i]);
 
         Method dispatch = requireMethod(window, "dispatchTouchEvent", MotionEvent.class);
-        // LockTaps routes the pill, small island, stack and in-flight morphs from this same
-        // dispatch hook at default priority. Only arm when its real hit test passes DOWN on.
+        // HyperMusicCover's LockTaps hook consumes island DOWN at default priority. Run this
+        // pass first so the overlay is gone before either root hit-testing or LockTaps sees it.
+        module.hook(dispatch).setPriority(PRIORITY_HIGHEST).intercept(chain -> {
+            View root = (View) chain.getThisObject();
+            MotionEvent event = (MotionEvent) chain.getArg(0);
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) trackIslandTouch(root, event);
+            boolean handled = (boolean) chain.proceed();
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                trackIslandTouch(root, event);
+            }
+            return handled;
+        });
+        // Keep notification reveal at the old priority: native gestures and LockTaps get first
+        // chance everywhere except the dedicated island pass above.
         module.hook(dispatch).setPriority(PRIORITY_LOWEST).intercept(chain -> {
             View root = (View) chain.getThisObject();
             MotionEvent event = (MotionEvent) chain.getArg(0);
             int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
+                boolean onIsland = islandTouches.containsKey(root);
                 swipes.remove(root);
                 if (event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) && canReveal(root)
-                        && !onMediaHeader(root, event)) {
+                        && !onInteractiveSurface(root, event, onIsland)) {
                     swipes.put(root, new Swipe(root, event));
                 }
                 boolean handled = (boolean) chain.proceed();
-                if (!handled) swipes.remove(root);
+                if (!handled) {
+                    swipes.remove(root);
+                    clearIslandTouch(root);
+                }
                 return handled;
             }
             Swipe swipe = swipes.get(root);
@@ -109,6 +129,45 @@ final class LockscreenRevealGesture {
             SystemUiReduceInterruptions.requestLockReveal();
             return true;
         });
+    }
+
+    boolean onInteractiveSurface(View root, MotionEvent down) {
+        boolean onIsland = root instanceof ViewGroup group
+                && islands.containsIsland(group, down.getX(), down.getY());
+        return onInteractiveSurface(root, down, onIsland);
+    }
+
+    private boolean onInteractiveSurface(View root, MotionEvent down, boolean onIsland) {
+        // The island's upward drag expands/morphs HyperMusicCover itself. Arming the
+        // notification reveal here would cancel that stream before LockTaps can use it.
+        return onMediaHeader(root, down) || onIsland;
+    }
+
+    /** Tracks the real island stream so our label cannot cover or intercept its drag. */
+    boolean trackIslandTouch(View root, MotionEvent event) {
+        if (!event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) return false;
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            boolean hit = root instanceof ViewGroup group
+                    && islands.containsIsland(group, event.getX(), event.getY());
+            if (hit && SystemUiReduceInterruptions.lockPillShowing()) {
+                islandTouches.put(root, Boolean.TRUE);
+                SystemUiReduceInterruptions.setLockIslandTouchActive(true);
+            } else {
+                clearIslandTouch(root);
+            }
+            return hit;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            clearIslandTouch(root);
+        }
+        return false;
+    }
+
+    private void clearIslandTouch(View root) {
+        if (islandTouches.remove(root) != null) {
+            SystemUiReduceInterruptions.setLockIslandTouchActive(false);
+        }
     }
 
     private boolean onMediaHeader(View root, MotionEvent down) {

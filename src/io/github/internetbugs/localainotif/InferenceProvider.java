@@ -529,6 +529,8 @@ public final class InferenceProvider extends ContentProvider {
                 Config.KEY_REDUCE_ENABLED, Config.DEFAULT_REDUCE_ENABLED));
         out.putBoolean(Config.KEY_REDUCE_LOCK_SCREEN_ONLY, prefs.getBoolean(
                 Config.KEY_REDUCE_LOCK_SCREEN_ONLY, Config.DEFAULT_REDUCE_LOCK_SCREEN_ONLY));
+        out.putBoolean(Config.KEY_DISABLE_REDUCE_LOCKSCREEN, prefs.getBoolean(
+                Config.KEY_DISABLE_REDUCE_LOCKSCREEN, Config.DEFAULT_DISABLE_REDUCE_LOCKSCREEN));
         out.putBoolean(Config.KEY_REDUCE_FILTER_ICONS, prefs.getBoolean(
                 Config.KEY_REDUCE_FILTER_ICONS, Config.DEFAULT_REDUCE_FILTER_ICONS));
         out.putBoolean(Config.KEY_REDUCE_NORMAL_SOUNDS, prefs.getBoolean(Config.KEY_REDUCE_NORMAL_SOUNDS, false));
@@ -637,6 +639,12 @@ public final class InferenceProvider extends ContentProvider {
                     input.getBoolean(Config.KEY_REDUCE_LOCK_SCREEN_ONLY));
             changed = true;
             notifySystem = true;
+        }
+        if (input.containsKey(Config.KEY_DISABLE_REDUCE_LOCKSCREEN)) {
+            // SystemUI reads this once at startup. A save must not change the current session.
+            editor.putBoolean(Config.KEY_DISABLE_REDUCE_LOCKSCREEN,
+                    input.getBoolean(Config.KEY_DISABLE_REDUCE_LOCKSCREEN));
+            changed = true;
         }
         if (input.containsKey(Config.KEY_GROUP_SUMMARY)) {
             editor.putBoolean(Config.KEY_GROUP_SUMMARY, input.getBoolean(Config.KEY_GROUP_SUMMARY));
