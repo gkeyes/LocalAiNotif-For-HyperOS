@@ -81,7 +81,7 @@ public final class OnlineRouterContractTest {
                         return (sys, text, tokens) -> {
                             check(sys.isEmpty() && text.startsWith("本地单条|应用|标题|")
                                     && text.endsWith("/no_think") != mimo, "selected local template and framing");
-                            return "本地答案";
+                            return body.equals("取件码 1234") ? "本地取件码 1234" : "本地答案";
                         };
                     }, mimo, (gen, target) -> InferenceProvider.generateSingle(gen, "应用", "标题", body, PROMPTS, target));
         }
@@ -114,7 +114,7 @@ public final class OnlineRouterContractTest {
         FakeConnection ok = f.enqueue(200, "在线答案");
         check("✨在线答案".equals(f.single(false, false, SINGLE)) && f.locals.get() == 0, "success without local");
         check(user(ok).equals("单条|应用|标题|" + SINGLE), "only the online single template");
-        check("✨本地答案".equals(f.single(true, true, "取件码 1234")) && f.requests.get() == 1, "sensitive local");
+        check("✨本地取件码 1234".equals(f.single(true, true, "取件码 1234")) && f.requests.get() == 1 && f.locals.get() == 1, "sensitive local");
         check(f.single(false, false, "取件码 1234") == null && f.requests.get() == 1, "no widening without local");
         f.router.replace(f.settings(2, true, false));
         FakeConnection allowed = f.enqueue(200, "取件码 1234");
@@ -128,6 +128,11 @@ public final class OnlineRouterContractTest {
             check("✨本地答案".equals(f.single(status % 2 == 0, true, SINGLE)), "fallback " + status);
             check(f.requests.get() == before + 1 && f.router.last().contains("本地"), "no re-send " + status);
         }
+        f.router.replace(f.settings(8, true, false));
+        f.enqueue(200, "验证码 1234");
+        int sent = f.requests.get();
+        check("✨本地取件码 1234".equals(f.single(false, true, "取件码 1234"))
+                && f.requests.get() == sent + 1, "wrong online code purpose falls back once");
         f.locked = true;
         int before = f.requests.get();
         check(f.single(false, false, SINGLE) == null && f.requests.get() == before

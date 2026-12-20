@@ -1,5 +1,6 @@
 package io.github.internetbugs.localainotif;
 
+import android.app.Notification;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -306,11 +307,14 @@ final class SystemUiPrioritySection {
         // veto here therefore reaches both the island collector and the native keyguard list.
         module.hook(keyguardCheck).setPriority(XposedInterface.PRIORITY_LOWEST).intercept(chain -> {
             boolean hidden = (boolean) chain.proceed();
+            // The native filter also enforces user and profile privacy. An island can
+            // bypass our quiet filter only after the keyguard has allowed its row.
+            if (hidden) return true;
             List<?> filters = pass.filters;
-            if (hidden || filters == null || chain.getThisObject() != filters.get(pass.keyguardIndex)) return hidden;
+            if (filters == null || chain.getThisObject() != filters.get(pass.keyguardIndex)) return false;
             Object entry = chain.getArg(0);
             StatusBarNotification item = (StatusBarNotification) sbn.get(entry);
-            if (SystemUiReduceInterruptions.isLockScreenImportant(item)) return false;
+            if (keepOnLockscreen(item)) return false;
 
             // Our veto stops the builder's loop. Run the remaining native predicates in order
             // before counting: e.g. a screen-share secret must never enable the reveal gesture.
@@ -325,6 +329,18 @@ final class SystemUiPrioritySection {
             }
             return true;
         });
+    }
+
+    // Both the island collector and the render pass need the same row for expansion.
+    private static boolean keepOnLockscreen(StatusBarNotification item) {
+        if (SystemUiReduceInterruptions.isLockScreenImportant(item)) return true;
+        Notification notification = item.getNotification();
+        if (!item.isOngoing() || !Notification.CATEGORY_STATUS.equals(notification.category)
+                || notification.visibility != Notification.VISIBILITY_PUBLIC || notification.extras == null) {
+            return false;
+        }
+        return notification.extras.getString("miui.focus.param", "").contains("\"param_island\"")
+                || notification.extras.getString("miui.focus.param.custom", "").contains("\"param_island\"");
     }
 
     private void collectPresented(Object entry, Map<String, NotificationPresentation.Placement> versions,
@@ -476,7 +492,7 @@ final class SystemUiPrioritySection {
         }
         if (entryType.isInstance(entry)) {
             StatusBarNotification item = (StatusBarNotification) sbn.get(entry);
-            return !SystemUiReduceInterruptions.isLockScreenImportant(item);
+            return !keepOnLockscreen(item);
         }
         return false; // Unknown entry types are never hidden (fail-open).
     }

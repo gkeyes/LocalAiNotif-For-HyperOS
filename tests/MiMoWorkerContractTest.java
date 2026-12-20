@@ -18,6 +18,7 @@ public final class MiMoWorkerContractTest {
 
     public static void main(String[] args) throws Exception {
         checkDeliveryFacts();
+        checkSummaryCodes();
         String plain = "你好\n/no_think";
         MiMoWorker.MessagePlan unchanged = MiMoWorker.buildMessagePlan(
                 plain, MiMoWorker.GenerationOptions.defaults());
@@ -256,5 +257,42 @@ public final class MiMoWorkerContractTest {
                 DeliveryFacts.from("The team will ship the software tomorrow.").accepts("Ship tomorrow")
                         && DeliveryFacts.from("Tu pedido ya ha salido del almacén y llegará mañana.")
                                 .accepts("Tu pedido llegará mañana."));
+    }
+
+    private static void checkSummaryCodes() {
+        String delivery = "尾号3821的包裹正在派送，请保持电话畅通。";
+        List<String> messages = List.of(delivery, "预计今晚送达");
+        List<String> titles = List.of("物流更新", "配送提醒");
+        require("a delivery summary cannot invent a pickup instruction or a missing field",
+                InferenceProvider.finalizeGroupSummary("请凭取件码领取包裹", "快递", 2, 2,
+                        messages, titles) == null
+                        && InferenceProvider.finalizeGroupSummary("包裹今晚送达，取件码：未提供",
+                                "快递", 2, 2, messages, titles) == null);
+        require("ordinary delivery details still pass",
+                "包裹预计今晚送达".equals(InferenceProvider.finalizeGroupSummary(
+                        "包裹预计今晚送达", "快递", 2, 2, messages, titles)));
+        List<String> mixed = List.of("验证码1234", "取件码3-12-456", "验证码3821");
+        List<String> senders = List.of("登录", "驿站", "登录");
+        require("a small group keeps the pickup code and latest OTP with their original purposes",
+                InferenceProvider.finalizeGroupSummary("取件码3-12-456，验证码3821",
+                        "短信", 3, 2, mixed, senders) != null
+                        && InferenceProvider.finalizeGroupSummary("取件码3821，验证码3-12-456",
+                                "短信", 3, 2, mixed, senders) == null);
+        require("dense groups reject unsupported pickup codes even if an OTP has the same digits",
+                InferenceProvider.finalizeGroupSummary("包裹取件码3821", "短信", 4, 4,
+                        List.of("验证码3821", delivery, "您有一笔到账", "订单已发货"),
+                        List.of("登录", "物流", "银行", "商城")) == null);
+        require("a recap cannot relabel a tracking suffix or verification code as a pickup code",
+                InferenceProvider.finalizeRecap("取件码3821", "物流更新", delivery, true).isEmpty()
+                        && InferenceProvider.finalizeRecap("取件码3821", "登录", "验证码3821", true).isEmpty()
+                        && InferenceProvider.finalizeRecap("取件码暂无", "物流更新", delivery, true).isEmpty());
+        require("actual pickup codes must survive intact",
+                "取件码3-12-456".equals(InferenceProvider.finalizeRecap(
+                        "取件码3-12-456", "快递到站", "取件码为：3-12-456", true))
+                        && InferenceProvider.finalizeRecap(
+                                "快递已到站", "取件码3821", "请到驿站领取", true).isEmpty());
+        require("a genuine direction to view a code without showing its digits is allowed",
+                "打开应用查看取件码".equals(InferenceProvider.finalizeRecap(
+                        "打开应用查看取件码", "快递到站", "请到应用内查看取件码", true)));
     }
 }

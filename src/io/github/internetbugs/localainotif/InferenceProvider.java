@@ -112,20 +112,23 @@ public final class InferenceProvider extends ContentProvider {
                     + "|[\\s]*[（(]\\s*共?\\s*\\d+\\s*条(?:新)?(?:通知|消息)\\s*[）)]"
                     + "|[，,;\\s]*(?:and\\s+\\d+\\s+(?:more|other)\\s+(?:notifications?|messages?)"
                     + "|\\(\\s*\\d+\\s+(?:notifications?|messages?)\\s+total\\s*\\)))\\s*[。.]?$");
+    private static final String CODE_LABEL =
+            "(取件码|提货码|取货码|取餐码|核销码|兑换码|验证码|校验码|动态码|动态密码|动态口令|确认码"
+            + "|(?<![A-Za-z])(?:verification\\s+code|security\\s+code|passcode|otp))";
+    private static final String CODE_SEPARATOR = "\\s*(?:(?:为|是|is\\b)\\s*)?(?:[:：#]\\s*)?";
+    private static final String CODE_END =
+            "(?![A-Za-z0-9-])(?!\\s*(?:分钟|分|秒|小时|天|条|次|个|笔|元|折|位))";
     /** Matches explicit OTP / pickup / verification codes that must never be dropped or mutated. */
     private static final java.util.regex.Pattern EXPLICIT_CODE_PATTERN =
             java.util.regex.Pattern.compile(
-                    "(?i)(取件码|提货码|取货码|取餐码|核销码|兑换码|验证码|校验码|动态码|动态密码|动态口令|确认码"
-                    + "|verification\\s+code|security\\s+code|passcode|otp)"
-                    + "\\s*(?:为|是|:|：|#|is\\b)?\\s*([A-Za-z0-9]{1,3}(?:-[A-Za-z0-9]{1,4}){1,3}|[A-Za-z0-9]{4,8})"
-                    + "(?![A-Za-z0-9-])(?!\\s*(?:分钟|分|秒|小时|天|条|次|个|笔|元|折|位))");
-    /** Matches any code literal (including truncated 3-digit fragments) emitted after a code label in summaries. */
+                    "(?i)" + CODE_LABEL + CODE_SEPARATOR
+                    + "([A-Za-z0-9]{1,3}(?:-[A-Za-z0-9]{1,4}){1,3}|[A-Za-z0-9]{4,8})" + CODE_END);
+    /** Also catch bare labels ("取件码未提供") and truncated 3-digit fragments in summaries. */
     private static final java.util.regex.Pattern SUMMARY_LABELED_CODE_PATTERN =
             java.util.regex.Pattern.compile(
-                    "(?i)(取件码|提货码|取货码|取餐码|核销码|兑换码|验证码|校验码|动态码|动态密码|动态口令|确认码"
-                    + "|verification\\s+code|security\\s+code|passcode|otp)"
-                    + "\\s*(?:为|是|:|：|#|is\\b)?\\s*([A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8}){1,3}|[A-Za-z0-9]{3,10})"
-                    + "(?![A-Za-z0-9-])(?!\\s*(?:分钟|分|秒|小时|天|条|次|个|笔|元|折|位))");
+                    "(?i)" + CODE_LABEL + "(?:" + CODE_SEPARATOR
+                    + "([A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8}){1,3}|[A-Za-z0-9]{3,10})" + CODE_END
+                    + ")?");
     /** Matches leaked prompt instructions or degenerate token loops from small models. */
     private static final java.util.regex.Pattern PROMPT_LEAK_PATTERN =
             java.util.regex.Pattern.compile("(?i)(?:/no_think|</?\\s*notif|手机通知摘要引擎|通知概括助手"
@@ -2236,7 +2239,9 @@ public final class InferenceProvider extends ContentProvider {
         String prompt = target.message(prompts, TaskPromptDefaults.SINGLE_SHORT,
                 "app", String.valueOf(app), "title", untag(safe(title)), "body", untag(safe(text)));
         String out = clean(generator.generate("", prompt, target == Target.ONLINE ? 512 : 48), SINGLE_MAX_CHARS);
-        return out.isEmpty() ? null : "✨" + out;
+        if (out.isEmpty() || dropsRequiredExplicitCode(out, 1, false, List.of(safe(text)), List.of(safe(title)))
+                || !DeliveryFacts.from(safe(text)).accepts(out)) return null;
+        return "✨" + out;
     }
 
     /**
@@ -2576,7 +2581,7 @@ public final class InferenceProvider extends ContentProvider {
 
     private static boolean dropsRequiredExplicitCode(String summary, int total, boolean overflowGroup,
             List<String> fedMessages, List<String> fedTitles) {
-        java.util.HashSet<String> allSourceCodes = new java.util.HashSet<>();
+        java.util.HashSet<CodeIdentity> allSourceCodes = new java.util.HashSet<>();
         ArrayList<String> requiredCodes = new ArrayList<>(4);
         boolean seenOtp = false;
 
@@ -2590,7 +2595,7 @@ public final class InferenceProvider extends ContentProvider {
             if (total <= 1) {
                 String source = title + " " + msg;
                 for (CodeMatch cm : codes) {
-                    allSourceCodes.add(cm.normalizedCode());
+                    allSourceCodes.add(new CodeIdentity(cm.label(), cm.normalizedCode()));
                     // Recap prompts explicitly ask for the latest arrangement/result and omit old
                     // details. Do not force an expired/revoked code back into an otherwise correct
                     // recap, while still keeping it in allSourceCodes for anti-hallucination checks.
@@ -2603,7 +2608,7 @@ public final class InferenceProvider extends ContentProvider {
 
             boolean addedOtpFromThisItem = false;
             for (CodeMatch cm : codes) {
-                allSourceCodes.add(cm.normalizedCode());
+                allSourceCodes.add(new CodeIdentity(cm.label(), cm.normalizedCode()));
                 // In compact groups (2–3 items, no overflow suffix), preserve all distinct parcel/pickup
                 // codes and at least the newest OTP/verification code. In dense multi-item groups
                 // (total >= 4), high-level topic consolidation without reciting raw digits is allowed
@@ -2625,10 +2630,15 @@ public final class InferenceProvider extends ContentProvider {
         // verbatim in the source notifications.
         java.util.regex.Matcher summaryCodes = SUMMARY_LABELED_CODE_PATTERN.matcher(summary);
         while (summaryCodes.find()) {
+            String label = summaryCodes.group(1);
             String rawCode = summaryCodes.group(2);
-            if (rawCode == null) continue;
-            String normalized = rawCode.replaceAll("[\\s-]+", "").toUpperCase(java.util.Locale.ROOT);
-            if (containsAsciiDigit(normalized) && !allSourceCodes.contains(normalized)) {
+            if (rawCode == null || !containsAsciiDigit(rawCode)) {
+                String needle = label.toLowerCase(Locale.ROOT);
+                if (fedTitles.stream().noneMatch(t -> safe(t).toLowerCase(Locale.ROOT).contains(needle))
+                        && fedMessages.stream().noneMatch(m -> safe(m).toLowerCase(Locale.ROOT).contains(needle))) {
+                    return true;
+                }
+            } else if (!allSourceCodes.contains(new CodeIdentity(label, rawCode))) {
                 return true;
             }
         }
@@ -2650,6 +2660,13 @@ public final class InferenceProvider extends ContentProvider {
         String l = label.toLowerCase(java.util.Locale.ROOT);
         return l.contains("取件") || l.contains("提货") || l.contains("取货")
                 || l.contains("取餐") || l.contains("核销") || l.contains("兑换");
+    }
+
+    private record CodeIdentity(String purpose, String value) {
+        CodeIdentity {
+            if (!isPickupCodeLabel(purpose)) purpose = "otp";
+            value = value.replace("-", "").toUpperCase(Locale.ROOT);
+        }
     }
 
     private record CodeMatch(String label, String normalizedCode, int start, int end) {}
